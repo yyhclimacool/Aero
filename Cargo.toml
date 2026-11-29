@@ -3,10 +3,10 @@ resolver = "3"
 # crates/  正式代码，按 docs/project_plan.md 第 4 节分层
 # spikes/  M0 的限时实验，结论写入 docs/decisions/ 后整个目录删除。
 #          注意 cargo 不允许 glob 匹配不到任何包，spikes/ 清空时要把这一项去掉。
-# forks/   GPUI fork 通过 submodule 接入；gpui-base 的测试在其自身工作区运行。
+# forks/   GPUI 本地补丁；gpui-base 的测试在 gpui-kit 工作区运行。
 members = ["crates/*", "spikes/*"]
 default-members = ["crates/aero-app"]
-exclude = ["forks/gpui-kit"]
+exclude = ["forks/gpui-kit", "forks/gpui-kit/patches/gpui-pre-macos"]
 
 [workspace.package]
 version = "0.1.0"
@@ -53,3 +53,4 @@ split-debuginfo = "packed"
 
 [patch.crates-io]
 gpui-base = { path = "forks/gpui-kit/crates/base" }
+gpui-pre-macos = { path = "forks/gpui-kit/patches/gpui-pre-macos" }

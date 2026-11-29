@@ -1,0 +1,79 @@
+{
+  "date": "2026-11-29",
+  "aero_commit": "31fdfb9f8dc5d3c57c606ab4a06f6dc780240a5d",
+  "gpui_kit_commit": "e6f3263ffa791cfa45ed5e4c478626df2250423f",
+  "profile": "release",
+  "machine": "Apple M5 Pro / 48 GiB (Mac17,9)",
+  "os": "macOS 27.2.1 (26B131)",
+  "rustc": "1.100.0 (0ef1bc386 2026-11-09)",
+  "sdk": "macOS 27.2 (Xcode 27B52)",
+  "display": {
+    "id_mode": 61,
+    "logical_width": 1800,
+    "logical_height": 1125,
+    "hz": 60,
+    "retina_scale": 2
+  },
+  "window": {
+    "logical_width": 1440,
+    "logical_height": 900
+  },
+  "fixture": {
+    "blocks": 1000,
+    "bytes": 1055678,
+    "sync_references": 10,
+    "nesting": 3,
+    "sha256": "c244b79d02082824d45e8ff0e8a45da836e4fc409606d3b8dbab15409a2e93a8"
+  },
+  "light_binary_sha256": "eccbb25ea34552ad135fc53d095099ff778d1b6b08f0453cf685969d4d62f584",
+  "dark_binary_sha256": "76a447fcd99bf43952ee8a137b5c29a9fa3b3cfb520c7b5d1be01bfc29ce8650",
+  "dark_build_patch": "dark-theme.patch",
+  "metrics": {
+    "light": {
+      "input_ms": {
+        "p50_ms": 50.34625,
+        "p95_ms": 59.839666666666666,
+        "p99_ms": 60.464416666666665,
+        "max_ms": 61.818625,
+        "count": 200
+      },
+      "input_above_50_ms": 106,
+      "scroll_frame_interval_ms": {
+        "p50_ms": 16.66870833333333,
+        "p95_ms": 17.458583333333333,
+        "p99_ms": 24.061416666666666,
+        "max_ms": 37.98145833333333,
+        "count": 1784
+      },
+      "longest_scroll_gap_ms": 37.98145833333333,
+      "scroll_seconds": 30.000722624999998,
+      "scroll_changed_frames": 1785,
+      "max_sampled_rss_mib": 337.796875,
+      "last_10_sampled_rss_median_mib": 306.625,
+      "max_input_capture_callback_ms": 7.334375
+    },
+    "dark": {
+      "input_ms": {
+        "p50_ms": 50.818625,
+        "p95_ms": 59.714083333333335,
+        "p99_ms": 60.441583333333334,
+        "max_ms": 61.916,
+        "count": 200
+      },
+      "input_above_50_ms": 113,
+      "scroll_frame_interval_ms": {
+        "p50_ms": 16.679708333333334,
+        "p95_ms": 17.812291666666667,
+        "p99_ms": 33.322583333333334,
+        "max_ms": 45.888625,
+        "count": 1747
+      },
+      "longest_scroll_gap_ms": 45.888625,
+      "scroll_seconds": 29.999662791666665,
+      "scroll_changed_frames": 1748,
+      "max_sampled_rss_mib": 334.734375,
+      "last_10_sampled_rss_median_mib": 298.0625,
+      "max_input_capture_callback_ms": 7.155916666666666
+    }
+  }
+}

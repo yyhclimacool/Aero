@@ -1,0 +1,15 @@
+--- a/gpui-pre-apple/src/display_link.rs
++++ b/gpui-pre-apple/src/display_link.rs
+@@ -75,6 +75,12 @@
+         let delegate = MetalDisplayLinkDelegate::new(main_thread, callback);
+         let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), layer);
+         link.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
++        if std::env::var_os("AERO_P1_METAL_FRAME_LATENCY").as_deref()
++            == Some(std::ffi::OsStr::new("1"))
++        {
++            link.setPreferredFrameLatency(1.0);
++            eprintln!("Aero P1 probe Metal display link latency = {}", link.preferredFrameLatency());
++        }
+         // The default range follows the display and system power policy:
+         // https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/preferredframeraterange
+         // SAFETY: the retained marker confines the source to the main thread,

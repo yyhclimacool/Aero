@@ -1,0 +1,28 @@
+{
+  "aero_commit": "31fdfb9f8dc5d3c57c606ab4a06f6dc780240a5d",
+  "gpui_pre_apple_version": "0.3.14",
+  "same_release_binary_sha256": "0cf5987aa3c8fde962863831e2b01db115d35fb7e3245ed14b37ab33c199d7cd",
+  "refresh_hz": 60,
+  "cases": {
+    "two-frames": {
+      "input_p95_ms": 58.23475,
+      "input_p99_ms": 59.005874999999996,
+      "scroll_p95_ms": 17.377541666666666,
+      "scroll_max_gap_ms": 33.353249999999996,
+      "scroll_changed_frames": 1794,
+      "scroll_seconds": 29.999074333333333,
+      "input_samples": 200,
+      "inputs_above_50_ms": 106
+    },
+    "one-frame": {
+      "input_p95_ms": 58.837916666666665,
+      "input_p99_ms": 60.06433333333333,
+      "scroll_p95_ms": 17.356875,
+      "scroll_max_gap_ms": 25.011541666666666,
+      "scroll_changed_frames": 1800,
+      "scroll_seconds": 29.998302708333334,
+      "input_samples": 200,
+      "inputs_above_50_ms": 122
+    }
+  }
+}

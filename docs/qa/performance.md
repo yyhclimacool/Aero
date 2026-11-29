@@ -54,3 +54,81 @@ wikilink 让每篇多了 `links` 表写入（基准语料每篇 12 条、全部�
 - 输入到绘制 p99 < 16 ms、长文档 60 fps：需真实窗口事件与呈现时序；当前同步整篇解析的 10 MiB 成本已经提示架构缺口。
 - 10k vault 打开 10 文档的常驻内存 < 300 MB：当前产品仅持有一个活动编辑器，需要先明确该验收场景；此次未冒充通过。
 - 固定参考机器、真实笔记语料、nightly 历史基线及 20% 回归门禁仍待补齐。
+
+## P1 release 真实窗口首轮验收（2026-11-29）
+
+**首轮未通过。** 两轮的输入到字形呈现 p95 超过 50 ms，p99 和滚动帧间隔均达到本轮门槛。本轮采集输入和持续滚动。悬停、菜单、拖动、同步引用传播、事务反馈，以及对发布二进制的 RSS 对照仍待验收。[P1 性能门槛](../edit_experience/edit_experience_request.md#151-性能验收口径)
+
+| 场景 | 输入样本 | 输入 p95 ≤ 50 ms | 输入 p99 ≤ 100 ms | 滚动帧间隔 p95 ≤ 20 ms | 最长滚动间隔 < 100 ms | 约 30 秒内正文变化帧 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 浅色（原样 release） | 200 | 59.84 | 60.46 | 17.46 | 37.98 | 1,785 |
+| 深色（隔离 release 构建） | 200 | 59.71 | 60.44 | 17.81 | 45.89 | 1,748 |
+
+- 测试机为 Apple M5 Pro／48 GiB，macOS 27.2.1（26B131）。窗口 1440×900 逻辑点，内屏临时设为固定 60 Hz、Retina 2×。两次采样均确认应用进程 nice 为 0。Aero 基线为 `31fdfb9`，子模块为 `e6f3263`。[环境与构建指纹](results/2026-11-29-p1-release/evidence.json)
+- Aero release CLI 解析夹具得到 1,000 块、1,055,678 字节，包含中英混排、10 条同步引用与三层嵌套。两种主题的初始窗口均显示 10 条引用。独立临时库与应用状态目录用于各轮测试。输入样本复位后，笔记逐字节一致。[夹具生成器](results/2026-11-29-p1-release/fixture.py) · [浅色截屏](results/2026-11-29-p1-release/light-reference-proof.png) · [深色截屏](results/2026-11-29-p1-release/dark-reference-proof.png)
+- 浅色用原样 release。当前构建启动为浅色，系统切到深色后的正文仍显示浅色。深色样本来自隔离副本中只增加一行主题初始化的 release 构建，采样前校验正文背景像素。这组深色数据可作诊断，产品原样构建的深色验收仍开放。[深色构建补丁](results/2026-11-29-p1-release/dark-theme.patch)
+- 输入从原生按键发出时刻计到第一帧出现已校准的 `M` 字形。15 次预热后，各主题保留 200 次有效样本。滚动先预热 1 秒，随后按每秒约 60 次发送原生滚轮事件，连续采样 30 秒。使用 ScreenCaptureKit 的 WindowServer `displayTime` 计时，按正文像素区分变化帧，最近秩计算分位数。[浅色原始样本](results/2026-11-29-p1-release/light.json) · [深色原始样本](results/2026-11-29-p1-release/dark.json)
+- RSS 每秒采样。浅色和深色的采样峰值分别为 337.8 MiB 和 334.7 MiB，末 10 个样本的中位数分别为 306.6 MiB 和 298.1 MiB。[浅色 RSS](results/2026-11-29-p1-release/light-rss.csv) · [深色 RSS](results/2026-11-29-p1-release/dark-rss.csv)
+
+从仓库根目录复跑原样浅色构建。采样依赖 macOS 的屏幕录制、辅助功能和键盘事件权限，执行时使用独立前台窗口并自动恢复原显示模式。
+
+```sh
+cargo build --locked --offline --release -p aero-app
+zsh -f docs/qa/results/2026-11-29-p1-release/run.zsh \
+  /private/tmp/aero-p1-rerun target/release/aero light light-rerun \
+  .agents/skills/aero-ui-test/scripts/window.js
+```
+
+深色复测使用相同基线的隔离检出，应用随附补丁后构建 release。将相应可执行文件与 `dark` 主题传给同一采样脚本。[采样实现](results/2026-11-29-p1-release/window-perf.swift)
+
+### P1 输入延迟定位
+
+同一原样 release 在 1440×900 窗口中测得以下对照。每组短文档保留 120 次有效输入，Aero 写回文档的诊断计时 `edit_input` 在 1,000 块验收场景中最高为 1.095 ms，范围为编辑器的 Change 处理函数。[定位样本](results/2026-11-29-p1-release/latency-controls.json)
+
+| 夹具 | 固定刷新率 | 输入 p95 |
+| --- | ---: | ---: |
+| P1 首轮浅色 | 60 Hz | 59.84 ms |
+| 1,010 字节，10 条可见引用 | 60 Hz | 61.64 ms |
+| 230 字节，零引用 | 60 Hz | 59.18 ms |
+| 230 字节，零引用 | 50 Hz | 70.22 ms |
+
+短文档的 60 Hz 结果仍接近 60 ms，同一短文档在 50 Hz 时 p95 增加约 11 ms。这些结果把后续定位重点放在输入到帧呈现的时序。
+
+### Metal 渲染提前量对照
+
+同一个隔离 release 二进制，仅在创建 `CAMetalDisplayLink` 时切换 `preferredFrameLatency`。本机读出的默认值为 2，实验组读回值为 1。两组使用浅色的完整 P1 夹具，在固定 60 Hz 下各测 200 次输入和 30 秒滚动。[Apple API 说明](https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/preferredframelatency) · [实验补丁](results/2026-11-29-p1-release/metal-latency-experiment.patch)
+
+| 设定 | 输入 p95 | 输入 p99 | 滚动帧间隔 p95 | 最长滚动间隔 |
+| --- | ---: | ---: | ---: | ---: |
+| 默认两帧 | 58.23 ms | 59.01 ms | 17.38 ms | 33.35 ms |
+| 优先一帧 | 58.84 ms | 60.06 ms | 17.36 ms | 25.01 ms |
+
+缩短渲染提前量后，输入 p95 仍超过 50 ms，两组的滚动指标均达标。实验补丁和结果已归档。[构建与结果](results/2026-11-29-p1-release/metal-latency-evidence.json) · [两帧原始样本](results/2026-11-29-p1-release/metal-two-frames.json) · [一帧原始样本](results/2026-11-29-p1-release/metal-one-frame.json)
+
+### 合成帧捕获路径对照
+
+保持 60 Hz、原样 release、230 字节的无引用笔记，以及相同的字形判定条件。窗口独立流的输入 p95 为 59.18 ms，改用只包含 Aero 测试窗口的显示器流后为 68.96 ms。显示器流的帧回调在其 `displayTime` 之前收到符合条件的像素，两个采样口径应各自对照。后续可用原生输入到达、GPUI 绘制提交、Metal drawable 实际呈现的时间点定位各段开销。[显示器流样本](results/2026-11-29-p1-release/latency-display-stream.json)
+
+### macOS 帧调度优化
+
+在隔离 release 中对照帧调度路径。测试使用相同的 1,000 块夹具、浅色窗口和固定 60 Hz。单独一轮用 Shift+M 各采集 45 次有效输入，并配对原生按键、Metal 提交、drawable 呈现和窗口字形的时间戳。[对照数据](results/2026-11-29-p1-release/macos-frame-diagnostics.json)
+
+| 路径 | 按键到窗口字形 p95 | 按键到 drawable 呈现 p95 | 提交到 drawable 呈现 p95 |
+| --- | ---: | ---: | ---: |
+| CAMetalDisplayLink | 57.80 ms | 68.16 ms | 47.15 ms |
+| CVDisplayLink | 31.75 ms | 58.08 ms | 41.14 ms |
+
+窗口捕获先于对应 drawable 的呈现时间。CVDisplayLink 在两种口径下均降低延迟，按 drawable 计时仍高于 50 ms。Aero 的 macOS 构建现优先使用 GPUI 已有的共享 CVDisplayLink，启动失败时回退到可用的 CAMetalDisplayLink。[Metal 呈现时间](https://developer.apple.com/documentation/metal/mtldrawable/presentedtime) · [窗口捕获时间](https://developer.apple.com/documentation/screencapturekit/scstreamframeinfo/displaytime) · [本地补丁](../../forks/gpui-kit/patches/gpui-pre-macos/README.md)
+
+另在隔离构建中于原生文本回调后立即提交。80 次输入中有 79 次配对到实际呈现。文本变更到提交 p95 从 17.03 ms 降到 4.42 ms，按键到 drawable 呈现 p95 为 56.31 ms，p99 为 88.45 ms。提交等待缩短后，原生呈现 p95 仍高于 50 ms。[配对样本](results/2026-11-29-p1-release/macos-frame-diagnostics.json)
+
+同机对照原版和优化版的正常 release 构建。各采集 200 次输入和 30 秒滚动，样本按窗口捕获的字形和正文像素变化计时。优化版输入 p95 降低约 38%，滚动间隔升高后仍在预算内。测试结束后两份笔记均与原始夹具逐字节一致。
+
+| 构建 | 输入 p95 | 输入 p99 | 滚动帧间隔 p95 | 最长滚动间隔 | 正文变化帧 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原版 | 59.88 ms | 63.25 ms | 17.32 ms | 33.39 ms | 1,797 |
+| 优化版 | 37.06 ms | 39.72 ms | 18.42 ms | 41.48 ms | 1,736 |
+
+原版与优化版窗口各空闲采样 8 秒，Aero 进程 CPU 中位数从 0.0% 升到 0.5%。macOS 原生权限下应用回归 690 项通过、2 项跳过。[原版样本](results/2026-11-29-p1-release/frame-scheduling-stock.json) · [优化版样本](results/2026-11-29-p1-release/frame-scheduling-optimized.json) · [构建指纹与结果](results/2026-11-29-p1-release/frame-scheduling-evidence.json)
+
+引用预取复用首次嵌入扫描的结果，省去当前文档的一次全文 Markdown 解析。使用 P1 夹具交替测量重构前后的根文档引用发现，各保留 75 次。耗时中位数从 13.53 ms 降到 8.96 ms，p95 从 19.04 ms 降到 12.98 ms。该微基准覆盖引用发现，实际载入和解析引用来源使用真实窗口采样与应用回归验证。[引用扫描实现](../../crates/aero-app/src/editor/embeds_ui.rs)

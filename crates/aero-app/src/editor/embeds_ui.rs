@@ -269,11 +269,6 @@ impl super::Editor {
             let (targets, resolver, resolved, navigation) = cx
                 .background_spawn(async move {
                     let source = snapshot.text().to_string();
-                    let targets = aero_core::links::scan_embeds(&source)
-                        .into_iter()
-                        .filter(|embed| aero_core::attachments::Kind::for_path(&embed.target).is_none())
-                        .map(|embed| (embed.target, embed.fragment))
-                        .collect();
                     let directory = directory.unwrap_or_else(|| crate::catalog::Catalog::new(vault.clone()));
                     let mut resolver = directory.snapshot().map(|s| s.resolver.clone()).unwrap_or_default();
                     let mut overlays = overlays;
@@ -292,6 +287,7 @@ impl super::Editor {
                     for copy in copies {
                         resolver.remove_identity(&copy);
                     }
+                    let mut targets = HashSet::new();
                     let mut resolved = HashMap::new();
                     let mut navigation = HashMap::new();
                     let mut queue = std::collections::VecDeque::from([(origin, source, 0u8)]);
@@ -299,12 +295,16 @@ impl super::Editor {
                         let embeds = aero_core::links::scan_embeds(&source)
                             .into_iter()
                             .filter(|e| aero_core::attachments::Kind::for_path(&e.target).is_none())
-                            .map(|e| (e.target, e.fragment, depth < EMBED_DEPTH));
+                            .map(|e| (e.target, e.fragment, true));
                         let links = aero_core::links::scan(&source)
                             .into_iter()
                             .filter(|link| link.fragment.as_deref().is_some_and(|f| f.starts_with('^')))
                             .map(|link| (link.target, link.fragment, false));
-                        for (target, fragment, expand) in embeds.chain(links) {
+                        for (target, fragment, is_embed) in embeds.chain(links) {
+                            if depth == 0 && is_embed {
+                                targets.insert((target.clone(), fragment.clone()));
+                            }
+                            let expand = is_embed && depth < EMBED_DEPTH;
                             let resolution = if target.is_empty() {
                                 Resolution::Resolved { path: origin.clone(), fragment }
                             } else {

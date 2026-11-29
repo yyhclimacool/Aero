@@ -1,0 +1,1806 @@
+{
+  "base_commit": "31fdfb9f8dc5d3c57c606ab4a06f6dc780240a5d",
+  "display_hz": 60,
+  "window_size": [
+    1440,
+    900
+  ],
+  "theme": "light",
+  "fixture_sha256": "c244b79d02082824d45e8ff0e8a45da836e4fc409606d3b8dbab15409a2e93a8",
+  "diagnostic_binary_sha256": "1e591db0c750efcac1aad9329f75c244c662231cbd0ff2f5da3ae95935dcacbc",
+  "window_capture_cases": {
+    "metal": {
+      "input_summary": {
+        "count": 100,
+        "max_ms": 59.136624999999995,
+        "p50_ms": 51.272375,
+        "p95_ms": 58.693958333333335,
+        "p99_ms": 59.04604166666667
+      },
+      "scroll_seconds": 5.000323249999999,
+      "scroll_summary": {
+        "count": 299,
+        "max_ms": 19.95575,
+        "p50_ms": 16.657291666666666,
+        "p95_ms": 17.212875,
+        "p99_ms": 17.7215
+      },
+      "scroll_max_gap_ms": 19.95575
+    },
+    "metal-warm": {
+      "input_summary": {
+        "count": 80,
+        "max_ms": 59.19770833333333,
+        "p50_ms": 50.26333333333333,
+        "p95_ms": 58.37254166666666,
+        "p99_ms": 59.19770833333333
+      },
+      "scroll_seconds": 4.999997833333333,
+      "scroll_summary": {
+        "count": 294,
+        "max_ms": 35.11629166666667,
+        "p50_ms": 16.6265,
+        "p95_ms": 17.582791666666665,
+        "p99_ms": 33.66383333333333
+      },
+      "scroll_max_gap_ms": 35.11629166666667
+    },
+    "cv": {
+      "input_summary": {
+        "count": 100,
+        "max_ms": 33.85216666666667,
+        "p50_ms": 24.220583333333334,
+        "p95_ms": 31.162958333333332,
+        "p99_ms": 32.51691666666667
+      },
+      "scroll_seconds": 5.0013940833333335,
+      "scroll_summary": {
+        "count": 299,
+        "max_ms": 21.703958333333333,
+        "p50_ms": 16.656208333333332,
+        "p95_ms": 17.462916666666665,
+        "p99_ms": 18.127291666666665
+      },
+      "scroll_max_gap_ms": 21.703958333333333
+    },
+    "cv-immediate": {
+      "input_summary": {
+        "count": 100,
+        "max_ms": 28.373833333333334,
+        "p50_ms": 18.834541666666667,
+        "p95_ms": 25.760083333333334,
+        "p99_ms": 27.312625
+      },
+      "scroll_seconds": 4.999370291666666,
+      "scroll_summary": {
+        "count": 295,
+        "max_ms": 33.71270833333333,
+        "p50_ms": 16.647375,
+        "p95_ms": 17.506166666666665,
+        "p99_ms": 31.862916666666667
+      },
+      "scroll_max_gap_ms": 33.71270833333333
+    }
+  },
+  "native_timestamps": {
+    "trace-metal": {
+      "matched_count": 45,
+      "requested": 45,
+      "observed_keys": 61,
+      "tick_ms": 4.1666666666666665e-05,
+      "stages": {
+        "post_to_key": {
+          "p50_ms": 1.5708333333333333,
+          "p95_ms": 5.728541666666667,
+          "p99_ms": 7.2597499999999995,
+          "min_ms": 1.1682083333333333,
+          "max_ms": 7.2597499999999995
+        },
+        "key_to_text": {
+          "p50_ms": 0.5507083333333334,
+          "p95_ms": 0.6391249999999999,
+          "p99_ms": 1.9339166666666665,
+          "min_ms": 0.5025833333333333,
+          "max_ms": 1.9339166666666665
+        },
+        "text_to_submit": {
+          "p50_ms": 10.734958333333333,
+          "p95_ms": 18.378541666666667,
+          "p99_ms": 18.788083333333333,
+          "min_ms": 4.139333333333333,
+          "max_ms": 18.788083333333333
+        },
+        "submit_to_drawable_present": {
+          "p50_ms": 46.89262533187866,
+          "p95_ms": 47.15070831775665,
+          "p99_ms": 47.16370868682861,
+          "min_ms": 46.58804130554199,
+          "max_ms": 47.16370868682861
+        },
+        "post_to_drawable_present": {
+          "p50_ms": 59.659458339214325,
+          "p95_ms": 68.15499997138977,
+          "p99_ms": 69.07945865392685,
+          "min_ms": 52.80941665172577,
+          "max_ms": 69.07945865392685
+        },
+        "drawable_to_capture_display": {
+          "p50_ms": -10.316208362579346,
+          "p95_ms": -9.643958747386932,
+          "p99_ms": -9.506874680519104,
+          "min_ms": -11.221333026885986,
+          "max_ms": -9.506874680519104
+        },
+        "post_to_capture_display": {
+          "p50_ms": 48.687,
+          "p95_ms": 57.80120833333333,
+          "p99_ms": 58.45620833333333,
+          "min_ms": 42.43579166666667,
+          "max_ms": 58.45620833333333
+        },
+        "submit_to_target": {
+          "p50_ms": 46.90670830011368,
+          "p95_ms": 47.15704172849655,
+          "p99_ms": 47.19766664505005,
+          "min_ms": 46.61108332872391,
+          "max_ms": 47.19766664505005
+        },
+        "target_to_drawable_present": {
+          "p50_ms": -0.016707956790924072,
+          "p95_ms": -0.001125037670135498,
+          "p99_ms": -0.00045800209045410156,
+          "min_ms": -0.03741699457168579,
+          "max_ms": -0.00045800209045410156
+        },
+        "text_to_callback": {
+          "p50_ms": 7.564,
+          "p95_ms": 15.565999999999999,
+          "p99_ms": 15.584833333333332,
+          "min_ms": 1.147625,
+          "max_ms": 15.584833333333332
+        }
+      },
+      "samples": [
+        {
+          "posted": 7343267677269,
+          "key": 7343267710171,
+          "text": 7343267724011,
+          "submit": 7343267932289,
+          "drawable_present_ms_since_boot": 305969543.926542,
+          "link_target_ms_since_boot": 305969543.927667,
+          "capture_display": 7343268816959
+        },
+        {
+          "posted": 7343271647810,
+          "key": 7343271682580,
+          "text": 7343271695511,
+          "submit": 7343271930930,
+          "drawable_present_ms_since_boot": 305969710.591792,
+          "link_target_ms_since_boot": 305969710.59225,
+          "capture_display": 7343272807959
+        },
+        {
+          "posted": 7343275297529,
+          "key": 7343275331294,
+          "text": 7343275345044,
+          "submit": 7343275535289,
+          "drawable_present_ms_since_boot": 305969860.590625,
+          "link_target_ms_since_boot": 305969860.59187496,
+          "capture_display": 7343276404234
+        },
+        {
+          "posted": 7343279294514,
+          "key": 7343279326106,
+          "text": 7343279339705,
+          "submit": 7343279527264,
+          "drawable_present_ms_since_boot": 305970027.256042,
+          "link_target_ms_since_boot": 305970027.2565,
+          "capture_display": 7343280405465
+        },
+        {
+          "posted": 7343282930183,
+          "key": 7343282959315,
+          "text": 7343282972220,
+          "submit": 7343283122503,
+          "drawable_present_ms_since_boot": 305970177.255,
+          "link_target_ms_since_boot": 305970177.25612503,
+          "capture_display": 7343284000445
+        },
+        {
+          "posted": 7343286986660,
+          "key": 7343287014697,
+          "text": 7343287027593,
+          "submit": 7343287126937,
+          "drawable_present_ms_since_boot": 305970343.92025,
+          "link_target_ms_since_boot": 305970343.922375,
+          "capture_display": 7343288011256
+        },
+        {
+          "posted": 7343290561934,
+          "key": 7343290591371,
+          "text": 7343290604163,
+          "submit": 7343290724780,
+          "drawable_present_ms_since_boot": 305970493.919125,
+          "link_target_ms_since_boot": 305970493.922,
+          "capture_display": 7343291604713
+        },
+        {
+          "posted": 7343293922617,
+          "key": 7343294041962,
+          "text": 7343294056077,
+          "submit": 7343294328752,
+          "drawable_present_ms_since_boot": 305970643.917875,
+          "link_target_ms_since_boot": 305970643.92162496,
+          "capture_display": 7343295209305
+        },
+        {
+          "posted": 7343297952570,
+          "key": 7343298033283,
+          "text": 7343298046214,
+          "submit": 7343298330199,
+          "drawable_present_ms_since_boot": 305970810.58320796,
+          "link_target_ms_since_boot": 305970810.587875,
+          "capture_display": 7343299202003
+        },
+        {
+          "posted": 7343301622144,
+          "key": 7343301654239,
+          "text": 7343301666903,
+          "submit": 7343301927575,
+          "drawable_present_ms_since_boot": 305970960.582125,
+          "link_target_ms_since_boot": 305970960.58750004,
+          "capture_display": 7343302806382
+        },
+        {
+          "posted": 7343305704966,
+          "key": 7343305736969,
+          "text": 7343305749984,
+          "submit": 7343305933809,
+          "drawable_present_ms_since_boot": 305971127.247417,
+          "link_target_ms_since_boot": 305971127.25374997,
+          "capture_display": 7343306812647
+        },
+        {
+          "posted": 7343309201712,
+          "key": 7343309233799,
+          "text": 7343309248674,
+          "submit": 7343309529572,
+          "drawable_present_ms_since_boot": 305971277.24625003,
+          "link_target_ms_since_boot": 305971277.253375,
+          "capture_display": 7343310400086
+        },
+        {
+          "posted": 7343313265090,
+          "key": 7343313302790,
+          "text": 7343313315853,
+          "submit": 7343313527375,
+          "drawable_present_ms_since_boot": 305971443.911583,
+          "link_target_ms_since_boot": 305971443.91962504,
+          "capture_display": 7343314407176
+        },
+        {
+          "posted": 7343316890606,
+          "key": 7343316920513,
+          "text": 7343316933033,
+          "submit": 7343317130724,
+          "drawable_present_ms_since_boot": 305971593.910417,
+          "link_target_ms_since_boot": 305971593.91925,
+          "capture_display": 7343318017614
+        },
+        {
+          "posted": 7343321015953,
+          "key": 7343321068782,
+          "text": 7343321082781,
+          "submit": 7343321526416,
+          "drawable_present_ms_since_boot": 305971777.24224997,
+          "link_target_ms_since_boot": 305971777.25212497,
+          "capture_display": 7343322411211
+        },
+        {
+          "posted": 7343324937384,
+          "key": 7343324969567,
+          "text": 7343325015981,
+          "submit": 7343325128709,
+          "drawable_present_ms_since_boot": 305971927.241083,
+          "link_target_ms_since_boot": 305971927.25175,
+          "capture_display": 7343326016294
+        },
+        {
+          "posted": 7343328173550,
+          "key": 7343328205434,
+          "text": 7343328218363,
+          "submit": 7343328331024,
+          "drawable_present_ms_since_boot": 305972060.57345796,
+          "link_target_ms_since_boot": 305972060.58475006,
+          "capture_display": 7343329224022
+        },
+        {
+          "posted": 7343331834020,
+          "key": 7343331868480,
+          "text": 7343331882059,
+          "submit": 7343332332973,
+          "drawable_present_ms_since_boot": 305972227.238667,
+          "link_target_ms_since_boot": 305972227.251,
+          "capture_display": 7343333212186
+        },
+        {
+          "posted": 7343335555986,
+          "key": 7343335657939,
+          "text": 7343335672094,
+          "submit": 7343335931719,
+          "drawable_present_ms_since_boot": 305972377.2375,
+          "link_target_ms_since_boot": 305972377.250625,
+          "capture_display": 7343336819242
+        },
+        {
+          "posted": 7343339455214,
+          "key": 7343339629448,
+          "text": 7343339643199,
+          "submit": 7343339928244,
+          "drawable_present_ms_since_boot": 305972543.902792,
+          "link_target_ms_since_boot": 305972543.91687495,
+          "capture_display": 7343340811172
+        },
+        {
+          "posted": 7343343212372,
+          "key": 7343343258428,
+          "text": 7343343273767,
+          "submit": 7343343531406,
+          "drawable_present_ms_since_boot": 305972693.901667,
+          "link_target_ms_since_boot": 305972693.91650003,
+          "capture_display": 7343344404035
+        },
+        {
+          "posted": 7343347253155,
+          "key": 7343347284914,
+          "text": 7343347299569,
+          "submit": 7343347528364,
+          "drawable_present_ms_since_boot": 305972860.566958,
+          "link_target_ms_since_boot": 305972860.58275,
+          "capture_display": 7343348402236
+        },
+        {
+          "posted": 7343350783221,
+          "key": 7343350833528,
+          "text": 7343350847808,
+          "submit": 7343351130378,
+          "drawable_present_ms_since_boot": 305973010.56566703,
+          "link_target_ms_since_boot": 305973010.582375,
+          "capture_display": 7343352006488
+        },
+        {
+          "posted": 7343354839331,
+          "key": 7343354872081,
+          "text": 7343354887105,
+          "submit": 7343355127439,
+          "drawable_present_ms_since_boot": 305973177.231042,
+          "link_target_ms_since_boot": 305973177.24862504,
+          "capture_display": 7343356005627
+        },
+        {
+          "posted": 7343358517303,
+          "key": 7343358546601,
+          "text": 7343358559303,
+          "submit": 7343358727032,
+          "drawable_present_ms_since_boot": 305973327.229708,
+          "link_target_ms_since_boot": 305973327.24825,
+          "capture_display": 7343359605466
+        },
+        {
+          "posted": 7343362584289,
+          "key": 7343362613241,
+          "text": 7343362626337,
+          "submit": 7343362726429,
+          "drawable_present_ms_since_boot": 305973493.894958,
+          "link_target_ms_since_boot": 305973493.9145,
+          "capture_display": 7343363602748
+        },
+        {
+          "posted": 7343366134800,
+          "key": 7343366164242,
+          "text": 7343366176878,
+          "submit": 7343366324887,
+          "drawable_present_ms_since_boot": 305973643.89374995,
+          "link_target_ms_since_boot": 305973643.91412497,
+          "capture_display": 7343367209758
+        },
+        {
+          "posted": 7343369417700,
+          "key": 7343369468290,
+          "text": 7343369481542,
+          "submit": 7343369922627,
+          "drawable_present_ms_since_boot": 305973793.8925,
+          "link_target_ms_since_boot": 305973793.91375,
+          "capture_display": 7343370804929
+        },
+        {
+          "posted": 7343373421703,
+          "key": 7343373468459,
+          "text": 7343373481624,
+          "submit": 7343373922151,
+          "drawable_present_ms_since_boot": 305973960.557792,
+          "link_target_ms_since_boot": 305973960.58000004,
+          "capture_display": 7343374805376
+        },
+        {
+          "posted": 7343377128250,
+          "key": 7343377253997,
+          "text": 7343377267466,
+          "submit": 7343377535245,
+          "drawable_present_ms_since_boot": 305974110.556583,
+          "link_target_ms_since_boot": 305974110.579625,
+          "capture_display": 7343378425193
+        },
+        {
+          "posted": 7343381264840,
+          "key": 7343381303067,
+          "text": 7343381317157,
+          "submit": 7343381533339,
+          "drawable_present_ms_since_boot": 305974277.22179204,
+          "link_target_ms_since_boot": 305974277.245875,
+          "capture_display": 7343382421868
+        },
+        {
+          "posted": 7343384742375,
+          "key": 7343384854490,
+          "text": 7343384869879,
+          "submit": 7343385132934,
+          "drawable_present_ms_since_boot": 305974427.22054195,
+          "link_target_ms_since_boot": 305974427.24549997,
+          "capture_display": 7343386014649
+        },
+        {
+          "posted": 7343388747659,
+          "key": 7343388849771,
+          "text": 7343388864220,
+          "submit": 7343389131670,
+          "drawable_present_ms_since_boot": 305974593.88575,
+          "link_target_ms_since_boot": 305974593.91175,
+          "capture_display": 7343390008234
+        },
+        {
+          "posted": 7343392487174,
+          "key": 7343392538087,
+          "text": 7343392550488,
+          "submit": 7343392729202,
+          "drawable_present_ms_since_boot": 305974743.88462496,
+          "link_target_ms_since_boot": 305974743.911375,
+          "capture_display": 7343393616159
+        },
+        {
+          "posted": 7343396555145,
+          "key": 7343396604461,
+          "text": 7343396617386,
+          "submit": 7343396730364,
+          "drawable_present_ms_since_boot": 305974910.54975003,
+          "link_target_ms_since_boot": 305974910.577625,
+          "capture_display": 7343397608924
+        },
+        {
+          "posted": 7343400089244,
+          "key": 7343400118104,
+          "text": 7343400131137,
+          "submit": 7343400325602,
+          "drawable_present_ms_since_boot": 305975060.5485,
+          "link_target_ms_since_boot": 305975060.57725,
+          "capture_display": 7343401206383
+        },
+        {
+          "posted": 7343404195220,
+          "key": 7343404267959,
+          "text": 7343404281176,
+          "submit": 7343404721198,
+          "drawable_present_ms_since_boot": 305975243.880292,
+          "link_target_ms_since_boot": 305975243.910125,
+          "capture_display": 7343405598169
+        },
+        {
+          "posted": 7343408298897,
+          "key": 7343408436382,
+          "text": 7343408449584,
+          "submit": 7343408724841,
+          "drawable_present_ms_since_boot": 305975410.5455,
+          "link_target_ms_since_boot": 305975410.576375,
+          "capture_display": 7343409596124
+        },
+        {
+          "posted": 7343411874929,
+          "key": 7343412033725,
+          "text": 7343412047639,
+          "submit": 7343412322249,
+          "drawable_present_ms_since_boot": 305975560.544292,
+          "link_target_ms_since_boot": 305975560.57600003,
+          "capture_display": 7343413198223
+        },
+        {
+          "posted": 7343415923431,
+          "key": 7343416017330,
+          "text": 7343416030131,
+          "submit": 7343416324662,
+          "drawable_present_ms_since_boot": 305975727.20949996,
+          "link_target_ms_since_boot": 305975727.24224997,
+          "capture_display": 7343417185381
+        },
+        {
+          "posted": 7343419542270,
+          "key": 7343419632773,
+          "text": 7343419645644,
+          "submit": 7343419924490,
+          "drawable_present_ms_since_boot": 305975877.208208,
+          "link_target_ms_since_boot": 305975877.241875,
+          "capture_display": 7343420789942
+        },
+        {
+          "posted": 7343423541412,
+          "key": 7343423613258,
+          "text": 7343423627067,
+          "submit": 7343423926177,
+          "drawable_present_ms_since_boot": 305976043.87350005,
+          "link_target_ms_since_boot": 305976043.90812504,
+          "capture_display": 7343424790529
+        },
+        {
+          "posted": 7343427212037,
+          "key": 7343427244198,
+          "text": 7343427258147,
+          "submit": 7343427529790,
+          "drawable_present_ms_since_boot": 305976193.872292,
+          "link_target_ms_since_boot": 305976193.90775,
+          "capture_display": 7343428393017
+        },
+        {
+          "posted": 7343431215102,
+          "key": 7343431246922,
+          "text": 7343431259501,
+          "submit": 7343431526603,
+          "drawable_present_ms_since_boot": 305976360.537583,
+          "link_target_ms_since_boot": 305976360.574,
+          "capture_display": 7343432383590
+        },
+        {
+          "posted": 7343434937973,
+          "key": 7343434995738,
+          "text": 7343435007800,
+          "submit": 7343435121023,
+          "drawable_present_ms_since_boot": 305976510.536208,
+          "link_target_ms_since_boot": 305976510.57362497,
+          "capture_display": 7343435989288
+        }
+      ]
+    },
+    "trace-cv": {
+      "matched_count": 45,
+      "requested": 45,
+      "observed_keys": 61,
+      "tick_ms": 4.1666666666666665e-05,
+      "stages": {
+        "post_to_key": {
+          "p50_ms": 2.4305833333333333,
+          "p95_ms": 7.629375,
+          "p99_ms": 7.9972916666666665,
+          "min_ms": 1.2297916666666666,
+          "max_ms": 7.9972916666666665
+        },
+        "key_to_text": {
+          "p50_ms": 0.53725,
+          "p95_ms": 0.627625,
+          "p99_ms": 0.7673333333333333,
+          "min_ms": 0.47141666666666665,
+          "max_ms": 0.7673333333333333
+        },
+        "text_to_submit": {
+          "p50_ms": 7.556875,
+          "p95_ms": 17.034125,
+          "p99_ms": 18.670625,
+          "min_ms": 2.8825833333333333,
+          "max_ms": 18.670625
+        },
+        "submit_to_drawable_present": {
+          "p50_ms": 37.83191668987274,
+          "p95_ms": 41.13883304595947,
+          "p99_ms": 41.36829137802124,
+          "min_ms": 36.47224998474121,
+          "max_ms": 41.36829137802124
+        },
+        "post_to_drawable_present": {
+          "p50_ms": 50.54825031757355,
+          "p95_ms": 58.084250032901764,
+          "p99_ms": 65.7642912864685,
+          "min_ms": 42.33099967241287,
+          "max_ms": 65.7642912864685
+        },
+        "drawable_to_capture_display": {
+          "p50_ms": -26.290500342845917,
+          "p95_ms": -25.694124698638916,
+          "p99_ms": -25.258166670799255,
+          "min_ms": -27.28129130601883,
+          "max_ms": -25.258166670799255
+        },
+        "post_to_capture_display": {
+          "p50_ms": 24.314666666666668,
+          "p95_ms": 31.750125,
+          "p99_ms": 39.626333333333335,
+          "min_ms": 16.000458333333334,
+          "max_ms": 39.626333333333335
+        }
+      },
+      "samples": [
+        {
+          "posted": 7343789624309,
+          "key": 7343789665750,
+          "text": 7343789680813,
+          "submit": 7343789756535,
+          "drawable_present_ms_since_boot": 305991277.67025,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343790034655
+        },
+        {
+          "posted": 7343792494145,
+          "key": 7343792532463,
+          "text": 7343792545541,
+          "submit": 7343792891799,
+          "drawable_present_ms_since_boot": 305991411.002292,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343793226800
+        },
+        {
+          "posted": 7343795260746,
+          "key": 7343795296736,
+          "text": 7343795308740,
+          "submit": 7343795755357,
+          "drawable_present_ms_since_boot": 305991527.667958,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343796027764
+        },
+        {
+          "posted": 7343798500305,
+          "key": 7343798536497,
+          "text": 7343798550481,
+          "submit": 7343798871163,
+          "drawable_present_ms_since_boot": 305991661.000083,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343799237102
+        },
+        {
+          "posted": 7343801303852,
+          "key": 7343801334696,
+          "text": 7343801347726,
+          "submit": 7343801680641,
+          "drawable_present_ms_since_boot": 305991777.665708,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343802028355
+        },
+        {
+          "posted": 7343804615388,
+          "key": 7343804678963,
+          "text": 7343804693129,
+          "submit": 7343804876616,
+          "drawable_present_ms_since_boot": 305991910.997833,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343805248167
+        },
+        {
+          "posted": 7343807485576,
+          "key": 7343807668681,
+          "text": 7343807682542,
+          "submit": 7343808091361,
+          "drawable_present_ms_since_boot": 305992044.32995796,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343808436608
+        },
+        {
+          "posted": 7343810364517,
+          "key": 7343810468917,
+          "text": 7343810481485,
+          "submit": 7343810562328,
+          "drawable_present_ms_since_boot": 305992144.329042,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343810839076
+        },
+        {
+          "posted": 7343813054745,
+          "key": 7343813246680,
+          "text": 7343813258911,
+          "submit": 7343813366047,
+          "drawable_present_ms_since_boot": 305992260.99475,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343813645254
+        },
+        {
+          "posted": 7343815604424,
+          "key": 7343815663335,
+          "text": 7343815675948,
+          "submit": 7343815770375,
+          "drawable_present_ms_since_boot": 305992360.99375,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343816057654
+        },
+        {
+          "posted": 7343818440338,
+          "key": 7343818477940,
+          "text": 7343818490944,
+          "submit": 7343818580621,
+          "drawable_present_ms_since_boot": 305992477.65941703,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343818842367
+        },
+        {
+          "posted": 7343820847859,
+          "key": 7343820879895,
+          "text": 7343820898311,
+          "submit": 7343820974400,
+          "drawable_present_ms_since_boot": 305992577.658458,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343821231870
+        },
+        {
+          "posted": 7343823756643,
+          "key": 7343823787296,
+          "text": 7343823802159,
+          "submit": 7343824146198,
+          "drawable_present_ms_since_boot": 305992710.990542,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343824426153
+        },
+        {
+          "posted": 7343826572951,
+          "key": 7343826602466,
+          "text": 7343826614125,
+          "submit": 7343826955784,
+          "drawable_present_ms_since_boot": 305992827.65625,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343827220310
+        },
+        {
+          "posted": 7343829814541,
+          "key": 7343829878530,
+          "text": 7343829891475,
+          "submit": 7343830072840,
+          "drawable_present_ms_since_boot": 305992960.988208,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343830425366
+        },
+        {
+          "posted": 7343832620355,
+          "key": 7343832678689,
+          "text": 7343832691583,
+          "submit": 7343832890641,
+          "drawable_present_ms_since_boot": 305993077.65379196,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343833215555
+        },
+        {
+          "posted": 7343835050512,
+          "key": 7343835080165,
+          "text": 7343835091479,
+          "submit": 7343835343322,
+          "drawable_present_ms_since_boot": 305993177.65291697,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343835622408
+        },
+        {
+          "posted": 7343837904256,
+          "key": 7343838050702,
+          "text": 7343838062441,
+          "submit": 7343838158369,
+          "drawable_present_ms_since_boot": 305993294.318458,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343838433602
+        },
+        {
+          "posted": 7343840388971,
+          "key": 7343840450461,
+          "text": 7343840464163,
+          "submit": 7343840588289,
+          "drawable_present_ms_since_boot": 305993394.317625,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343840841997
+        },
+        {
+          "posted": 7343843214944,
+          "key": 7343843255799,
+          "text": 7343843270410,
+          "submit": 7343843339592,
+          "drawable_present_ms_since_boot": 305993510.983292,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343843625658
+        },
+        {
+          "posted": 7343845689414,
+          "key": 7343845721954,
+          "text": 7343845735235,
+          "submit": 7343846134937,
+          "drawable_present_ms_since_boot": 305993627.648917,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343846422378
+        },
+        {
+          "posted": 7343848790948,
+          "key": 7343848849015,
+          "text": 7343848860760,
+          "submit": 7343848967047,
+          "drawable_present_ms_since_boot": 305993744.31425,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343849219623
+        },
+        {
+          "posted": 7343851205147,
+          "key": 7343851242387,
+          "text": 7343851254700,
+          "submit": 7343851358211,
+          "drawable_present_ms_since_boot": 305993844.313333,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343851629367
+        },
+        {
+          "posted": 7343854131455,
+          "key": 7343854162520,
+          "text": 7343854174739,
+          "submit": 7343854529491,
+          "drawable_present_ms_since_boot": 305993977.645375,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343854817004
+        },
+        {
+          "posted": 7343857043556,
+          "key": 7343857078124,
+          "text": 7343857091328,
+          "submit": 7343857359229,
+          "drawable_present_ms_since_boot": 305994094.310917,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343857627108
+        },
+        {
+          "posted": 7343860147445,
+          "key": 7343860197023,
+          "text": 7343860209428,
+          "submit": 7343860557062,
+          "drawable_present_ms_since_boot": 305994227.64304197,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343860835847
+        },
+        {
+          "posted": 7343863001727,
+          "key": 7343863078416,
+          "text": 7343863090958,
+          "submit": 7343863290984,
+          "drawable_present_ms_since_boot": 305994344.3085,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343863630931
+        },
+        {
+          "posted": 7343865511873,
+          "key": 7343865673727,
+          "text": 7343865687265,
+          "submit": 7343865773377,
+          "drawable_present_ms_since_boot": 305994444.307625,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343866036373
+        },
+        {
+          "posted": 7343868397729,
+          "key": 7343868460404,
+          "text": 7343868475441,
+          "submit": 7343868562894,
+          "drawable_present_ms_since_boot": 305994560.973125,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343868841626
+        },
+        {
+          "posted": 7343870770998,
+          "key": 7343870888162,
+          "text": 7343870900460,
+          "submit": 7343870970289,
+          "drawable_present_ms_since_boot": 305994660.97216696,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343871245003
+        },
+        {
+          "posted": 7343873630506,
+          "key": 7343873663971,
+          "text": 7343873676931,
+          "submit": 7343873772478,
+          "drawable_present_ms_since_boot": 305994777.637708,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343874040630
+        },
+        {
+          "posted": 7343876069256,
+          "key": 7343876104996,
+          "text": 7343876118137,
+          "submit": 7343876566232,
+          "drawable_present_ms_since_boot": 305994894.30325,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343876831259
+        },
+        {
+          "posted": 7343879390438,
+          "key": 7343879478239,
+          "text": 7343879490367,
+          "submit": 7343879690605,
+          "drawable_present_ms_since_boot": 305995027.635292,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343880033790
+        },
+        {
+          "posted": 7343882160569,
+          "key": 7343882201854,
+          "text": 7343882214529,
+          "submit": 7343882556962,
+          "drawable_present_ms_since_boot": 305995144.300833,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343882838076
+        },
+        {
+          "posted": 7343885339681,
+          "key": 7343885385390,
+          "text": 7343885397122,
+          "submit": 7343885753720,
+          "drawable_present_ms_since_boot": 305995277.632917,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343886032218
+        },
+        {
+          "posted": 7343888210189,
+          "key": 7343888278326,
+          "text": 7343888290529,
+          "submit": 7343888556593,
+          "drawable_present_ms_since_boot": 305995394.29841703,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343888824598
+        },
+        {
+          "posted": 7343891479938,
+          "key": 7343891665205,
+          "text": 7343891678736,
+          "submit": 7343891753555,
+          "drawable_present_ms_since_boot": 305995527.630583,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343892034297
+        },
+        {
+          "posted": 7343894184062,
+          "key": 7343894220808,
+          "text": 7343894233767,
+          "submit": 7343894543474,
+          "drawable_present_ms_since_boot": 305995644.29608303,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343894846447
+        },
+        {
+          "posted": 7343896680451,
+          "key": 7343896859409,
+          "text": 7343896872141,
+          "submit": 7343896963091,
+          "drawable_present_ms_since_boot": 305995744.295125,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343897222685
+        },
+        {
+          "posted": 7343899584686,
+          "key": 7343899649925,
+          "text": 7343899661588,
+          "submit": 7343899764665,
+          "drawable_present_ms_since_boot": 305995860.960708,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343900034217
+        },
+        {
+          "posted": 7343901908382,
+          "key": 7343902050412,
+          "text": 7343902062222,
+          "submit": 7343902150553,
+          "drawable_present_ms_since_boot": 305995960.95975,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343902436694
+        },
+        {
+          "posted": 7343904749800,
+          "key": 7343904850988,
+          "text": 7343904863454,
+          "submit": 7343904942959,
+          "drawable_present_ms_since_boot": 305996077.625333,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343905216696
+        },
+        {
+          "posted": 7343907200987,
+          "key": 7343907262864,
+          "text": 7343907275552,
+          "submit": 7343907348065,
+          "drawable_present_ms_since_boot": 305996177.624375,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343907624587
+        },
+        {
+          "posted": 7343909984644,
+          "key": 7343910072372,
+          "text": 7343910090217,
+          "submit": 7343910171915,
+          "drawable_present_ms_since_boot": 305996294.289917,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343910432465
+        },
+        {
+          "posted": 7343912578792,
+          "key": 7343912678531,
+          "text": 7343912691612,
+          "submit": 7343912889829,
+          "drawable_present_ms_since_boot": 305996410.955583,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7343913208183
+        }
+      ]
+    },
+    "trace-cv-immediate": {
+      "matched_count": 79,
+      "requested": 80,
+      "observed_keys": 96,
+      "tick_ms": 4.1666666666666665e-05,
+      "stages": {
+        "post_to_key": {
+          "p50_ms": 2.79575,
+          "p95_ms": 11.69125,
+          "p99_ms": 22.442166666666665,
+          "min_ms": 1.18025,
+          "max_ms": 22.442166666666665
+        },
+        "key_to_text": {
+          "p50_ms": 0.6109583333333333,
+          "p95_ms": 0.7950833333333333,
+          "p99_ms": 2.4684166666666667,
+          "min_ms": 0.48441666666666666,
+          "max_ms": 2.4684166666666667
+        },
+        "text_to_submit": {
+          "p50_ms": 3.2790416666666666,
+          "p95_ms": 4.4242083333333335,
+          "p99_ms": 4.648958333333333,
+          "min_ms": 2.7409166666666667,
+          "max_ms": 4.648958333333333
+        },
+        "submit_to_drawable_present": {
+          "p50_ms": 28.923083007335663,
+          "p95_ms": 46.25049966573715,
+          "p99_ms": 61.86850035190582,
+          "min_ms": 16.8037086725235,
+          "max_ms": 61.86850035190582
+        },
+        "post_to_drawable_present": {
+          "p50_ms": 35.62737500667572,
+          "p95_ms": 56.3102912902832,
+          "p99_ms": 88.44633364677429,
+          "min_ms": 22.532625019550323,
+          "max_ms": 88.44633364677429
+        },
+        "drawable_to_capture_display": {
+          "p50_ms": -7.945333003997803,
+          "p95_ms": -6.392166376113892,
+          "p99_ms": -1.9147087335586548,
+          "min_ms": -25.752291679382324,
+          "max_ms": -1.9147087335586548
+        },
+        "post_to_capture_display": {
+          "p50_ms": 25.184291666666667,
+          "p95_ms": 41.05645833333333,
+          "p99_ms": 80.584625,
+          "min_ms": 13.822916666666666,
+          "max_ms": 80.584625
+        }
+      },
+      "samples": [
+        {
+          "posted": 7375645389035,
+          "key": 7375645475642,
+          "text": 7375645489856,
+          "submit": 7375645566849,
+          "drawable_present_ms_since_boot": 307318601.12324995,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375646045101
+        },
+        {
+          "posted": 7375648610209,
+          "key": 7375648652803,
+          "text": 7375648667248,
+          "submit": 7375648746675,
+          "drawable_present_ms_since_boot": 307318734.455375,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375649008874
+        },
+        {
+          "posted": 7375651195753,
+          "key": 7375651241987,
+          "text": 7375651254940,
+          "submit": 7375651325841,
+          "drawable_present_ms_since_boot": 307318851.120667,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375651826898
+        },
+        {
+          "posted": 7375654308439,
+          "key": 7375654338907,
+          "text": 7375654352375,
+          "submit": 7375654422708,
+          "drawable_present_ms_since_boot": 307318984.452625,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375655010092
+        },
+        {
+          "posted": 7375657565663,
+          "key": 7375657641950,
+          "text": 7375657655285,
+          "submit": 7375657725282,
+          "drawable_present_ms_since_boot": 307319117.78458303,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375658223487
+        },
+        {
+          "posted": 7375660829835,
+          "key": 7375661051394,
+          "text": 7375661067907,
+          "submit": 7375661145701,
+          "drawable_present_ms_since_boot": 307319251.116583,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375661434258
+        },
+        {
+          "posted": 7375663636632,
+          "key": 7375663884850,
+          "text": 7375663899556,
+          "submit": 7375663975571,
+          "drawable_present_ms_since_boot": 307319367.78195804,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375664231149
+        },
+        {
+          "posted": 7375666081185,
+          "key": 7375666266320,
+          "text": 7375666280961,
+          "submit": 7375666360446,
+          "drawable_present_ms_since_boot": 307319467.780958,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375666634018
+        },
+        {
+          "posted": 7375668856115,
+          "key": 7375669077803,
+          "text": 7375669094066,
+          "submit": 7375669177386,
+          "drawable_present_ms_since_boot": 307319584.446333,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375669453400
+        },
+        {
+          "posted": 7375671475947,
+          "key": 7375671509551,
+          "text": 7375671524049,
+          "submit": 7375671598093,
+          "drawable_present_ms_since_boot": 307319684.445333,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375671855244
+        },
+        {
+          "posted": 7375674258751,
+          "key": 7375674294522,
+          "text": 7375674309373,
+          "submit": 7375674396391,
+          "drawable_present_ms_since_boot": 307319801.110792,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375674651454
+        },
+        {
+          "posted": 7375676639797,
+          "key": 7375676681710,
+          "text": 7375676696504,
+          "submit": 7375676778723,
+          "drawable_present_ms_since_boot": 307319901.109708,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375677049496
+        },
+        {
+          "posted": 7375679831805,
+          "key": 7375679941312,
+          "text": 7375679956152,
+          "submit": 7375680026552,
+          "drawable_present_ms_since_boot": 307320051.108167,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375680711808
+        },
+        {
+          "posted": 7375683075115,
+          "key": 7375683151448,
+          "text": 7375683210690,
+          "submit": 7375683316550,
+          "drawable_present_ms_since_boot": 307320184.44008297,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375684263702
+        },
+        {
+          "posted": 7375687161133,
+          "key": 7375687242517,
+          "text": 7375687259604,
+          "submit": 7375687334485,
+          "drawable_present_ms_since_boot": 307320351.105042,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375688046569
+        },
+        {
+          "posted": 7375690995174,
+          "key": 7375691027890,
+          "text": 7375691045433,
+          "submit": 7375691131711,
+          "drawable_present_ms_since_boot": 307320501.10341704,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375691980529
+        },
+        {
+          "posted": 7375694703725,
+          "key": 7375695242337,
+          "text": 7375695261419,
+          "submit": 7375695341593,
+          "drawable_present_ms_since_boot": 307320701.101542,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375696637756
+        },
+        {
+          "posted": 7375704663321,
+          "key": 7375704730071,
+          "text": 7375704744258,
+          "submit": 7375704823058,
+          "drawable_present_ms_since_boot": 307321051.09779197,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375705062103
+        },
+        {
+          "posted": 7375707365343,
+          "key": 7375707646837,
+          "text": 7375707662567,
+          "submit": 7375707770614,
+          "drawable_present_ms_since_boot": 307321201.09616697,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375708346429
+        },
+        {
+          "posted": 7375712680982,
+          "key": 7375712723464,
+          "text": 7375712742111,
+          "submit": 7375712849486,
+          "drawable_present_ms_since_boot": 307321401.09408295,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375713525615
+        },
+        {
+          "posted": 7375716286368,
+          "key": 7375716329740,
+          "text": 7375716345710,
+          "submit": 7375716420809,
+          "drawable_present_ms_since_boot": 307321551.0925,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375717178589
+        },
+        {
+          "posted": 7375719956082,
+          "key": 7375720043656,
+          "text": 7375720062087,
+          "submit": 7375720173662,
+          "drawable_present_ms_since_boot": 307321701.090917,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375720648637
+        },
+        {
+          "posted": 7375723107877,
+          "key": 7375723143580,
+          "text": 7375723157355,
+          "submit": 7375723240306,
+          "drawable_present_ms_since_boot": 307321834.422958,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375723837391
+        },
+        {
+          "posted": 7375726371087,
+          "key": 7375726441004,
+          "text": 7375726454413,
+          "submit": 7375726527441,
+          "drawable_present_ms_since_boot": 307321967.755,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375727069107
+        },
+        {
+          "posted": 7375729538396,
+          "key": 7375729576859,
+          "text": 7375729591275,
+          "submit": 7375729670080,
+          "drawable_present_ms_since_boot": 307322101.086833,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375730254433
+        },
+        {
+          "posted": 7375732787389,
+          "key": 7375732841110,
+          "text": 7375732854450,
+          "submit": 7375732928763,
+          "drawable_present_ms_since_boot": 307322234.41875,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375733453155
+        },
+        {
+          "posted": 7375735310261,
+          "key": 7375735451741,
+          "text": 7375735466163,
+          "submit": 7375735553504,
+          "drawable_present_ms_since_boot": 307322334.417708,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375735835337
+        },
+        {
+          "posted": 7375738145554,
+          "key": 7375738343416,
+          "text": 7375738366729,
+          "submit": 7375738465651,
+          "drawable_present_ms_since_boot": 307322467.749667,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375739046036
+        },
+        {
+          "posted": 7375741109558,
+          "key": 7375741143634,
+          "text": 7375741157121,
+          "submit": 7375741234157,
+          "drawable_present_ms_since_boot": 307322584.415125,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375741870804
+        },
+        {
+          "posted": 7375744639769,
+          "key": 7375744679933,
+          "text": 7375744696506,
+          "submit": 7375744782973,
+          "drawable_present_ms_since_boot": 307322717.747042,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375745049040
+        },
+        {
+          "posted": 7375747949063,
+          "key": 7375748040613,
+          "text": 7375748053896,
+          "submit": 7375748124862,
+          "drawable_present_ms_since_boot": 307322867.74554205,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375748613438
+        },
+        {
+          "posted": 7375751087172,
+          "key": 7375751128751,
+          "text": 7375751140950,
+          "submit": 7375751210507,
+          "drawable_present_ms_since_boot": 307323001.07745796,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375751839334
+        },
+        {
+          "posted": 7375754328946,
+          "key": 7375754363343,
+          "text": 7375754375642,
+          "submit": 7375754449148,
+          "drawable_present_ms_since_boot": 307323134.40945804,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375755029213
+        },
+        {
+          "posted": 7375757491356,
+          "key": 7375757546437,
+          "text": 7375757559349,
+          "submit": 7375757635813,
+          "drawable_present_ms_since_boot": 307323267.741417,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375758238730
+        },
+        {
+          "posted": 7375760776628,
+          "key": 7375760841232,
+          "text": 7375760854667,
+          "submit": 7375760928659,
+          "drawable_present_ms_since_boot": 307323401.07337505,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375761431839
+        },
+        {
+          "posted": 7375763941891,
+          "key": 7375763976860,
+          "text": 7375763990554,
+          "submit": 7375764062884,
+          "drawable_present_ms_since_boot": 307323534.40529203,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375764624529
+        },
+        {
+          "posted": 7375767282433,
+          "key": 7375767465210,
+          "text": 7375767478416,
+          "submit": 7375767551561,
+          "drawable_present_ms_since_boot": 307323667.737292,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375767831409
+        },
+        {
+          "posted": 7375769666720,
+          "key": 7375769841602,
+          "text": 7375769856017,
+          "submit": 7375769956005,
+          "drawable_present_ms_since_boot": 307323767.73625,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375770232738
+        },
+        {
+          "posted": 7375772627987,
+          "key": 7375772663544,
+          "text": 7375772679815,
+          "submit": 7375772757698,
+          "drawable_present_ms_since_boot": 307323884.40179205,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375773019914
+        },
+        {
+          "posted": 7375775084832,
+          "key": 7375775117875,
+          "text": 7375775131632,
+          "submit": 7375775203799,
+          "drawable_present_ms_since_boot": 307323984.400625,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375775416582
+        },
+        {
+          "posted": 7375777837931,
+          "key": 7375777872890,
+          "text": 7375777887816,
+          "submit": 7375777972202,
+          "drawable_present_ms_since_boot": 307324101.066083,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375778236766
+        },
+        {
+          "posted": 7375780248023,
+          "key": 7375780286124,
+          "text": 7375780302270,
+          "submit": 7375780377048,
+          "drawable_present_ms_since_boot": 307324201.065125,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375780637545
+        },
+        {
+          "posted": 7375783148325,
+          "key": 7375783176651,
+          "text": 7375783189042,
+          "submit": 7375783256124,
+          "drawable_present_ms_since_boot": 307324334.397083,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375783819527
+        },
+        {
+          "posted": 7375786298521,
+          "key": 7375786346061,
+          "text": 7375786359242,
+          "submit": 7375786425409,
+          "drawable_present_ms_since_boot": 307324467.72900003,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375787026540
+        },
+        {
+          "posted": 7375790013038,
+          "key": 7375790222507,
+          "text": 7375790236766,
+          "submit": 7375790319063,
+          "drawable_present_ms_since_boot": 307324617.72749996,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375790622634
+        },
+        {
+          "posted": 7375792894241,
+          "key": 7375793064287,
+          "text": 7375793081231,
+          "submit": 7375793158696,
+          "drawable_present_ms_since_boot": 307324734.39291704,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375793414577
+        },
+        {
+          "posted": 7375795279464,
+          "key": 7375795452787,
+          "text": 7375795469557,
+          "submit": 7375795544258,
+          "drawable_present_ms_since_boot": 307324834.391875,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375795830373
+        },
+        {
+          "posted": 7375798074774,
+          "key": 7375798263185,
+          "text": 7375798276638,
+          "submit": 7375798353770,
+          "drawable_present_ms_since_boot": 307324951.057292,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375798635378
+        },
+        {
+          "posted": 7375800560287,
+          "key": 7375800840877,
+          "text": 7375800855503,
+          "submit": 7375800931814,
+          "drawable_present_ms_since_boot": 307325067.72283304,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375801428331
+        },
+        {
+          "posted": 7375803876785,
+          "key": 7375803911674,
+          "text": 7375803926418,
+          "submit": 7375804003971,
+          "drawable_present_ms_since_boot": 307325184.38820803,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375804239049
+        },
+        {
+          "posted": 7375806238155,
+          "key": 7375806275137,
+          "text": 7375806289388,
+          "submit": 7375806370439,
+          "drawable_present_ms_since_boot": 307325284.387125,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375806670319
+        },
+        {
+          "posted": 7375809055295,
+          "key": 7375809087318,
+          "text": 7375809099699,
+          "submit": 7375809175730,
+          "drawable_present_ms_since_boot": 307325401.052583,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375809438550
+        },
+        {
+          "posted": 7375811423137,
+          "key": 7375811458457,
+          "text": 7375811474042,
+          "submit": 7375811554601,
+          "drawable_present_ms_since_boot": 307325501.051583,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375811842851
+        },
+        {
+          "posted": 7375814356152,
+          "key": 7375814385165,
+          "text": 7375814396791,
+          "submit": 7375814465183,
+          "drawable_present_ms_since_boot": 307325634.38358295,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375815028470
+        },
+        {
+          "posted": 7375817247594,
+          "key": 7375817515856,
+          "text": 7375817528146,
+          "submit": 7375817607053,
+          "drawable_present_ms_since_boot": 307325767.715458,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375818236356
+        },
+        {
+          "posted": 7375821309959,
+          "key": 7375821469643,
+          "text": 7375821486350,
+          "submit": 7375821567145,
+          "drawable_present_ms_since_boot": 307325917.71391696,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375821835079
+        },
+        {
+          "posted": 7375824160013,
+          "key": 7375824292143,
+          "text": 7375824306721,
+          "submit": 7375824392926,
+          "drawable_present_ms_since_boot": 307326034.379333,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375824671692
+        },
+        {
+          "posted": 7375826484371,
+          "key": 7375826654722,
+          "text": 7375826668271,
+          "submit": 7375826742298,
+          "drawable_present_ms_since_boot": 307326134.378292,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375827027986
+        },
+        {
+          "posted": 7375829306348,
+          "key": 7375829475456,
+          "text": 7375829490102,
+          "submit": 7375829573794,
+          "drawable_present_ms_since_boot": 307326251.043708,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375829838404
+        },
+        {
+          "posted": 7375831883531,
+          "key": 7375831914284,
+          "text": 7375831926239,
+          "submit": 7375831992021,
+          "drawable_present_ms_since_boot": 307326351.042708,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375832227849
+        },
+        {
+          "posted": 7375834642865,
+          "key": 7375834688180,
+          "text": 7375834706953,
+          "submit": 7375834791828,
+          "drawable_present_ms_since_boot": 307326467.70816696,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375835056928
+        },
+        {
+          "posted": 7375837101783,
+          "key": 7375837135283,
+          "text": 7375837151192,
+          "submit": 7375837230671,
+          "drawable_present_ms_since_boot": 307326584.373667,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375837849770
+        },
+        {
+          "posted": 7375840605660,
+          "key": 7375840661906,
+          "text": 7375840677600,
+          "submit": 7375840755592,
+          "drawable_present_ms_since_boot": 307326717.7055,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375841033992
+        },
+        {
+          "posted": 7375843066271,
+          "key": 7375843476228,
+          "text": 7375843496633,
+          "submit": 7375843602814,
+          "drawable_present_ms_since_boot": 307326834.370917,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375843845697
+        },
+        {
+          "posted": 7375846317272,
+          "key": 7375846348948,
+          "text": 7375846361713,
+          "submit": 7375846432053,
+          "drawable_present_ms_since_boot": 307326967.70287496,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375847029474
+        },
+        {
+          "posted": 7375849695608,
+          "key": 7375849864119,
+          "text": 7375849882461,
+          "submit": 7375849964190,
+          "drawable_present_ms_since_boot": 307327101.03475,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375850233536
+        },
+        {
+          "posted": 7375852773102,
+          "key": 7375852840200,
+          "text": 7375852852913,
+          "submit": 7375852926227,
+          "drawable_present_ms_since_boot": 307327234.366667,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375853438699
+        },
+        {
+          "posted": 7375855630803,
+          "key": 7375855839388,
+          "text": 7375855854726,
+          "submit": 7375855948960,
+          "drawable_present_ms_since_boot": 307327351.032208,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375856222923
+        },
+        {
+          "posted": 7375858089787,
+          "key": 7375858263407,
+          "text": 7375858278070,
+          "submit": 7375858356767,
+          "drawable_present_ms_since_boot": 307327451.031042,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375858634018
+        },
+        {
+          "posted": 7375860877464,
+          "key": 7375861067511,
+          "text": 7375861082817,
+          "submit": 7375861165451,
+          "drawable_present_ms_since_boot": 307327567.69645804,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375861430489
+        },
+        {
+          "posted": 7375863471149,
+          "key": 7375863509352,
+          "text": 7375863526329,
+          "submit": 7375863603836,
+          "drawable_present_ms_since_boot": 307327667.69537497,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375863840464
+        },
+        {
+          "posted": 7375866170188,
+          "key": 7375866276538,
+          "text": 7375866294491,
+          "submit": 7375866376692,
+          "drawable_present_ms_since_boot": 307327784.360833,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375866638227
+        },
+        {
+          "posted": 7375868646887,
+          "key": 7375868683055,
+          "text": 7375868697920,
+          "submit": 7375868781338,
+          "drawable_present_ms_since_boot": 307327884.35991704,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375869049446
+        },
+        {
+          "posted": 7375871424043,
+          "key": 7375871477911,
+          "text": 7375871496036,
+          "submit": 7375871585909,
+          "drawable_present_ms_since_boot": 307328001.02512497,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375871842244
+        },
+        {
+          "posted": 7375874002811,
+          "key": 7375874259282,
+          "text": 7375874277811,
+          "submit": 7375874363993,
+          "drawable_present_ms_since_boot": 307328117.690667,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375874649781
+        },
+        {
+          "posted": 7375877161333,
+          "key": 7375877239926,
+          "text": 7375877253530,
+          "submit": 7375877330385,
+          "drawable_present_ms_since_boot": 307328251.022458,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375877830341
+        },
+        {
+          "posted": 7375879969452,
+          "key": 7375880040503,
+          "text": 7375880055304,
+          "submit": 7375880136874,
+          "drawable_present_ms_since_boot": 307328367.687875,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375880645860
+        },
+        {
+          "posted": 7375882413194,
+          "key": 7375882641277,
+          "text": 7375882656619,
+          "submit": 7375882743690,
+          "drawable_present_ms_since_boot": 307328467.686833,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375883037536
+        },
+        {
+          "posted": 7375885385757,
+          "key": 7375885486868,
+          "text": 7375885503255,
+          "submit": 7375885590727,
+          "drawable_present_ms_since_boot": 307328584.352208,
+          "link_target_ms_since_boot": null,
+          "capture_display": 7375885845325
+        }
+      ]
+    }
+  }
+}

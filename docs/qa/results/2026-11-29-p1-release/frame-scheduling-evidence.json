@@ -1,0 +1,71 @@
+{
+  "base_commit": "31fdfb9f8dc5d3c57c606ab4a06f6dc780240a5d",
+  "fixture_sha256": "c244b79d02082824d45e8ff0e8a45da836e4fc409606d3b8dbab15409a2e93a8",
+  "window_size": [
+    1440,
+    900
+  ],
+  "display_hz": 60,
+  "theme": "light",
+  "idle_cpu_method": "top -l 9 -s 1 -pid PID, discarded the first sample",
+  "cases": {
+    "baseline": {
+      "release_binary_sha256": "eccbb25ea34552ad135fc53d095099ff778d1b6b08f0453cf685969d4d62f584",
+      "input_count": 200,
+      "input_p95_ms": 59.87783333333333,
+      "input_p99_ms": 63.245041666666665,
+      "scroll_seconds": 29.999703874999998,
+      "scroll_p95_ms": 17.31608333333333,
+      "scroll_max_gap_ms": 33.38766666666667,
+      "scroll_changed_frames": 1797,
+      "app_idle_cpu_samples_pct": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "app_idle_cpu_median_pct": 0.0
+    },
+    "optimized": {
+      "release_binary_sha256": "a2814eca5f9fe58230147e3d17ef52e6716014a51986232f630e8d13e4edb0be",
+      "input_count": 200,
+      "input_p95_ms": 37.055,
+      "input_p99_ms": 39.717083333333335,
+      "scroll_seconds": 30.000691749999998,
+      "scroll_p95_ms": 18.418541666666666,
+      "scroll_max_gap_ms": 41.480583333333335,
+      "scroll_changed_frames": 1736,
+      "app_idle_cpu_samples_pct": [
+        0.1,
+        0.5,
+        0.5,
+        0.5,
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "app_idle_cpu_median_pct": 0.5
+    }
+  },
+  "root_reference_discovery": {
+    "samples_per_case": 75,
+    "baseline": {
+      "median_ms": 13.531,
+      "p95_ms": 19.038
+    },
+    "optimized": {
+      "median_ms": 8.955,
+      "p95_ms": 12.979
+    }
+  },
+  "aero_app_tests": {
+    "passed": 690,
+    "failed": 0,
+    "ignored": 2
+  }
+}

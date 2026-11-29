@@ -1,0 +1,823 @@
+{
+  "calibrated_glyph" : "M",
+  "captured_scroll_frames" : 60,
+  "display_hz" : 60,
+  "glyph_probe_mask_pixels" : 171,
+  "input_samples" : [
+    {
+      "callback_ms_after_display" : -6.6401249999999994,
+      "display_ticks" : 7249037745499,
+      "event_ticks" : 7249036321030,
+      "latency_ms" : 59.352874999999997
+    },
+    {
+      "callback_ms_after_display" : -4.0736666666666661,
+      "display_ticks" : 7249041745462,
+      "event_ticks" : 7249040279310,
+      "latency_ms" : 61.089666666666666
+    },
+    {
+      "callback_ms_after_display" : -8.683583333333333,
+      "display_ticks" : 7249045345429,
+      "event_ticks" : 7249043904954,
+      "latency_ms" : 60.019791666666663
+    },
+    {
+      "callback_ms_after_display" : -8.4519583333333337,
+      "display_ticks" : 7249049345392,
+      "event_ticks" : 7249047946397,
+      "latency_ms" : 58.291458333333331
+    },
+    {
+      "callback_ms_after_display" : -6.9949583333333329,
+      "display_ticks" : 7249053345355,
+      "event_ticks" : 7249051721553,
+      "latency_ms" : 67.658416666666668
+    },
+    {
+      "callback_ms_after_display" : -9.2127083333333335,
+      "display_ticks" : 7249057345320,
+      "event_ticks" : 7249056030013,
+      "latency_ms" : 54.804458333333329
+    },
+    {
+      "callback_ms_after_display" : -7.5464166666666666,
+      "display_ticks" : 7249061345282,
+      "event_ticks" : 7249059731549,
+      "latency_ms" : 67.238874999999993
+    },
+    {
+      "callback_ms_after_display" : -4.4472499999999995,
+      "display_ticks" : 7249064945249,
+      "event_ticks" : 7249063315606,
+      "latency_ms" : 67.901791666666668
+    },
+    {
+      "callback_ms_after_display" : -8.8652916666666659,
+      "display_ticks" : 7249068945211,
+      "event_ticks" : 7249067337732,
+      "latency_ms" : 66.978291666666664
+    },
+    {
+      "callback_ms_after_display" : -8.4647500000000004,
+      "display_ticks" : 7249072545177,
+      "event_ticks" : 7249071117259,
+      "latency_ms" : 59.496583333333334
+    },
+    {
+      "callback_ms_after_display" : -7.1011249999999997,
+      "display_ticks" : 7249076545140,
+      "event_ticks" : 7249075041611,
+      "latency_ms" : 62.647041666666667
+    },
+    {
+      "callback_ms_after_display" : -9.058583333333333,
+      "display_ticks" : 7249080145106,
+      "event_ticks" : 7249078739831,
+      "latency_ms" : 58.553125000000001
+    },
+    {
+      "callback_ms_after_display" : -8.3098749999999999,
+      "display_ticks" : 7249084145069,
+      "event_ticks" : 7249082759175,
+      "latency_ms" : 57.745583333333329
+    },
+    {
+      "callback_ms_after_display" : -7.1052083333333327,
+      "display_ticks" : 7249087745035,
+      "event_ticks" : 7249086440357,
+      "latency_ms" : 54.361583333333328
+    },
+    {
+      "callback_ms_after_display" : -8.7700833333333339,
+      "display_ticks" : 7249091744997,
+      "event_ticks" : 7249090407866,
+      "latency_ms" : 55.713791666666665
+    },
+    {
+      "callback_ms_after_display" : -8.5363749999999996,
+      "display_ticks" : 7249095344963,
+      "event_ticks" : 7249094062176,
+      "latency_ms" : 53.449458333333332
+    },
+    {
+      "callback_ms_after_display" : -8.4289166666666659,
+      "display_ticks" : 7249098944928,
+      "event_ticks" : 7249097358676,
+      "latency_ms" : 66.093833333333336
+    },
+    {
+      "callback_ms_after_display" : -7.43025,
+      "display_ticks" : 7249102944890,
+      "event_ticks" : 7249101360812,
+      "latency_ms" : 66.003249999999994
+    },
+    {
+      "callback_ms_after_display" : -7.8447083333333332,
+      "display_ticks" : 7249106544856,
+      "event_ticks" : 7249105035439,
+      "latency_ms" : 62.892375000000001
+    },
+    {
+      "callback_ms_after_display" : -3.8929583333333331,
+      "display_ticks" : 7249110544818,
+      "event_ticks" : 7249109063219,
+      "latency_ms" : 61.733291666666666
+    },
+    {
+      "callback_ms_after_display" : -8.8749166666666657,
+      "display_ticks" : 7249114544780,
+      "event_ticks" : 7249113059081,
+      "latency_ms" : 61.904125000000001
+    },
+    {
+      "callback_ms_after_display" : -8.2582083333333323,
+      "display_ticks" : 7249118544741,
+      "event_ticks" : 7249117041607,
+      "latency_ms" : 62.630583333333334
+    },
+    {
+      "callback_ms_after_display" : -8.5213333333333328,
+      "display_ticks" : 7249122144707,
+      "event_ticks" : 7249120750921,
+      "latency_ms" : 58.074416666666664
+    },
+    {
+      "callback_ms_after_display" : -4.7450000000000001,
+      "display_ticks" : 7249126144669,
+      "event_ticks" : 7249124792902,
+      "latency_ms" : 56.323625
+    },
+    {
+      "callback_ms_after_display" : -9.0377916666666671,
+      "display_ticks" : 7249129744636,
+      "event_ticks" : 7249128380757,
+      "latency_ms" : 56.828291666666665
+    },
+    {
+      "callback_ms_after_display" : -7.5656666666666661,
+      "display_ticks" : 7249133744598,
+      "event_ticks" : 7249132395774,
+      "latency_ms" : 56.201000000000001
+    },
+    {
+      "callback_ms_after_display" : -6.7781250000000002,
+      "display_ticks" : 7249137744560,
+      "event_ticks" : 7249136163324,
+      "latency_ms" : 65.884833333333333
+    },
+    {
+      "callback_ms_after_display" : -8.4843333333333337,
+      "display_ticks" : 7249141344526,
+      "event_ticks" : 7249139782485,
+      "latency_ms" : 65.085041666666669
+    },
+    {
+      "callback_ms_after_display" : -8.4362916666666656,
+      "display_ticks" : 7249145344489,
+      "event_ticks" : 7249143735411,
+      "latency_ms" : 67.044916666666666
+    },
+    {
+      "callback_ms_after_display" : -7.3063333333333329,
+      "display_ticks" : 7249148944456,
+      "event_ticks" : 7249147421802,
+      "latency_ms" : 63.443916666666667
+    },
+    {
+      "callback_ms_after_display" : -8.9690416666666657,
+      "display_ticks" : 7249152944417,
+      "event_ticks" : 7249151401314,
+      "latency_ms" : 64.295958333333331
+    },
+    {
+      "callback_ms_after_display" : -9.2090416666666659,
+      "display_ticks" : 7249156544386,
+      "event_ticks" : 7249155034997,
+      "latency_ms" : 62.891208333333331
+    },
+    {
+      "callback_ms_after_display" : -8.4944583333333323,
+      "display_ticks" : 7249160544347,
+      "event_ticks" : 7249159148490,
+      "latency_ms" : 58.160708333333332
+    },
+    {
+      "callback_ms_after_display" : -8.4517083333333325,
+      "display_ticks" : 7249164144315,
+      "event_ticks" : 7249162765008,
+      "latency_ms" : 57.471125000000001
+    },
+    {
+      "callback_ms_after_display" : -6.7714166666666662,
+      "display_ticks" : 7249168144278,
+      "event_ticks" : 7249166813101,
+      "latency_ms" : 55.465708333333332
+    },
+    {
+      "callback_ms_after_display" : -2.7298333333333331,
+      "display_ticks" : 7249172144241,
+      "event_ticks" : 7249170535904,
+      "latency_ms" : 67.014041666666671
+    },
+    {
+      "callback_ms_after_display" : -8.5879999999999992,
+      "display_ticks" : 7249176944198,
+      "event_ticks" : 7249175289096,
+      "latency_ms" : 68.962583333333328
+    },
+    {
+      "callback_ms_after_display" : -8.1596666666666664,
+      "display_ticks" : 7249180944161,
+      "event_ticks" : 7249179447064,
+      "latency_ms" : 62.379041666666666
+    },
+    {
+      "callback_ms_after_display" : -9.2271666666666672,
+      "display_ticks" : 7249184544128,
+      "event_ticks" : 7249182979953,
+      "latency_ms" : 65.173958333333331
+    },
+    {
+      "callback_ms_after_display" : -7.9984583333333328,
+      "display_ticks" : 7249188544092,
+      "event_ticks" : 7249186980310,
+      "latency_ms" : 65.157583333333335
+    },
+    {
+      "callback_ms_after_display" : -7.6937499999999996,
+      "display_ticks" : 7249192144059,
+      "event_ticks" : 7249190671194,
+      "latency_ms" : 61.369374999999998
+    },
+    {
+      "callback_ms_after_display" : -5.5300833333333328,
+      "display_ticks" : 7249196144024,
+      "event_ticks" : 7249194785834,
+      "latency_ms" : 56.591249999999995
+    },
+    {
+      "callback_ms_after_display" : -2.7460833333333334,
+      "display_ticks" : 7249199743990,
+      "event_ticks" : 7249198257331,
+      "latency_ms" : 61.944125
+    },
+    {
+      "callback_ms_after_display" : -6.5145,
+      "display_ticks" : 7249204143951,
+      "event_ticks" : 7249202682434,
+      "latency_ms" : 60.896541666666664
+    },
+    {
+      "callback_ms_after_display" : -7.2468750000000002,
+      "display_ticks" : 7249208143915,
+      "event_ticks" : 7249206472139,
+      "latency_ms" : 69.657333333333327
+    },
+    {
+      "callback_ms_after_display" : -4.4822499999999996,
+      "display_ticks" : 7249212543877,
+      "event_ticks" : 7249210870030,
+      "latency_ms" : 69.743624999999994
+    },
+    {
+      "callback_ms_after_display" : -7.0025833333333329,
+      "display_ticks" : 7249216543840,
+      "event_ticks" : 7249214866807,
+      "latency_ms" : 69.876374999999996
+    },
+    {
+      "callback_ms_after_display" : -7.2264999999999997,
+      "display_ticks" : 7249220143808,
+      "event_ticks" : 7249218526324,
+      "latency_ms" : 67.395166666666668
+    },
+    {
+      "callback_ms_after_display" : -6.3317499999999995,
+      "display_ticks" : 7249224143775,
+      "event_ticks" : 7249222590034,
+      "latency_ms" : 64.739208333333337
+    },
+    {
+      "callback_ms_after_display" : -7.1408333333333331,
+      "display_ticks" : 7249228143737,
+      "event_ticks" : 7249226606124,
+      "latency_ms" : 64.067208333333326
+    },
+    {
+      "callback_ms_after_display" : -3.9284166666666667,
+      "display_ticks" : 7249232143702,
+      "event_ticks" : 7249230644656,
+      "latency_ms" : 62.460249999999995
+    },
+    {
+      "callback_ms_after_display" : -9.0647083333333338,
+      "display_ticks" : 7249235743670,
+      "event_ticks" : 7249234227595,
+      "latency_ms" : 63.169791666666661
+    },
+    {
+      "callback_ms_after_display" : -8.6417083333333338,
+      "display_ticks" : 7249239743635,
+      "event_ticks" : 7249238289906,
+      "latency_ms" : 60.572041666666664
+    },
+    {
+      "callback_ms_after_display" : -7.1329166666666666,
+      "display_ticks" : 7249243343603,
+      "event_ticks" : 7249241955098,
+      "latency_ms" : 57.854374999999997
+    },
+    {
+      "callback_ms_after_display" : -8.9808749999999993,
+      "display_ticks" : 7249247343569,
+      "event_ticks" : 7249245925108,
+      "latency_ms" : 59.102541666666667
+    },
+    {
+      "callback_ms_after_display" : -8.878541666666667,
+      "display_ticks" : 7249250943535,
+      "event_ticks" : 7249249590520,
+      "latency_ms" : 56.375624999999999
+    },
+    {
+      "callback_ms_after_display" : -8.2399583333333339,
+      "display_ticks" : 7249254943499,
+      "event_ticks" : 7249253586138,
+      "latency_ms" : 56.556708333333333
+    },
+    {
+      "callback_ms_after_display" : -4.7536666666666667,
+      "display_ticks" : 7249259743457,
+      "event_ticks" : 7249258231291,
+      "latency_ms" : 63.006916666666662
+    },
+    {
+      "callback_ms_after_display" : -8.3310416666666658,
+      "display_ticks" : 7249262943426,
+      "event_ticks" : 7249261662170,
+      "latency_ms" : 53.385666666666665
+    },
+    {
+      "callback_ms_after_display" : -4.7833333333333332,
+      "display_ticks" : 7249266943390,
+      "event_ticks" : 7249265491111,
+      "latency_ms" : 60.511624999999995
+    },
+    {
+      "callback_ms_after_display" : -8.8958333333333321,
+      "display_ticks" : 7249270543359,
+      "event_ticks" : 7249269020389,
+      "latency_ms" : 63.45708333333333
+    },
+    {
+      "callback_ms_after_display" : -8.5576666666666661,
+      "display_ticks" : 7249274543322,
+      "event_ticks" : 7249273004512,
+      "latency_ms" : 64.117083333333326
+    },
+    {
+      "callback_ms_after_display" : -7.5878333333333332,
+      "display_ticks" : 7249278143290,
+      "event_ticks" : 7249276721752,
+      "latency_ms" : 59.23075
+    },
+    {
+      "callback_ms_after_display" : -6.5819583333333327,
+      "display_ticks" : 7249282143251,
+      "event_ticks" : 7249280739218,
+      "latency_ms" : 58.501374999999996
+    },
+    {
+      "callback_ms_after_display" : -4.2436666666666669,
+      "display_ticks" : 7249285743218,
+      "event_ticks" : 7249284316127,
+      "latency_ms" : 59.462125
+    },
+    {
+      "callback_ms_after_display" : -8.5693333333333328,
+      "display_ticks" : 7249289743181,
+      "event_ticks" : 7249288353280,
+      "latency_ms" : 57.912541666666662
+    },
+    {
+      "callback_ms_after_display" : -8.6259999999999994,
+      "display_ticks" : 7249293343148,
+      "event_ticks" : 7249292032476,
+      "latency_ms" : 54.611333333333334
+    },
+    {
+      "callback_ms_after_display" : -7.7210000000000001,
+      "display_ticks" : 7249297343113,
+      "event_ticks" : 7249296023570,
+      "latency_ms" : 54.980958333333334
+    },
+    {
+      "callback_ms_after_display" : -6.9829583333333334,
+      "display_ticks" : 7249301343073,
+      "event_ticks" : 7249299795826,
+      "latency_ms" : 64.468625000000003
+    },
+    {
+      "callback_ms_after_display" : -4.6255416666666669,
+      "display_ticks" : 7249304943043,
+      "event_ticks" : 7249303372393,
+      "latency_ms" : 65.443749999999994
+    },
+    {
+      "callback_ms_after_display" : -8.6435833333333338,
+      "display_ticks" : 7249308943003,
+      "event_ticks" : 7249307400816,
+      "latency_ms" : 64.257791666666662
+    },
+    {
+      "callback_ms_after_display" : -8.1336666666666666,
+      "display_ticks" : 7249312542970,
+      "event_ticks" : 7249311057334,
+      "latency_ms" : 61.901499999999999
+    },
+    {
+      "callback_ms_after_display" : -7.3696250000000001,
+      "display_ticks" : 7249316542935,
+      "event_ticks" : 7249315138381,
+      "latency_ms" : 58.523083333333332
+    },
+    {
+      "callback_ms_after_display" : -6.686375,
+      "display_ticks" : 7249320142898,
+      "event_ticks" : 7249318770241,
+      "latency_ms" : 57.194041666666664
+    },
+    {
+      "callback_ms_after_display" : -6.6882083333333329,
+      "display_ticks" : 7249324142861,
+      "event_ticks" : 7249322846619,
+      "latency_ms" : 54.010083333333334
+    },
+    {
+      "callback_ms_after_display" : -4.5095416666666663,
+      "display_ticks" : 7249327742826,
+      "event_ticks" : 7249326351243,
+      "latency_ms" : 57.982624999999999
+    },
+    {
+      "callback_ms_after_display" : -8.9543749999999989,
+      "display_ticks" : 7249331742788,
+      "event_ticks" : 7249330411545,
+      "latency_ms" : 55.468458333333331
+    },
+    {
+      "callback_ms_after_display" : -8.4447499999999991,
+      "display_ticks" : 7249335742750,
+      "event_ticks" : 7249334068953,
+      "latency_ms" : 69.741541666666663
+    },
+    {
+      "callback_ms_after_display" : -8.4878749999999989,
+      "display_ticks" : 7249339342716,
+      "event_ticks" : 7249337705332,
+      "latency_ms" : 68.224333333333334
+    },
+    {
+      "callback_ms_after_display" : -8.1415833333333332,
+      "display_ticks" : 7249343342676,
+      "event_ticks" : 7249341703254,
+      "latency_ms" : 68.309249999999992
+    },
+    {
+      "callback_ms_after_display" : -8.0538333333333334,
+      "display_ticks" : 7249346942642,
+      "event_ticks" : 7249345399827,
+      "latency_ms" : 64.283958333333331
+    },
+    {
+      "callback_ms_after_display" : -7.8252916666666668,
+      "display_ticks" : 7249350942603,
+      "event_ticks" : 7249349438770,
+      "latency_ms" : 62.659708333333334
+    },
+    {
+      "callback_ms_after_display" : -7.3037083333333328,
+      "display_ticks" : 7249354542568,
+      "event_ticks" : 7249353164938,
+      "latency_ms" : 57.401249999999997
+    },
+    {
+      "callback_ms_after_display" : -6.5211249999999996,
+      "display_ticks" : 7249358542530,
+      "event_ticks" : 7249357154969,
+      "latency_ms" : 57.815041666666666
+    },
+    {
+      "callback_ms_after_display" : -4.355833333333333,
+      "display_ticks" : 7249362142494,
+      "event_ticks" : 7249360719471,
+      "latency_ms" : 59.292625000000001
+    },
+    {
+      "callback_ms_after_display" : -8.6852083333333336,
+      "display_ticks" : 7249366142455,
+      "event_ticks" : 7249364698369,
+      "latency_ms" : 60.170249999999996
+    },
+    {
+      "callback_ms_after_display" : -8.4457916666666666,
+      "display_ticks" : 7249369742421,
+      "event_ticks" : 7249368376536,
+      "latency_ms" : 56.911874999999995
+    },
+    {
+      "callback_ms_after_display" : -6.7951249999999996,
+      "display_ticks" : 7249374142379,
+      "event_ticks" : 7249372486786,
+      "latency_ms" : 68.983041666666665
+    },
+    {
+      "callback_ms_after_display" : -4.3220416666666663,
+      "display_ticks" : 7249378142339,
+      "event_ticks" : 7249376509474,
+      "latency_ms" : 68.036041666666662
+    },
+    {
+      "callback_ms_after_display" : -8.4467499999999998,
+      "display_ticks" : 7249381742304,
+      "event_ticks" : 7249380120481,
+      "latency_ms" : 67.575958333333332
+    },
+    {
+      "callback_ms_after_display" : -9.1662083333333335,
+      "display_ticks" : 7249385742265,
+      "event_ticks" : 7249384152466,
+      "latency_ms" : 66.241624999999999
+    },
+    {
+      "callback_ms_after_display" : -8.6706249999999994,
+      "display_ticks" : 7249389342231,
+      "event_ticks" : 7249387804965,
+      "latency_ms" : 64.052750000000003
+    },
+    {
+      "callback_ms_after_display" : -8.5973333333333333,
+      "display_ticks" : 7249393342192,
+      "event_ticks" : 7249391832077,
+      "latency_ms" : 62.921458333333334
+    },
+    {
+      "callback_ms_after_display" : -6.8096249999999996,
+      "display_ticks" : 7249396942158,
+      "event_ticks" : 7249395511270,
+      "latency_ms" : 59.620333333333335
+    },
+    {
+      "callback_ms_after_display" : -4.7013749999999996,
+      "display_ticks" : 7249400942120,
+      "event_ticks" : 7249399552250,
+      "latency_ms" : 57.911249999999995
+    },
+    {
+      "callback_ms_after_display" : -3.6859999999999999,
+      "display_ticks" : 7249404542088,
+      "event_ticks" : 7249403117357,
+      "latency_ms" : 59.363791666666664
+    },
+    {
+      "callback_ms_after_display" : -6.9993333333333334,
+      "display_ticks" : 7249408942046,
+      "event_ticks" : 7249407539426,
+      "latency_ms" : 58.442499999999995
+    },
+    {
+      "callback_ms_after_display" : -6.8991249999999997,
+      "display_ticks" : 7249412942006,
+      "event_ticks" : 7249411315049,
+      "latency_ms" : 67.789874999999995
+    },
+    {
+      "callback_ms_after_display" : -2.4906250000000001,
+      "display_ticks" : 7249417341966,
+      "event_ticks" : 7249415786898,
+      "latency_ms" : 64.794499999999999
+    },
+    {
+      "callback_ms_after_display" : -8.2686250000000001,
+      "display_ticks" : 7249421741923,
+      "event_ticks" : 7249420063869,
+      "latency_ms" : 69.918916666666661
+    },
+    {
+      "callback_ms_after_display" : -7.977875,
+      "display_ticks" : 7249425341891,
+      "event_ticks" : 7249423857735,
+      "latency_ms" : 61.839833333333331
+    },
+    {
+      "callback_ms_after_display" : -6.3140833333333335,
+      "display_ticks" : 7249429341856,
+      "event_ticks" : 7249427803674,
+      "latency_ms" : 64.090916666666658
+    },
+    {
+      "callback_ms_after_display" : -6.0086249999999994,
+      "display_ticks" : 7249432941822,
+      "event_ticks" : 7249431521896,
+      "latency_ms" : 59.163583333333328
+    },
+    {
+      "callback_ms_after_display" : -2.24675,
+      "display_ticks" : 7249436941784,
+      "event_ticks" : 7249435424140,
+      "latency_ms" : 63.235166666666665
+    },
+    {
+      "callback_ms_after_display" : -8.4454166666666666,
+      "display_ticks" : 7249440941747,
+      "event_ticks" : 7249439529183,
+      "latency_ms" : 58.856833333333334
+    },
+    {
+      "callback_ms_after_display" : -7.5198749999999999,
+      "display_ticks" : 7249444941711,
+      "event_ticks" : 7249443592976,
+      "latency_ms" : 56.197291666666665
+    },
+    {
+      "callback_ms_after_display" : -4.4354583333333331,
+      "display_ticks" : 7249448941675,
+      "event_ticks" : 7249447313659,
+      "latency_ms" : 67.834000000000003
+    },
+    {
+      "callback_ms_after_display" : -8.8502083333333328,
+      "display_ticks" : 7249453341635,
+      "event_ticks" : 7249452015580,
+      "latency_ms" : 55.252291666666665
+    },
+    {
+      "callback_ms_after_display" : -7.3957499999999996,
+      "display_ticks" : 7249457341601,
+      "event_ticks" : 7249455700559,
+      "latency_ms" : 68.376750000000001
+    },
+    {
+      "callback_ms_after_display" : -7.3484583333333333,
+      "display_ticks" : 7249460941566,
+      "event_ticks" : 7249459403287,
+      "latency_ms" : 64.094958333333338
+    },
+    {
+      "callback_ms_after_display" : -6.667958333333333,
+      "display_ticks" : 7249464941530,
+      "event_ticks" : 7249463411754,
+      "latency_ms" : 63.740666666666662
+    },
+    {
+      "callback_ms_after_display" : -4.207958333333333,
+      "display_ticks" : 7249468541499,
+      "event_ticks" : 7249466961988,
+      "latency_ms" : 65.812958333333327
+    },
+    {
+      "callback_ms_after_display" : -8.6587916666666658,
+      "display_ticks" : 7249472541465,
+      "event_ticks" : 7249470954256,
+      "latency_ms" : 66.133708333333331
+    },
+    {
+      "callback_ms_after_display" : -8.8425833333333337,
+      "display_ticks" : 7249476141433,
+      "event_ticks" : 7249474640710,
+      "latency_ms" : 62.530124999999998
+    },
+    {
+      "callback_ms_after_display" : -7.8901249999999994,
+      "display_ticks" : 7249480141395,
+      "event_ticks" : 7249478681619,
+      "latency_ms" : 60.823999999999998
+    },
+    {
+      "callback_ms_after_display" : -7.0715833333333329,
+      "display_ticks" : 7249483741364,
+      "event_ticks" : 7249482372696,
+      "latency_ms" : 57.027833333333334
+    },
+    {
+      "callback_ms_after_display" : -9.1794999999999991,
+      "display_ticks" : 7249487741327,
+      "event_ticks" : 7249486351129,
+      "latency_ms" : 57.924916666666668
+    },
+    {
+      "callback_ms_after_display" : -8.4532916666666669,
+      "display_ticks" : 7249491341293,
+      "event_ticks" : 7249490010719,
+      "latency_ms" : 55.440583333333329
+    },
+    {
+      "callback_ms_after_display" : -7.0622916666666669,
+      "display_ticks" : 7249495341260,
+      "event_ticks" : 7249494053928,
+      "latency_ms" : 53.638833333333331
+    },
+    {
+      "callback_ms_after_display" : -9.0328749999999989,
+      "display_ticks" : 7249499341224,
+      "event_ticks" : 7249497701536,
+      "latency_ms" : 68.320333333333338
+    }
+  ],
+  "input_summary" : {
+    "count" : 120,
+    "max_ms" : 69.918916666666661,
+    "p50_ms" : 61.901499999999999,
+    "p95_ms" : 68.962583333333328,
+    "p99_ms" : 69.876374999999996
+  },
+  "probe" : [
+    630,
+    176,
+    58,
+    26
+  ],
+  "probe_background_luma" : 255,
+  "retina_scale" : 2,
+  "scroll_events" : [
+    7249530511488,
+    7249530928192,
+    7249531318568,
+    7249531730643,
+    7249532138872,
+    7249532527936,
+    7249532922266,
+    7249533373343,
+    7249533735108,
+    7249534109247,
+    7249534512776,
+    7249534990824,
+    7249535362001,
+    7249535763788,
+    7249536117302,
+    7249536523868,
+    7249536953330,
+    7249537329208,
+    7249537756187,
+    7249538122497,
+    7249538528949,
+    7249538925459,
+    7249539358455,
+    7249539756006,
+    7249540153136,
+    7249540516302,
+    7249540914043,
+    7249541362977,
+    7249541765208,
+    7249542125020,
+    7249542531497,
+    7249542915214,
+    7249543329183,
+    7249543714003,
+    7249544115172,
+    7249544531095,
+    7249544981512,
+    7249545328933,
+    7249545731135,
+    7249546116001,
+    7249546604427,
+    7249546964476,
+    7249547353281,
+    7249547726683,
+    7249548130909,
+    7249548552429,
+    7249548959140,
+    7249549371587,
+    7249549713753,
+    7249550142762,
+    7249550521338,
+    7249550936253,
+    7249551344427,
+    7249551771446,
+    7249552135881,
+    7249552526744,
+    7249552962375,
+    7249553317372,
+    7249553744312,
+    7249554167739,
+    7249554516681
+  ],
+  "scroll_frame_ticks" : [
+    7249530540939
+  ],
+  "scroll_max_gap_ms" : 998.98924999999997,
+  "scroll_seconds" : 1.0002163749999999,
+  "scroll_summary" : {
+    "count" : 0,
+    "max_ms" : null,
+    "p50_ms" : null,
+    "p95_ms" : null,
+    "p99_ms" : null
+  },
+  "scroll_warmup_events" : 60,
+  "theme" : "light",
+  "tick_ms" : 4.1666666666666665e-05,
+  "window_height" : 900,
+  "window_width" : 1440
+}
