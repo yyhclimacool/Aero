@@ -8,13 +8,15 @@ run_name=$4
 window_script=${5:A}
 count=${6:-200}
 duration=${7:-30}
+scenario=${8:-P1}
 here=${0:A:h}
 state="$root/$run_name-state"
 mkdir -p "$root"
 mkdir "$state"
 mkdir "$state/vault" "$state/application"
-python3 "$here/fixture.py" "$state/vault"
-cp "$state/vault/P1.md" "$state/P1-original.md"
+python3 "$here/fixture.py" "$state/vault" --scenario "$scenario"
+note="$state/vault/$scenario.md"
+cp "$note" "$state/original.md"
 cd "$state/application"
 env -u HOME -u USERPROFILE "$binary" "$state/vault" </dev/null > "$root/$run_name-app.log" 2>&1 &
 aero_pid=$!
@@ -34,7 +36,7 @@ for attempt in {1..40}; do
     sleep 0.25
 done
 [[ -n "$p1_window" ]]
-export AERO_P1_NOTE="$state/vault/P1.md"
+export AERO_P1_NOTE="$note"
 export AERO_P1_SETUP_IMAGE="$root/$run_name-window.png"
 (
     while kill -0 "$aero_pid" 2>/dev/null; do
@@ -44,4 +46,4 @@ export AERO_P1_SETUP_IMAGE="$root/$run_name-window.png"
 ) > "$root/$run_name-rss.csv" &
 rss_pid=$!
 swift -O -module-cache-path "$root/swift-cache" "$here/window-perf.swift" sample "$aero_pid" "$theme" 660 188 630 176 58 26 "$count" "$duration" "$root/$run_name.json" 2>&1 | tee "$root/$run_name-measure.log"
-cmp "$state/P1-original.md" "$state/vault/P1.md"
+cmp "$state/original.md" "$note"

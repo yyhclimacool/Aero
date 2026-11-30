@@ -1388,10 +1388,7 @@ fn block_color_is_written_at_the_block_end_and_painted_in_preview(cx: &mut TestA
     cx.simulate_keystrokes("escape");
     let quads = quads_of(cx, content_color(aero_core::colors::Slot::Background, "yellow"));
     let first = quads.first().expect("上色的块必须有底色");
-    assert!(
-        quads.iter().all(|quad| quad.bounds == first.bounds),
-        "只有上色的那一块有底色: {quads:?}"
-    );
+    assert!(quads.iter().all(|quad| quad.bounds == first.bounds), "只有上色的那一块有底色: {quads:?}");
     cx.simulate_keystrokes("cmd-z");
     assert_eq!(text(&editor, cx), source);
     assert!(quads_of(cx, content_color(aero_core::colors::Slot::Background, "yellow")).is_empty());
@@ -1735,16 +1732,16 @@ fn enter_places_an_empty_row_between_container_children(cx: &mut TestAppContext)
     let (_dir, _vault, _path, editor) = open(cx, ":::highlight\nfirst {.red}\n\nsecond\n:::\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
-    let (first, second) = cx.update(|_, cx| {
-        (editor.read(cx).units[0].id, editor.read(cx).units[1].id)
-    });
+    let (first, second) = cx.update(|_, cx| (editor.read(cx).units[0].id, editor.read(cx).units[1].id));
     focus_unit(&editor, 0, cx);
     cx.simulate_keystrokes("enter escape");
     settle(cx);
     let offset = cx.update(|_, cx| editor.read(cx).empty_slots[0].range.start);
     let empty = cx.debug_bounds(Box::leak(format!("empty-paragraph-{offset}").into_boxed_str())).unwrap();
-    let first = cx.debug_bounds(Box::leak(format!("unit-{first}", first = first.0).into_boxed_str())).unwrap();
-    let second = cx.debug_bounds(Box::leak(format!("unit-{second}", second = second.0).into_boxed_str())).unwrap();
+    let first =
+        cx.debug_bounds(Box::leak(format!("unit-{first}", first = first.0).into_boxed_str())).unwrap();
+    let second =
+        cx.debug_bounds(Box::leak(format!("unit-{second}", second = second.0).into_boxed_str())).unwrap();
     assert!(first.bottom() <= empty.top(), "空行应在第一段之后: {first:?} {empty:?}");
     assert!(empty.bottom() <= second.top(), "空行不能排到容器或第二段之后: {empty:?} {second:?}");
 }

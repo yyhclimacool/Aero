@@ -37,7 +37,7 @@ mod workspace;
 
 use std::path::PathBuf;
 
-use gpui_kit::component::{Root, TitleBar};
+use gpui_kit::component::{Root, Theme, TitleBar};
 use gpui_kit::*;
 
 use crate::workspace::Workspace;
@@ -48,6 +48,11 @@ fn ui_parked() -> bool {
     return ui_channel::parked();
     #[cfg(not(debug_assertions))]
     false
+}
+
+fn sync_window_theme(window: &mut Window, cx: &mut App) {
+    Theme::sync_system_appearance(Some(window), cx);
+    colors::apply_text_selection(cx);
 }
 
 fn main() {
@@ -64,7 +69,6 @@ fn main() {
 
     gpui_kit::application().with_assets(branding::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
-        colors::apply_text_selection(cx);
         actions::init(cx);
         branding::set_application_icon();
         diagnostics::start_heartbeat(cx);
@@ -92,8 +96,14 @@ fn main() {
         cx.spawn(async move |cx| {
             let window = cx
                 .open_window(options, |window, cx| {
-                    let workspace =
-                        cx.new(|cx| Workspace::new(initial_vault, paths::app_data_dir(), window, cx));
+                    sync_window_theme(window, cx);
+                    let workspace = cx.new(|cx| {
+                        cx.observe_window_appearance(window, |_, window, cx| {
+                            sync_window_theme(window, cx);
+                        })
+                        .detach();
+                        Workspace::new(initial_vault, paths::app_data_dir(), window, cx)
+                    });
                     cx.new(|cx| Root::new(workspace, window, cx))
                 })
                 .expect("failed to open window");

@@ -140,6 +140,8 @@ func resize(_ pid: pid_t) throws -> CGRect {
     guard resized == .success, moved == .success else {
         throw Failure("Could not configure the target window: \(resized.rawValue), \(moved.rawValue).")
     }
+    _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     return CGRect(origin: origin, size: size)
 }
 
@@ -173,15 +175,10 @@ final class Input {
     }
 
     @discardableResult
-    func key(_ code: CGKeyCode, text: String? = nil, flags: CGEventFlags = []) throws -> UInt64 {
+    func key(_ code: CGKeyCode, flags: CGEventFlags = []) throws -> UInt64 {
         try ensureFocused()
         let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
         let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)!
-        if let text {
-            let units = Array(text.utf16)
-            down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-            up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-        }
         down.flags = flags
         up.flags = flags
         let tick = mach_absolute_time()
@@ -262,6 +259,7 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
     _ = running.activate()
     try await sleep(0.4)
     let geometry = try resize(pid)
+    try await sleep(0.4)
     let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
     guard let window = content.windows.first(where: {
         $0.owningApplication?.processID == pid && $0.windowLayer == 0
@@ -296,19 +294,18 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
     try await stream.startCapture()
     do {
         try input.click(clickX, clickY)
-        try input.key(124, flags: .maskCommand)
+        let cursorEnd = try input.key(124, flags: .maskCommand)
         try await sleep(0.7)
-        guard let blank = frames.snapshot().last else { throw Failure("No initial frame.") }
+        let blankFrames = frames.snapshot().filter { ms(cursorEnd, $0.display) >= 100 }
+        guard let blank = blankFrames.last else { throw Failure("No initial frame.") }
         let background = blank.probe.sorted()[blank.probe.count / 2]
         guard (background < 128) == (theme == "dark") else {
             throw Failure("Compositor pixels do not match expected \(theme) theme: \(background).")
         }
-        let first = try input.key(46, text: "M")
+        let first = try input.key(46, flags: .maskShift)
         let calibration = try frames.awaitFrame(from: first) { frame in
             zip(frame.probe, blank.probe).filter { abs(Int($0) - Int($1)) > 50 }.count >= 30
         }
-        try await sleep(0.15)
-        let reference = frames.snapshot().last ?? calibration
         guard let note = ProcessInfo.processInfo.environment["AERO_P1_NOTE"] else {
             throw Failure("AERO_P1_NOTE must point to the isolated fixture for glyph verification.")
         }
@@ -317,31 +314,48 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
         guard saved.contains(" · ENDM\n") else {
             throw Failure("The warm-up event did not commit the expected M glyph to the isolated source.")
         }
-        // Require changed pixels across several columns so blinking the thin caret cannot match.
-        let mask = zip(reference.probe, blank.probe).enumerated().compactMap { index, pair in
-            abs(Int(pair.0) - Int(pair.1)) > 50 ? index : nil
+        let glyphFrames = frames.snapshot().filter { $0.display >= calibration.display }
+        guard let reference = glyphFrames.last else { throw Failure("No settled glyph frame.") }
+        // The caret blinks between input trials. Only compare pixels stable within both states.
+        let mask = reference.probe.indices.filter { index in
+            let before = Int(blank.probe[index])
+            let after = Int(reference.probe[index])
+            return abs(after - before) > 50
+                && blankFrames.allSatisfy { abs(Int($0.probe[index]) - before) <= 20 }
+                && glyphFrames.allSatisfy { abs(Int($0.probe[index]) - after) <= 20 }
         }
         guard Set(mask.map { $0 % box.width }).count >= 6 else {
             throw Failure("Glyph calibration only matched a narrow cursor or the wrong pixel region.")
         }
+        let useBackspace = ProcessInfo.processInfo.environment["AERO_P1_RESET"] == "backspace"
+        let resetKey: CGKeyCode = useBackspace ? 51 : 6
+        let resetFlags: CGEventFlags = useBackspace ? [] : .maskCommand
         func matches(_ frame: Frame, _ wanted: Frame) -> Bool {
             mask.filter { abs(Int(frame.probe[$0]) - Int(wanted.probe[$0])) <= 20 }.count * 10 >= mask.count * 9
         }
-        let erased = try input.key(51)
-        _ = try frames.awaitFrame(from: erased) { matches($0, blank) }
+        fputs("Validated warm-up glyph and stable mask of \(mask.count) pixels\n", stderr)
+        func awaitGlyph(from tick: UInt64, matching expected: Frame, stage: String) throws -> Frame {
+            do {
+                return try frames.awaitFrame(from: tick) { matches($0, expected) }
+            } catch {
+                throw Failure("\(stage): \(error)")
+            }
+        }
+        let reset = try input.key(resetKey, flags: resetFlags)
+        _ = try awaitGlyph(from: reset, matching: blank, stage: "Reset warm-up glyph")
         var keyRows: [[String: Any]] = []
         for trial in 0 ..< count + 15 {
             // Vary the event phase against the 60 Hz compositor clock.
             try await sleep(0.038 + Double((trial * 17) % 31) / 1000)
-            let posted = try input.key(46, text: "M")
-            let appeared = try frames.awaitFrame(from: posted) { matches($0, reference) }
+            let posted = try input.key(46, flags: .maskShift)
+            let appeared = try awaitGlyph(from: posted, matching: reference, stage: "Insert glyph in trial \(trial + 1)")
             if trial >= 15 {
                 keyRows.append(["event_ticks": posted, "display_ticks": appeared.display,
                                 "latency_ms": ms(posted, appeared.display),
                                 "callback_ms_after_display": ms(appeared.display, appeared.callback)])
             }
-            let deleted = try input.key(51)
-            _ = try frames.awaitFrame(from: deleted) { matches($0, blank) }
+            let reset = try input.key(resetKey, flags: resetFlags)
+            _ = try awaitGlyph(from: reset, matching: blank, stage: "Reset glyph in trial \(trial + 1)")
         }
         fputs("Captured \(keyRows.count) valid glyph trials, mask \(mask.count) pixels\n", stderr)
         // Remove selection and move clear of the layout probe before the scroll scenario.
@@ -375,6 +389,7 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
             "window_height": window.frame.height, "retina_scale": filter.pointPixelScale,
             "probe_background_luma": background,
             "glyph_probe_mask_pixels": mask.count, "calibrated_glyph": "M", "input_samples": keyRows,
+            "glyph_reset": useBackspace ? "backspace" : "undo",
             "input_summary": summary(keyRows.map { $0["latency_ms"] as! Double }),
             "scroll_seconds": ms(scrollStart, end) / 1000, "scroll_warmup_events": scrollWarmup, "scroll_events": sent,
             "captured_scroll_frames": scrolling.count, "scroll_frame_ticks": displayed.map(\.display),
