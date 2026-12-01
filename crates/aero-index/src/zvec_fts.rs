@@ -1,6 +1,6 @@
 //! `FullTextIndex` 的 zvec 实现（ADR 0003 / 方案 10.3）。
 //!
-//! One collection per vault: `search_text` indexes title + aliases + body (jieba + lowercase).
+//! One collection per workspace: `search_text` indexes title + aliases + body (jieba + lowercase).
 //! Display title/body and losslessly encoded aliases are stored separately; tags retain their filters.
 //! 写路径只用 `upsert` / `delete(pk)`；`delete_by_filter` 会留下僵尸主键（ADR 0003），这里不暴露。
 //! zvec 是进程级全局状态，`initialize()` 只做一次；API 同步，调用方放到后台线程。
@@ -75,6 +75,25 @@ impl ZvecFts {
     /// 例外：引擎报"锁不上"说明这份索引正被另一个进程（或本进程里还没关掉的旧句柄）打开着，
     /// 此时**不能**删目录——会把别人正在用的段文件抽掉，对方的后台线程随即段错误。原样报错，搜索不可用、编辑照常。
     pub fn open(dir: &Path) -> Result<Self, IndexError> {
+        Self::open_with_recovery_marker(dir, || Ok(()))
+    }
+
+    /// Open a copied collection for queries, preserving any error from the snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if the copy is incomplete or incompatible with zvec.
+    pub fn open_snapshot(dir: &Path) -> Result<Self, IndexError> {
+        ensure_initialized()?;
+        let mut options = options()?;
+        options.set_read_only(true).map_err(engine)?;
+        let col = Collection::open(&dir.to_string_lossy(), Some(&options)).map_err(engine)?;
+        Ok(Self { dir: dir.to_path_buf(), col: Some(col), recreated: false })
+    }
+
+    pub(crate) fn open_with_recovery_marker(
+        dir: &Path,
+        mark_recovery: impl FnOnce() -> Result<(), IndexError>,
+    ) -> Result<Self, IndexError> {
         ensure_initialized()?;
         let (col, recreated) =
             if dir.is_dir() && dir.read_dir().map(|mut d| d.next().is_some()).unwrap_or(false) {
@@ -88,11 +107,13 @@ impl ZvecFts {
                     }
                     Err(e) => {
                         log::warn!("cannot open fts index at {}: {e}; rebuilding", dir.display());
+                        mark_recovery()?;
                         std::fs::remove_dir_all(dir).map_err(|e| IndexError::Engine(e.to_string()))?;
                         (create(dir)?, true)
                     }
                 }
             } else {
+                mark_recovery()?;
                 (create(dir)?, true)
             };
         Ok(ZvecFts { dir: dir.to_path_buf(), col: Some(col), recreated })

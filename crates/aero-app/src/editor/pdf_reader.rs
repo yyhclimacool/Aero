@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use aero_core::{BlockId, VaultPath};
+use aero_core::{BlockId, WorkspacePath};
 use gpui_kit::base::Disableable as _;
 use gpui_kit::base::input::{Enter, Escape, InputEvent, InputState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -100,7 +100,7 @@ impl ResizeDrag {
 pub(super) struct PdfReader {
     editor: WeakEntity<super::Editor>,
     block: BlockId,
-    path: VaultPath,
+    path: WorkspacePath,
     source: String,
     prop_page: u32,
     width: u32,
@@ -125,7 +125,7 @@ pub(super) struct PdfReader {
 /// Values from the Markdown embed. Scrolling and local page jumps live in the reader.
 #[derive(Clone)]
 pub(super) struct PdfSource {
-    pub(super) path: VaultPath,
+    pub(super) path: WorkspacePath,
     pub(super) markdown: String,
     pub(super) page: u32,
     pub(super) width: u32,
@@ -738,7 +738,7 @@ mod tests {
         viewport_height,
     };
     use crate::render::RenderService;
-    use aero_core::{Vault, VaultPath};
+    use aero_core::{Workspace, WorkspacePath};
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use std::sync::Arc;
 
@@ -751,18 +751,18 @@ mod tests {
         let source = "![[paper.pdf#page=1|400]]\n";
         std::fs::write(dir.path().join("a.md"), source).unwrap();
         std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let note = VaultPath::new("a.md").unwrap();
-        let (doc, stamp) = Editor::load(vault.clone(), note.clone()).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let note = WorkspacePath::new("a.md").unwrap();
+        let (doc, stamp) = Editor::load(workspace.clone(), note.clone()).unwrap();
         let block = doc.blocks().roots[0].id;
-        let service = cx.new(|_| RenderService::new(vault.clone(), cache.path().to_path_buf()));
-        let (editor, _) = cx.add_window_view(|_, cx| Editor::new(vault, note, doc, stamp, cx));
+        let service = cx.new(|_| RenderService::new(workspace.clone(), cache.path().to_path_buf()));
+        let (editor, _) = cx.add_window_view(|_, cx| Editor::new(workspace, note, doc, stamp, cx));
         let reader = cx.new(|cx| {
             PdfReader::new(
                 editor.downgrade(),
                 block,
                 PdfSource {
-                    path: VaultPath::new("paper.pdf").unwrap(),
+                    path: WorkspacePath::new("paper.pdf").unwrap(),
                     markdown: source.into(),
                     page: 1,
                     width: 400,
@@ -846,7 +846,9 @@ mod tests {
             .replace("/Kids [3 0 R 4 0 R] /Count 2", "/Kids [3 0 R      ] /Count 1");
         std::fs::write(dir.path().join("paper.pdf"), replacement).unwrap();
         cx.update(|_, cx| {
-            service.update(cx, |service, cx| service.invalidate(&[VaultPath::new("paper.pdf").unwrap()], cx));
+            service.update(cx, |service, cx| {
+                service.invalidate(&[WorkspacePath::new("paper.pdf").unwrap()], cx)
+            });
             reader.update(cx, |reader, cx| {
                 reader.refresh_info(cx);
                 assert_eq!(reader.page_count(), None);

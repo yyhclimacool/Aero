@@ -705,10 +705,10 @@ impl Editor {
         self.hovered_link = hit;
     }
 
-    /// 打开链接：库内指针和笔记链接交给工作区，单方括号地址交给浏览器。
+    /// 打开链接：Workspace 内指针和笔记链接交给工作区，单方括号地址交给浏览器。
     fn follow_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((path, fragment)) = aero_core::links::decode_vault_url(url) {
-            cx.emit(EditorEvent::VaultLink { path, fragment });
+        if let Some((path, fragment)) = aero_core::links::decode_workspace_url(url) {
+            cx.emit(EditorEvent::WorkspaceLink { path, fragment });
             return;
         }
         match aero_core::links::decode_note_url(url) {
@@ -722,7 +722,7 @@ impl Editor {
         &self,
         target: String,
         fragment: Option<String>,
-        origin: Option<&VaultPath>,
+        origin: Option<&WorkspacePath>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

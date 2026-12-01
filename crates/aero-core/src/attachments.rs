@@ -1,7 +1,7 @@
 //! 嵌入补全的附件目录与路径解析；只枚举图片 / PDF，不读取内容，不进入全文索引。
 
 use crate::links::{self, Resolution};
-use crate::{Vault, VaultError, VaultPath};
+use crate::{Workspace, WorkspaceError, WorkspacePath};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -22,7 +22,7 @@ impl Kind {
 
 #[derive(Clone, Debug)]
 pub struct Entry {
-    pub path: VaultPath,
+    pub path: WorkspacePath,
     pub kind: Kind,
 }
 
@@ -32,7 +32,7 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    pub fn new(paths: Vec<VaultPath>) -> Self {
+    pub fn new(paths: Vec<WorkspacePath>) -> Self {
         let mut entries: Vec<_> = paths
             .into_iter()
             .filter_map(|path| Kind::for_path(path.as_str()).map(|kind| Entry { path, kind }))
@@ -42,9 +42,9 @@ impl Catalog {
         Self { entries }
     }
 
-    /// 单个文件的增删（导入、保存、外部改动），不为一次变化重走整库。
+    /// 单个文件的增删（导入、保存、外部改动），不为一次变化重走整个 Workspace。
     /// 非附件后缀一律忽略；重复插入不会产生第二条。
-    pub fn update(&mut self, path: &VaultPath, exists: bool) {
+    pub fn update(&mut self, path: &WorkspacePath, exists: bool) {
         let Some(kind) = Kind::for_path(path.as_str()) else { return };
         match (self.entries.binary_search_by(|e| e.path.cmp(path)), exists) {
             (Ok(_), true) => {}
@@ -57,31 +57,31 @@ impl Catalog {
     }
 
     /// 与笔记枚举相同的忽略规则，但进入 `.assets`；不跟随符号链接。
-    pub fn read(vault: &Vault) -> Result<Self, VaultError> {
-        let mut walk = ignore::WalkBuilder::new(vault.root());
+    pub fn read(workspace: &Workspace) -> Result<Self, WorkspaceError> {
+        let mut walk = ignore::WalkBuilder::new(workspace.root());
         walk.hidden(true).git_ignore(true).require_git(false).follow_links(false);
-        let custom = vault.root().join(".aero/ignore");
+        let custom = workspace.root().join(".aero/ignore");
         if custom.is_file()
             && let Some(err) = walk.add_ignore(custom)
         {
-            return Err(VaultError::Walk(err.to_string()));
+            return Err(WorkspaceError::Walk(err.to_string()));
         }
         let mut paths = Vec::new();
         for entry in walk.build() {
-            let entry = entry.map_err(|e| VaultError::Walk(e.to_string()))?;
+            let entry = entry.map_err(|e| WorkspaceError::Walk(e.to_string()))?;
             if entry.file_type().is_some_and(|t| t.is_file())
                 && entry.path().to_str().and_then(Kind::for_path).is_some()
             {
-                paths.push(VaultPath::from_fs(vault.root(), entry.path())?);
+                paths.push(WorkspacePath::from_fs(workspace.root(), entry.path())?);
             }
         }
         Ok(Self::new(paths))
     }
 
-    /// 本篇附件目录 → 笔记相对路径 → 显式 vault 路径 → 唯一文件名。
+    /// 本篇附件目录 → 笔记相对路径 → 显式 workspace 路径 → 唯一文件名。
     /// 限定路径不存在时不退化为另一个同名文件；拒绝绝对路径与 `..`。
-    pub fn resolve(&self, target: &str, source: &VaultPath) -> Resolution {
-        let Ok(target) = VaultPath::new(target.trim()) else { return Resolution::Unresolved };
+    pub fn resolve(&self, target: &str, source: &WorkspacePath) -> Resolution {
+        let Ok(target) = WorkspacePath::new(target.trim()) else { return Resolution::Unresolved };
         if Kind::for_path(target.as_str()).is_none() {
             return Resolution::Unresolved;
         }
@@ -121,7 +121,7 @@ impl Catalog {
     }
 
     /// 优先短文件名；有冲突则限定路径，并以同一解析器验证目标。
-    pub fn target(&self, index: usize, source: &VaultPath) -> Option<String> {
+    pub fn target(&self, index: usize, source: &WorkspacePath) -> Option<String> {
         let path = &self.entries.get(index)?.path;
         let prefix = format!("{}/", source.parent());
         let relative = path.as_str().strip_prefix(&prefix).unwrap_or(path.as_str());
@@ -139,7 +139,7 @@ impl Catalog {
     }
 }
 
-fn resolution(paths: Vec<VaultPath>) -> Resolution {
+fn resolution(paths: Vec<WorkspacePath>) -> Resolution {
     match paths.as_slice() {
         [] => Resolution::Unresolved,
         [path] => Resolution::Resolved { path: path.clone(), fragment: None },
@@ -153,7 +153,7 @@ fn resolution(paths: Vec<VaultPath>) -> Resolution {
 /// 代码、数学、转义里的写法不算（与改名事务共用同一套扫描）。按出现次数计，与反链一致。
 #[derive(Debug, Default, Clone)]
 pub struct References {
-    counts: std::collections::BTreeMap<VaultPath, usize>,
+    counts: std::collections::BTreeMap<WorkspacePath, usize>,
 }
 
 impl References {
@@ -162,12 +162,15 @@ impl References {
         Self { counts }
     }
 
-    pub fn increment(&mut self, path: &VaultPath) {
+    pub fn increment(&mut self, path: &WorkspacePath) {
         *self.counts.entry(path.clone()).or_insert(0) += 1;
     }
 
     /// Resolve a detached index snapshot without holding the search engine lock.
-    pub fn from_targets(catalog: &Catalog, targets: impl IntoIterator<Item = (VaultPath, String)>) -> Self {
+    pub fn from_targets(
+        catalog: &Catalog,
+        targets: impl IntoIterator<Item = (WorkspacePath, String)>,
+    ) -> Self {
         let mut refs = Self::from_catalog(catalog);
         for (note, target) in targets {
             let bare = target.split(['#', '?']).next().unwrap_or(&target);
@@ -178,14 +181,14 @@ impl References {
         refs
     }
 
-    /// 扫描整库：枚举附件 + 读每篇笔记的正文。会读盘，放后台跑。
+    /// 扫描整个 Workspace：枚举附件 + 读每篇笔记的正文。会读盘，放后台跑。
     /// 个别笔记读不出来（权限、非 UTF-8）只跳过它，不让一篇坏文件毁掉整份报告。
-    pub fn read(vault: &Vault) -> Result<References, VaultError> {
-        let catalog = Catalog::read(vault)?;
+    pub fn read(workspace: &Workspace) -> Result<References, WorkspaceError> {
+        let catalog = Catalog::read(workspace)?;
         let mut counts: std::collections::BTreeMap<_, _> =
             catalog.entries.iter().map(|e| (e.path.clone(), 0)).collect();
-        for note in vault.notes()? {
-            let Ok((bytes, _)) = vault.read_bytes(&note) else { continue };
+        for note in workspace.notes()? {
+            let Ok((bytes, _)) = workspace.read_bytes(&note) else { continue };
             let Ok(text) = String::from_utf8(bytes) else { continue };
             let embeds = links::scan_embeds(&text).into_iter().map(|e| e.target);
             let markdown = crate::markdown_links::link_targets(&text);
@@ -201,12 +204,12 @@ impl References {
         Ok(References { counts })
     }
 
-    pub fn count(&self, path: &VaultPath) -> usize {
+    pub fn count(&self, path: &WorkspacePath) -> usize {
         self.counts.get(path).copied().unwrap_or(0)
     }
 
     /// 一次都没被引用的附件，按路径排序。
-    pub fn orphans(&self) -> Vec<&VaultPath> {
+    pub fn orphans(&self) -> Vec<&WorkspacePath> {
         self.counts.iter().filter(|(_, n)| **n == 0).map(|(p, _)| p).collect()
     }
 
@@ -235,15 +238,15 @@ pub fn referenced_targets(text: &str) -> Vec<String> {
 
 /// 把指向 `from` 的附件链接改成 `to` 的文件名。文件本身要由调用方改名。
 pub fn rewrite_references(
-    vault: &Vault,
-    from: &VaultPath,
-    to: &VaultPath,
-) -> Result<Vec<VaultPath>, VaultError> {
-    let catalog = Catalog::read(vault)?;
+    workspace: &Workspace,
+    from: &WorkspacePath,
+    to: &WorkspacePath,
+) -> Result<Vec<WorkspacePath>, WorkspaceError> {
+    let catalog = Catalog::read(workspace)?;
     let new_name = to.file_name();
     let mut updated = Vec::new();
-    for note in vault.notes()? {
-        let (bytes, _) = vault.read_bytes(&note)?;
+    for note in workspace.notes()? {
+        let (bytes, _) = workspace.read_bytes(&note)?;
         let Ok(mut text) = String::from_utf8(bytes) else { continue };
         let mut edits = Vec::new();
         for embed in links::scan_embeds(&text) {
@@ -284,13 +287,13 @@ pub fn rewrite_references(
         for range in edits {
             text.replace_range(range, new_name);
         }
-        vault.write_bytes(&note, text.as_bytes())?;
+        workspace.write_bytes(&note, text.as_bytes())?;
         updated.push(note);
     }
     Ok(updated)
 }
 
-/// 把 `./` 与 `../` 归到 vault 内的路径；越过根目录就当解析不了。
+/// 把 `./` 与 `../` 归到 workspace 内的路径；越过根目录就当解析不了。
 /// 不带 `.` 段的目标原样返回，仍由 [`Catalog::resolve`] 按"本篇 `.assets/` → 同级 → 唯一文件名"解析。
 fn rebase(dir: &str, target: &str) -> Option<String> {
     if !target.split('/').any(|seg| seg == "." || seg == "..") {
@@ -313,11 +316,11 @@ fn rebase(dir: &str, target: &str) -> Option<String> {
 /// 有原文件名就沿用（只取文件名、去掉危险字符），重名追加 `-2`、`-3`…；
 /// 剪贴板位图没有名字，用 ULID 后 8 位。分配到的路径此刻在磁盘上一定不存在。
 pub fn import_path(
-    vault: &Vault,
-    note: &VaultPath,
+    workspace: &Workspace,
+    note: &WorkspacePath,
     name: Option<&str>,
     extension: &str,
-) -> Option<VaultPath> {
+) -> Option<WorkspacePath> {
     let dir = note.assets_dir()?;
     let extension = extension.trim_start_matches('.').to_ascii_lowercase();
     let extension: String = extension.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
@@ -330,9 +333,9 @@ pub fn import_path(
     });
     (1..100).find_map(|n| {
         let file = if n == 1 { format!("{stem}.{extension}") } else { format!("{stem}-{n}.{extension}") };
-        let path = VaultPath::new(&format!("{dir}/{file}")).ok()?;
-        // 用 symlink_metadata：符号链接占位也算占用，导入不会顺着它写到 vault 外
-        std::fs::symlink_metadata(vault.fs_path(&path)).is_err().then_some(path)
+        let path = WorkspacePath::new(&format!("{dir}/{file}")).ok()?;
+        // 用 symlink_metadata：符号链接占位也算占用，导入不会顺着它写到 workspace 外
+        std::fs::symlink_metadata(workspace.fs_path(&path)).is_err().then_some(path)
     })
 }
 
@@ -346,19 +349,19 @@ fn safe_stem(name: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// 确认前检查文件仍存在且位于 vault 内；不把符号链接或目录当成候选文件。
-pub fn available(vault: &Vault, path: &VaultPath) -> bool {
-    let file = vault.fs_path(path);
+/// 确认前检查文件仍存在且位于 workspace 内；不把符号链接或目录当成候选文件。
+pub fn available(workspace: &Workspace, path: &WorkspacePath) -> bool {
+    let file = workspace.fs_path(path);
     std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file())
-        && file.canonicalize().is_ok_and(|p| p.starts_with(vault.root()))
+        && file.canonicalize().is_ok_and(|p| p.starts_with(workspace.root()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn path(s: &str) -> VaultPath {
-        VaultPath::new(s).unwrap()
+    fn path(s: &str) -> WorkspacePath {
+        WorkspacePath::new(s).unwrap()
     }
     fn catalog(paths: &[&str]) -> Catalog {
         Catalog::new(paths.iter().map(|p| path(p)).collect())
@@ -406,7 +409,7 @@ mod tests {
         assert!(catalog(&["a|b.png"]).target(0, &source).is_none());
     }
 
-    /// 导入一张图、删掉一张图都只动一条记录，解析结果跟着变，不用重扫整库。
+    /// 导入一张图、删掉一张图都只动一条记录，解析结果跟着变，不用重扫整个 Workspace。
     #[test]
     fn attachment_catalog_updates_single_entries_and_ignores_other_files() {
         let source = path("notes/a.md");
@@ -432,7 +435,7 @@ mod tests {
     #[test]
     fn attachment_catalog_reads_assets_but_obeys_hidden_and_ignore_rules() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         for file in [
             "note.assets/图.PNG",
             "assets/paper.pdf",
@@ -449,24 +452,24 @@ mod tests {
         }
         std::fs::write(dir.path().join(".gitignore"), "ignored.pdf\n").unwrap();
         std::fs::write(dir.path().join(".aero/ignore"), "private.jpg\n").unwrap();
-        let c = Catalog::read(&vault).unwrap();
+        let c = Catalog::read(&workspace).unwrap();
         assert_eq!(
             c.entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
             ["assets/paper.pdf", "note.assets/图.PNG", "other/photo.webp"]
         );
         assert_eq!(c.entries[0].kind, Kind::Pdf);
         assert_eq!(c.entries[1].kind, Kind::Image);
-        assert!(available(&vault, &c.entries[0].path));
-        std::fs::remove_file(vault.fs_path(&c.entries[0].path)).unwrap();
-        assert!(!available(&vault, &c.entries[0].path));
-        assert!(!available(&vault, &path("note.assets")));
+        assert!(available(&workspace, &c.entries[0].path));
+        std::fs::remove_file(workspace.fs_path(&c.entries[0].path)).unwrap();
+        assert!(!available(&workspace, &c.entries[0].path));
+        assert!(!available(&workspace, &path("note.assets")));
     }
 
     /// 引用计数与孤儿检测：嵌入、普通 Markdown 图片 / 链接、引用式定义都算，代码里的不算。
     #[test]
     fn attachment_references_count_real_uses_and_report_orphans() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         for file in [
             "notes/a.assets/used.png",
             "notes/a.assets/twice.png",
@@ -488,7 +491,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join("notes/b.md"), "别处引用 ![[shared.png]]\n").unwrap();
 
-        let report = References::read(&vault).unwrap();
+        let report = References::read(&workspace).unwrap();
         let count = |p: &str| report.count(&path(p));
         assert_eq!(count("notes/a.assets/used.png"), 2, "嵌入 + 生效的引用式定义");
         assert_eq!(count("notes/a.assets/twice.png"), 2, "嵌入 + 普通图片");
@@ -503,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn relative_targets_are_rebased_and_cannot_escape_the_vault() {
+    fn relative_targets_are_rebased_and_cannot_escape_the_workspace() {
         assert_eq!(rebase("notes", "../assets/x.png").as_deref(), Some("assets/x.png"));
         assert_eq!(rebase("notes/deep", "./x.png").as_deref(), Some("notes/deep/x.png"));
         assert_eq!(rebase("", "x.png").as_deref(), Some("x.png"), "没有 . 段就原样交给解析器");
@@ -514,9 +517,9 @@ mod tests {
     #[test]
     fn attachment_import_paths_keep_names_and_never_collide() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         let note = path("notes/a.md");
-        let import = |name: Option<&str>, ext: &str| import_path(&vault, &note, name, ext).unwrap();
+        let import = |name: Option<&str>, ext: &str| import_path(&workspace, &note, name, ext).unwrap();
         assert_eq!(import(Some("photo.JPG"), "jpg").as_str(), "notes/a.assets/photo.jpg");
         // 原名带路径 / 危险字符：只取文件名，分隔符与 wikilink 会歧义的字符替换掉
         assert_eq!(import(Some("/tmp/sub/图 1.png"), ".PNG").as_str(), "notes/a.assets/图 1.png");
@@ -531,8 +534,8 @@ mod tests {
         assert!(name.ends_with(".png") && name.len() == 12, "{name}");
         assert_ne!(import(None, "png").as_str(), generated.as_str(), "两次导入不同名");
         // 扩展名不合法、以及不能有附件目录的路径
-        assert!(import_path(&vault, &note, None, "").is_none());
-        assert!(import_path(&vault, &path("notes"), None, "png").is_none());
+        assert!(import_path(&workspace, &note, None, "").is_none());
+        assert!(import_path(&workspace, &path("notes"), None, "png").is_none());
     }
 
     #[cfg(unix)]
@@ -542,11 +545,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("image.png"), b"image").unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         symlink(outside.path(), dir.path().join("linked.assets")).unwrap();
         symlink(outside.path().join("image.png"), dir.path().join("linked.png")).unwrap();
-        assert!(Catalog::read(&vault).unwrap().entries.is_empty());
-        assert!(!available(&vault, &path("linked.png")));
-        assert!(!available(&vault, &path("linked.assets/image.png")));
+        assert!(Catalog::read(&workspace).unwrap().entries.is_empty());
+        assert!(!available(&workspace, &path("linked.png")));
+        assert!(!available(&workspace, &path("linked.assets/image.png")));
     }
 }

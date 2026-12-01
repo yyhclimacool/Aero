@@ -21,7 +21,7 @@ pub(super) struct RichUi {
     pub export_menu: Option<BlockId>,
     export_task: Option<Task<()>>,
     export_cancel: Option<Arc<AtomicBool>>,
-    export_result: Option<(BlockId, Result<VaultPath, String>)>,
+    export_result: Option<(BlockId, Result<WorkspacePath, String>)>,
     pub pdf_readers: RefCell<HashMap<BlockId, Entity<super::pdf_reader::PdfReader>>>,
 }
 
@@ -225,7 +225,7 @@ impl Editor {
         self.rich.cancel_export();
         let cancel = Arc::new(AtomicBool::new(false));
         self.rich.export_cancel = Some(cancel.clone());
-        let (vault, note) = (self.vault.clone(), self.path.clone());
+        let (workspace, note) = (self.workspace.clone(), self.path.clone());
         let dark = cx.theme().mode.is_dark();
         let font = cx.theme().font_family.to_string();
         let text_system = cx.text_system().clone();
@@ -238,7 +238,9 @@ impl Editor {
             // Validate on the UI thread after rendering, before scheduling any disk write.
             let current = this
                 .update(cx, |this, _| {
-                    Arc::ptr_eq(&this.vault, &vault) && this.path == note && !cancel.load(Ordering::Acquire)
+                    Arc::ptr_eq(&this.workspace, &workspace)
+                        && this.path == note
+                        && !cancel.load(Ordering::Acquire)
                 })
                 .unwrap_or(false);
             if !current {
@@ -247,26 +249,33 @@ impl Editor {
             let result = match rendered {
                 Err(error) => Err(error),
                 Ok(bytes) => {
-                    let (vault, note, cancel) = (vault.clone(), note.clone(), cancel.clone());
+                    let (workspace, note, cancel) = (workspace.clone(), note.clone(), cancel.clone());
                     cx.background_spawn(async move {
                         if cancel.load(Ordering::Acquire) {
                             return Err("导出已取消".into());
                         }
                         let extension = if png { "png" } else { "svg" };
-                        let path =
-                            aero_core::attachments::import_path(&vault, &note, Some("diagram"), extension)
-                                .ok_or_else(|| "无法分配图表附件路径".to_owned())?;
+                        let path = aero_core::attachments::import_path(
+                            &workspace,
+                            &note,
+                            Some("diagram"),
+                            extension,
+                        )
+                        .ok_or_else(|| "无法分配图表附件路径".to_owned())?;
                         if cancel.load(Ordering::Acquire) {
                             return Err("导出已取消".into());
                         }
-                        vault.create_bytes(&path, &bytes).map_err(|e| e.to_string())?;
+                        workspace.create_bytes(&path, &bytes).map_err(|e| e.to_string())?;
                         Ok(path)
                     })
                     .await
                 }
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                if !Arc::ptr_eq(&this.vault, &vault) || this.path != note || cancel.load(Ordering::Acquire) {
+                if !Arc::ptr_eq(&this.workspace, &workspace)
+                    || this.path != note
+                    || cancel.load(Ordering::Acquire)
+                {
                     return;
                 }
                 match &result {
@@ -293,7 +302,7 @@ impl Editor {
         &self,
         source: &str,
         block: BlockId,
-        origin: Option<&VaultPath>,
+        origin: Option<&WorkspacePath>,
         interactive: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -487,7 +496,13 @@ impl Editor {
         self.open_pdf_target(&embed.target, &self.path.clone(), window, cx);
     }
 
-    fn open_pdf_target(&self, target: &str, origin: &VaultPath, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_pdf_target(
+        &self,
+        target: &str,
+        origin: &WorkspacePath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(service) = &self.images else { return };
         let Attachment::Found(path) = service.update(cx, |s, cx| s.attachment(target, origin, cx)) else {
             return;
@@ -497,21 +512,21 @@ impl Editor {
 
     pub(super) fn open_pdf_reader_source(
         &self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let path = path.clone();
-        let (vault, note) = (self.vault.clone(), self.path.clone());
+        let (workspace, note) = (self.workspace.clone(), self.path.clone());
         cx.spawn_in(window, async move |this, cx| {
-            let v = vault.clone();
+            let v = workspace.clone();
             let file = cx
                 .background_spawn(async move {
                     aero_core::attachments::available(&v, &path).then(|| v.fs_path(&path))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if !Arc::ptr_eq(&this.vault, &vault) || this.path != note {
+                if !Arc::ptr_eq(&this.workspace, &workspace) || this.path != note {
                     return;
                 }
                 if let Some(file) = file {

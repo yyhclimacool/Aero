@@ -1,6 +1,6 @@
 [package]
 name = "aero-index"
-description = "Index pipeline: zvec full-text index (ADR 0003) + SQLite metadata + incremental indexer over a vault"
+description = "Index pipeline: zvec full-text index (ADR 0003) + SQLite metadata + incremental indexer over a workspace"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

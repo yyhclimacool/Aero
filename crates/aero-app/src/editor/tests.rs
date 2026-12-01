@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aero_core::{Vault, VaultPath};
+use aero_core::{Workspace, WorkspacePath};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
 use super::Editor;
@@ -39,7 +39,7 @@ fn hover_block(id: aero_core::BlockId, cx: &mut VisualTestContext) {
 fn enter_inside_formatted_heading_preserves_identity_and_saves_both_halves(cx: &mut TestAppContext) {
     let id = aero_core::identity::new_block_id();
     let source = format!("## **ab cd** {{.red}} ^{id}\n");
-    let (dir, _vault, _path, editor) = open(cx, &source);
+    let (dir, _workspace, _path, editor) = open(cx, &source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.update(|_, cx| {
@@ -68,7 +68,7 @@ fn enter_inside_formatted_heading_preserves_identity_and_saves_both_halves(cx: &
 fn different_styles_backspace_shows_a_warning_without_an_undo_entry(cx: &mut TestAppContext) {
     use gpui_kit::component::WindowExt as _;
     let source = "one {.red}\n\ntwo {.blue}\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         window.replace_root(cx, |window, cx| gpui_kit::component::Root::new(editor.clone(), window, cx));
@@ -97,7 +97,7 @@ fn empty_split_slot_materializes_explicit_style_with_first_input(cx: &mut TestAp
     let alias = aero_core::identity::new_block_id();
     let style = ".red align=center indent=2 custom=value";
     let source = format!("one {{{style} aero-aliases={alias}}} ^{id}\n");
-    let (_dir, _vault, _path, editor) = open(cx, &source);
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_keystrokes("enter");
@@ -145,7 +145,7 @@ fn empty_split_slot_materializes_explicit_style_with_first_input(cx: &mut TestAp
 #[gpui_kit::test]
 fn empty_split_style_survives_blur_other_edits_and_multiline_input(cx: &mut TestAppContext) {
     let source = "one {.red align=center indent=2 custom=value}\n\nlast\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_keystrokes("enter escape");
@@ -187,7 +187,7 @@ fn empty_split_style_survives_blur_other_edits_and_multiline_input(cx: &mut Test
 
 #[gpui_kit::test]
 fn multiple_empty_split_slots_keep_distinct_styles(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "red {.red}\n\nblue {.blue}\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "red {.red}\n\nblue {.blue}\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for ix in [0, 1] {
         focus_unit(&editor, ix, cx);
@@ -212,40 +212,40 @@ fn multiple_empty_split_slots_keep_distinct_styles(cx: &mut TestAppContext) {
 pub(super) fn open(
     cx: &mut TestAppContext,
     body: &str,
-) -> (tempfile::TempDir, Arc<Vault>, VaultPath, Entity<Editor>) {
+) -> (tempfile::TempDir, Arc<Workspace>, WorkspacePath, Entity<Editor>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::actions::init(cx);
     });
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.md"), body).unwrap();
-    let vault = Arc::new(Vault::open(dir.path()).unwrap());
-    let path = VaultPath::new("a.md").unwrap();
-    let (doc, stamp) = Editor::load(vault.clone(), path.clone()).unwrap();
-    let (v, p) = (vault.clone(), path.clone());
+    let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+    let path = WorkspacePath::new("a.md").unwrap();
+    let (doc, stamp) = Editor::load(workspace.clone(), path.clone()).unwrap();
+    let (v, p) = (workspace.clone(), path.clone());
     let (editor, _) = cx.add_window_view(|_, cx| Editor::new(v, p, doc, stamp, cx));
-    (dir, vault, path, editor)
+    (dir, workspace, path, editor)
 }
 
 /// 带渲染服务的编辑器：图片块要有服务才画位图，没有就退回源码。
 fn open_with_images(
     cx: &mut TestAppContext,
     body: &str,
-) -> (tempfile::TempDir, tempfile::TempDir, Arc<Vault>, Entity<Editor>) {
-    let (dir, vault, _, editor) = open(cx, body);
+) -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>, Entity<Editor>) {
+    let (dir, workspace, _, editor) = open(cx, body);
     let cache = tempfile::tempdir().unwrap();
-    let (v, c) = (vault.clone(), cache.path().to_path_buf());
+    let (v, c) = (workspace.clone(), cache.path().to_path_buf());
     cx.update(|cx| {
         let service = cx.new(|_| crate::render::RenderService::new(v, c));
         editor.update(cx, |e, cx| e.connect_images(service, cx));
     });
-    (dir, cache, vault, editor)
+    (dir, cache, workspace, editor)
 }
 
 #[gpui_kit::test]
 fn rich_mermaid_bypasses_code_presenter_but_other_fences_do_not(cx: &mut TestAppContext) {
     let source = "```mermaid\ngraph LR\n  A[中文] --> B[预览]\n```\n\n```rust\nlet x = 1;\n```\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     cx.update(|_, cx| {
@@ -267,7 +267,7 @@ fn rich_mermaid_bypasses_code_presenter_but_other_fences_do_not(cx: &mut TestApp
 #[gpui_kit::test]
 fn rich_pdf_bypasses_text_presenter_including_invalid_pages(cx: &mut TestAppContext) {
     let source = "![[paper.pdf]]\n\n![[paper.pdf#page=0|400]]\n\nordinary **text**\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     cx.update(|_, cx| {
@@ -302,7 +302,7 @@ fn rich_selection_and_highlight_keep_images_and_following_text_still(cx: &mut Te
         "![[paper.pdf|400]]\n\n后续正文\n",
         "![[paper.pdf|400]] {.bg-blue}\n\n后续正文\n",
     ] {
-        let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+        let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
         std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
         let handle = *cx.windows().last().unwrap();
         let cx = &mut VisualTestContext::from_window(handle, cx);
@@ -349,7 +349,7 @@ fn rich_selection_and_highlight_keep_images_and_following_text_still(cx: &mut Te
 fn rich_long_errors_keep_retry_visible_and_clickable(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, px, size};
     let source = "```mermaid\nthis is not a diagram\n```\n";
-    let (_dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (_dir, _cache, _workspace, editor) = open_with_images(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
     let id = cx.update(|_, cx| editor.read(cx).units[0].id);
@@ -381,7 +381,7 @@ fn rich_long_errors_keep_retry_visible_and_clickable(cx: &mut TestAppContext) {
 fn rich_mermaid_fits_narrow_and_wide_windows(cx: &mut TestAppContext) {
     use gpui_kit::{px, size};
     let source = "```mermaid\ngraph LR\n A[开始] --> B[处理] --> C[检查] --> D[完成]\n```\n";
-    let (_dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (_dir, _cache, _workspace, editor) = open_with_images(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(size(px(1200.), px(1000.)));
     rich_root(&editor, cx);
@@ -399,7 +399,7 @@ fn rich_pdf_fits_narrow_and_wide_windows_even_at_4096(cx: &mut TestAppContext) {
     use gpui_kit::{px, size};
     for requested in [680, 4096, 240] {
         let source = format!("![[paper.pdf|{requested}]]\n");
-        let (dir, _cache, _vault, editor) = open_with_images(cx, &source);
+        let (dir, _cache, _workspace, editor) = open_with_images(cx, &source);
         std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
         let window = *cx.windows().last().unwrap();
         let cx = &mut VisualTestContext::from_window(window, cx);
@@ -450,7 +450,7 @@ fn assert_rich_image_fits(
 #[gpui_kit::test]
 fn rich_pdf_next_click_commits_other_text_and_has_separate_undo(cx: &mut TestAppContext) {
     let source = "正文\n\n![[paper.pdf|240]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
@@ -496,7 +496,7 @@ fn rich_nested_mermaid_uses_read_only_preview(cx: &mut TestAppContext) {
         "> ```mermaid\n> graph LR\n> A --> B\n> ```\n",
         "> [!note] Diagram\n> ```mermaid\n> graph LR\n> A --> B\n> ```\n",
     ] {
-        let (_dir, _cache, _vault, editor) = open_with_images(cx, source);
+        let (_dir, _cache, _workspace, editor) = open_with_images(cx, source);
         let window = *cx.windows().last().unwrap();
         let cx = &mut VisualTestContext::from_window(window, cx);
         rich_root(&editor, cx);
@@ -513,7 +513,7 @@ fn rich_nested_mermaid_uses_read_only_preview(cx: &mut TestAppContext) {
 fn rich_inline_pdf_keeps_quote_and_callout_text_presenters(cx: &mut TestAppContext) {
     use super::presenter::{Key, Part};
     let source = "> 普通 **引用**\n\n> [!note] 普通\n> 正文\n\n> 文字与 PDF 同一段\n> ![[paper.pdf]]\n\n> [!note] 混排\n> 文字与 PDF 同一段\n> ![[paper.pdf]]\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     cx.update(|_, cx| {
@@ -541,7 +541,7 @@ fn rich_pdf_callout_uses_read_only_preview(cx: &mut TestAppContext) {
 }
 
 fn assert_nested_pdf_read_only(cx: &mut TestAppContext, source: &str) {
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
@@ -572,7 +572,7 @@ fn rich_pdf_hover_uses_target_note_assets_and_stays_read_only(cx: &mut TestAppCo
     use gpui_kit::{Bounds, point, px};
     let source = "见 [[b]]\n";
     let target = "![[paper.pdf#page=2|240]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("b.md"), target).unwrap();
     for note in ["a", "b"] {
         std::fs::create_dir(dir.path().join(format!("{note}.assets"))).unwrap();
@@ -627,7 +627,7 @@ fn rich_pdf_hover_uses_target_note_assets_and_stays_read_only(cx: &mut TestAppCo
 fn pdf_reader_toolbar_and_page_input_are_above_the_viewport(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, px, size};
     let source = "![[paper.pdf#page=1|400]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(size(px(900.), px(1000.)));
@@ -668,7 +668,7 @@ fn pdf_reader_toolbar_and_page_input_are_above_the_viewport(cx: &mut TestAppCont
 fn pdf_reader_scrolls_across_pages_without_scrolling_or_editing_the_note(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, point, px, size};
     let source = "![[paper.pdf|400]]\n\n正文\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     let pdf = String::from_utf8(crate::render::two_page_pdf()).unwrap().replace("200 100", "200 500");
     std::fs::write(dir.path().join("paper.pdf"), pdf).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -697,7 +697,7 @@ fn pdf_reader_scrolls_across_pages_without_scrolling_or_editing_the_note(cx: &mu
 fn pdf_reader_input_does_not_edit_the_previously_focused_note_text(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, px, size};
     let source = "正文\n\n![[paper.pdf|400]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(size(px(900.), px(1000.)));
@@ -722,7 +722,7 @@ fn pdf_reader_input_does_not_edit_the_previously_focused_note_text(cx: &mut Test
 #[gpui_kit::test]
 fn pdf_reader_empty_input_backspace_never_deletes_the_pdf_block(cx: &mut TestAppContext) {
     let source = "![[paper.pdf|400]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
@@ -739,7 +739,7 @@ fn pdf_reader_empty_input_backspace_never_deletes_the_pdf_block(cx: &mut TestApp
 #[gpui_kit::test]
 fn pdf_reader_input_undo_never_undoes_note_edits(cx: &mut TestAppContext) {
     let source = "正文\n\n![[paper.pdf|400]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
@@ -763,7 +763,7 @@ fn pdf_reader_input_undo_never_undoes_note_edits(cx: &mut TestAppContext) {
 fn pdf_reader_resizes_from_both_edges_without_changing_the_note(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px, size};
     let source = "![[paper.pdf|400]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(size(px(900.), px(1600.)));
@@ -826,7 +826,7 @@ fn pdf_reader_resizes_from_both_edges_without_changing_the_note(cx: &mut TestApp
 #[gpui_kit::test]
 fn rich_pdf_paging_controls_keyboard_boundaries_and_undo(cx: &mut TestAppContext) {
     let source = "![[paper.pdf|240]]\n\n后文\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
@@ -870,7 +870,7 @@ fn rich_pdf_paging_controls_keyboard_boundaries_and_undo(cx: &mut TestAppContext
 fn clicking_below_a_pdf_keeps_the_rendered_page(cx: &mut TestAppContext) {
     use gpui_kit::Modifiers;
     let source = "# 标题\n\n![[paper.pdf#page=1]]\n\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(*cx.windows().last().unwrap(), cx);
     rich_root(&editor, cx);
@@ -892,7 +892,7 @@ fn clicking_below_a_pdf_keeps_the_rendered_page(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn rich_pdf_opens_only_resolved_file_and_source_editing_stays_source(cx: &mut TestAppContext) {
     let source = "![[paper.pdf#page=2|240]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
@@ -922,7 +922,7 @@ fn rich_pdf_opens_only_resolved_file_and_source_editing_stays_source(cx: &mut Te
 #[gpui_kit::test]
 fn rich_pdf_errors_keep_source_and_retry_recovers_missing_and_corrupt_files(cx: &mut TestAppContext) {
     let source = "![[paper.pdf]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
     for bytes in [b"broken PDF".to_vec(), crate::render::two_page_pdf()] {
@@ -941,7 +941,7 @@ fn rich_pdf_errors_keep_source_and_retry_recovers_missing_and_corrupt_files(cx: 
 #[gpui_kit::test]
 fn rich_pdf_invalid_page_and_external_targets_never_open_urls(cx: &mut TestAppContext) {
     let source = "![[https://example.com/paper.pdf#page=0]]\n";
-    let (_dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (_dir, _cache, _workspace, editor) = open_with_images(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
     assert!(cx.debug_bounds("pdf-source").is_some());
@@ -957,7 +957,7 @@ fn rich_pdf_invalid_page_and_external_targets_never_open_urls(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn rich_mermaid_source_preview_is_debounced_and_stale_input_is_cancelled(cx: &mut TestAppContext) {
     let source = "```mermaid\ngraph LR\n A[中文] --> B[预览]\n```\n";
-    let (_dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (_dir, _cache, _workspace, editor) = open_with_images(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
     assert!(cx.debug_bounds("mermaid-block").is_some());
@@ -991,7 +991,7 @@ fn rich_mermaid_source_preview_is_debounced_and_stale_input_is_cancelled(cx: &mu
 #[gpui_kit::test]
 fn rich_mermaid_export_requires_choice_preserves_source_and_never_overwrites(cx: &mut TestAppContext) {
     let source = "```mermaid\ngraph LR\n A[中文] --> B[完成]\n```\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
     let diagram = cx.debug_bounds("mermaid-block").unwrap();
@@ -1036,7 +1036,7 @@ fn rich_mermaid_export_requires_choice_preserves_source_and_never_overwrites(cx:
 #[gpui_kit::test]
 fn rich_mermaid_export_blocks_leaving_until_disk_write_finishes(cx: &mut TestAppContext) {
     let source = "```mermaid\ngraph LR\n A --> B\n```\n";
-    let (_dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (_dir, _cache, _workspace, editor) = open_with_images(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
     let diagram = cx.debug_bounds("mermaid-block").unwrap();
@@ -1045,7 +1045,7 @@ fn rich_mermaid_export_blocks_leaving_until_disk_write_finishes(cx: &mut TestApp
     cx.update(|window, cx| {
         editor.update(cx, |e, cx| {
             e.export_diagram(e.units[0].id, false, window, cx);
-            assert!(e.flush_sync().is_err(), "cannot rename or close a vault while exporting");
+            assert!(e.flush_sync().is_err(), "cannot rename or close a workspace while exporting");
         })
     });
     settle(cx);
@@ -1055,7 +1055,7 @@ fn rich_mermaid_export_blocks_leaving_until_disk_write_finishes(cx: &mut TestApp
 #[gpui_kit::test]
 fn rich_mermaid_export_cancelled_by_rename_does_not_write_to_either_note(cx: &mut TestAppContext) {
     let source = "```mermaid\ngraph LR\n A --> B\n```\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
     let diagram = cx.debug_bounds("mermaid-block").unwrap();
@@ -1066,7 +1066,7 @@ fn rich_mermaid_export_cancelled_by_rename_does_not_write_to_either_note(cx: &mu
     cx.update(|window, cx| {
         editor.update(cx, |e, cx| {
             e.export_diagram(e.units[0].id, false, window, cx);
-            e.set_path(VaultPath::new("renamed.md").unwrap(), cx);
+            e.set_path(WorkspacePath::new("renamed.md").unwrap(), cx);
         })
     });
     settle(cx);
@@ -1078,7 +1078,7 @@ fn rich_mermaid_export_cancelled_by_rename_does_not_write_to_either_note(cx: &mu
 #[gpui_kit::test]
 fn rich_pdf_nested_note_preview_is_read_only_and_resolves_its_own_assets(cx: &mut TestAppContext) {
     let source = "![[b]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("b.md"), "![[paper.pdf#page=2|240]]\n").unwrap();
     for note in ["a", "b"] {
         std::fs::create_dir(dir.path().join(format!("{note}.assets"))).unwrap();
@@ -1114,7 +1114,7 @@ fn rich_pdf_nested_note_preview_is_read_only_and_resolves_its_own_assets(cx: &mu
 #[gpui_kit::test]
 fn rich_pdf_page_edit_preserves_raw_target_width_and_separate_undo(cx: &mut TestAppContext) {
     let source = "![[ paper\\#v1.pdf #page=1 | 240 ]]\r\n\r\n正文\r\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, source);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, source);
     std::fs::write(dir.path().join("paper#v1.pdf"), crate::render::two_page_pdf()).unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
@@ -1172,12 +1172,12 @@ fn wiki_catalog(editor: &Entity<Editor>, recent: &[&str], cx: &mut VisualTestCon
     cx.update(|window, cx| {
         editor.update(cx, |e, cx| {
             let notes = e
-                .vault
+                .workspace
                 .notes()
                 .unwrap()
                 .into_iter()
                 .map(|p| {
-                    let doc = e.vault.read(&p).unwrap().0;
+                    let doc = e.workspace.read(&p).unwrap().0;
                     aero_core::links::NoteSummary::from_document(p, &doc)
                 })
                 .collect();
@@ -1186,7 +1186,7 @@ fn wiki_catalog(editor: &Entity<Editor>, recent: &[&str], cx: &mut VisualTestCon
             e.load_wiki_notes(
                 generation,
                 task,
-                recent.iter().map(|p| VaultPath::new(p).unwrap()).collect(),
+                recent.iter().map(|p| WorkspacePath::new(p).unwrap()).collect(),
                 window,
                 cx,
             );
@@ -1227,7 +1227,7 @@ fn selected_inline_text(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> 
 /// 聚焦块默认藏起成对标记，源码仍留在文本框里（9.1）。
 #[gpui_kit::test]
 fn focused_block_hides_inline_markers(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "say **bold** please\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "say **bold** please\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1247,7 +1247,7 @@ fn focused_block_hides_inline_markers(cx: &mut TestAppContext) {
 /// 段首打完 `- ` 后，控件里只剩列表项正文。
 #[gpui_kit::test]
 fn typing_a_bullet_marker_promotes_the_paragraph(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "hello\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "hello\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.update(|_, cx| {
@@ -1263,7 +1263,7 @@ fn typing_a_bullet_marker_promotes_the_paragraph(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn backlink_selection_notifies_when_the_caret_moves_between_nested_blocks(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "> first ^one\n>\n> second ^two\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "> first ^one\n>\n> second ^two\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1281,12 +1281,12 @@ fn backlink_selection_notifies_when_the_caret_moves_between_nested_blocks(cx: &m
 
 #[gpui_kit::test]
 fn backlinks_connect_with_an_existing_selection(cx: &mut TestAppContext) {
-    let (_dir, vault, path, editor) = open(cx, "first ^one\n");
+    let (_dir, workspace, path, editor) = open(cx, "first ^one\n");
     let data = tempfile::tempdir().unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     let (search, view) = cx.update(|_, cx| {
-        let search = cx.new(|cx| crate::search::SearchService::new(vault, data.path().into(), cx));
+        let search = cx.new(|cx| crate::search::SearchService::new(workspace, data.path().into(), cx));
         let view = cx.new(|cx| crate::backlinks::BacklinksView::new(search.clone(), cx));
         view.update(cx, |view, cx| view.set_note(Some(path), cx));
         editor.update(cx, |e, cx| e.connect_backlinks(view.clone(), cx));
@@ -1303,7 +1303,7 @@ fn backlinks_connect_with_an_existing_selection(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn highlight_color_is_painted_while_editing_and_removed_by_toggle(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "正文 中文😀 后文\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "正文 中文😀 后文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "中文😀", cx);
@@ -1331,7 +1331,7 @@ fn highlight_color_is_painted_while_editing_and_removed_by_toggle(cx: &mut TestA
 fn highlight_wraps_by_row_and_code_source_paints_none(cx: &mut TestAppContext) {
     let source = format!("=={}==\n\n```md\n==code==\n```\n", "中文文字 ".repeat(300).trim_end());
     assert_eq!(aero_core::highlight::ranges(&source).len(), 1, "fixture must contain a parsed highlight");
-    let (_dir, _vault, _path, editor) = open(cx, &source);
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     let quads = highlight_quads(cx);
@@ -1370,7 +1370,7 @@ fn content_color(slot: aero_core::colors::Slot, color: &str) -> gpui_kit::Hsla {
 #[gpui_kit::test]
 fn block_color_is_written_at_the_block_end_and_painted_in_preview(cx: &mut TestAppContext) {
     let source = "正文\n\n第二段\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     // 没用过颜色菜单时「上次使用的颜色」是黄色背景
     cx.update(|window, cx| {
@@ -1398,7 +1398,7 @@ fn block_color_is_written_at_the_block_end_and_painted_in_preview(cx: &mut TestA
 #[gpui_kit::test]
 fn block_colors_cover_every_selected_block_in_one_undo_group(cx: &mut TestAppContext) {
     let source = "第一段\n\n# 标题\n\n- 列表项\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         editor.update(cx, |e, cx| {
@@ -1453,7 +1453,7 @@ fn navigation_marks_preview_and_jump_without_entering_edit_mode(cx: &mut TestApp
     use gpui_kit::{Modifiers, point, px, size};
     let source =
         format!("# 导航标题\n\n{}最后一段 **保留内容**。\n", "正文段落，保持编辑行为不变。\n\n".repeat(30));
-    let (_dir, _vault, _path, editor) = open(cx, &source);
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(size(px(1000.), px(700.)));
     settle(cx);
@@ -1487,7 +1487,7 @@ fn navigation_marks_preview_and_jump_without_entering_edit_mode(cx: &mut TestApp
 fn navigation_marks_magnify_around_the_pointer_then_settle_back(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, point, px};
     let source = format!("# 标题\n\n{}最后一段。\n", "段落。\n\n".repeat(11));
-    let (_dir, _vault, _path, editor) = open(cx, &source);
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(size_of_navigation());
     settle(cx);
@@ -1532,7 +1532,7 @@ fn navigation_marks_magnify_around_the_pointer_then_settle_back(cx: &mut TestApp
 fn navigation_pins_into_an_outline_and_jumps_to_the_heading(cx: &mut TestAppContext) {
     use gpui_kit::Modifiers;
     let source = "# 甲\n\n正文\n\n## 乙\n\n更多\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(size_of_navigation());
     settle(cx);
@@ -1576,7 +1576,7 @@ fn pump_frames(cx: &mut VisualTestContext, ms: u64) {
 
 #[gpui_kit::test]
 fn empty_document_has_no_navigation_marks(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "");
+    let (_dir, _workspace, _path, editor) = open(cx, "");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     assert!(cx.debug_bounds("document-navigator").is_none());
@@ -1587,7 +1587,7 @@ fn empty_document_has_no_navigation_marks(cx: &mut TestAppContext) {
 fn block_handle_click_opens_menu_for_the_captured_block(cx: &mut TestAppContext) {
     let source =
         "# 标题\n\n正文\n\n- 列表项\n\n> 引用\n\n```rust\nlet x = 1;\n```\n\n| 表头 |\n| --- |\n| 单元格 |\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     let ids: Vec<_> = cx.update(|_, cx| editor.read(cx).units.iter().map(|u| u.id).collect());
@@ -1612,7 +1612,7 @@ fn block_handle_click_opens_menu_for_the_captured_block(cx: &mut TestAppContext)
 fn block_menu_dismisses_on_outside_click_and_keeps_submenu_clicks(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, point, px};
     let source = "first\n\nsecond\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     let first_id = cx.update(|_, cx| editor.read(cx).units[0].id);
@@ -1647,7 +1647,7 @@ fn block_menu_dismisses_on_outside_click_and_keeps_submenu_clicks(cx: &mut TestA
 fn block_menu_dismisses_when_an_outside_link_captures_the_click(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, point, px};
     let source = "[外部链接](https://example.com)\n\n正文\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     let ids: Vec<_> = cx.update(|_, cx| editor.read(cx).units.iter().map(|u| u.id).collect());
@@ -1669,7 +1669,7 @@ fn block_menu_dismisses_when_an_outside_link_captures_the_click(cx: &mut TestApp
 fn block_menu_right_click_retargets_and_outside_click_reaches_content(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, point, px};
     let source = "first\n\nsecond\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     let ids: Vec<_> = cx.update(|_, cx| editor.read(cx).units.iter().map(|u| u.id).collect());
@@ -1712,7 +1712,7 @@ fn block_menu_right_click_retargets_and_outside_click_reaches_content(cx: &mut T
 /// `⌘/` 打开块菜单，从「颜色 ▸」进入颜色菜单。
 #[gpui_kit::test]
 fn block_menu_opens_with_command_slash_and_reaches_colors(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "段落\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "段落\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_keystrokes("cmd-/");
@@ -1729,7 +1729,7 @@ fn block_menu_opens_with_command_slash_and_reaches_colors(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn enter_places_an_empty_row_between_container_children(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, ":::highlight\nfirst {.red}\n\nsecond\n:::\n");
+    let (_dir, _workspace, _path, editor) = open(cx, ":::highlight\nfirst {.red}\n\nsecond\n:::\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     let (first, second) = cx.update(|_, cx| (editor.read(cx).units[0].id, editor.read(cx).units[1].id));
@@ -1749,7 +1749,7 @@ fn enter_places_an_empty_row_between_container_children(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn trailing_empty_row_stays_inside_its_quote(cx: &mut TestAppContext) {
     for source in ["> first\n>\n> second {.red}\n", ":::highlight\n> first\n>\n> second {.red}\n:::\n"] {
-        let (_dir, _vault, _path, editor) = open(cx, source);
+        let (_dir, _workspace, _path, editor) = open(cx, source);
         let cx = &mut VisualTestContext::from_window(*cx.windows().last().unwrap(), cx);
         settle(cx);
         let (second, quote) = cx.update(|_, cx| {
@@ -1779,7 +1779,7 @@ fn trailing_empty_row_stays_inside_its_quote(cx: &mut TestAppContext) {
 fn identified_container_unwrap_is_disabled_with_an_explanation(cx: &mut TestAppContext) {
     for marker in ["^box\n", "{aero-aliases=old}\n"] {
         let source = format!(":::highlight\nbody\n:::\n\n{marker}");
-        let (_dir, _vault, _path, editor) = open(cx, &source);
+        let (_dir, _workspace, _path, editor) = open(cx, &source);
         let cx = &mut VisualTestContext::from_window(*cx.windows().last().unwrap(), cx);
         cx.update(|window, cx| {
             editor.update(cx, |e, cx| {
@@ -1799,7 +1799,7 @@ fn identified_container_unwrap_is_disabled_with_an_explanation(cx: &mut TestAppC
 
 #[gpui_kit::test]
 fn unidentified_container_unwrap_remains_enabled(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, ":::highlight\nbody\n:::\n");
+    let (_dir, _workspace, _path, editor) = open(cx, ":::highlight\nbody\n:::\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         editor.update(cx, |e, cx| {
@@ -1820,7 +1820,7 @@ fn unidentified_container_unwrap_remains_enabled(cx: &mut TestAppContext) {
 /// 拖动 `⠿` 把块插到另一块前面，并画出插入线。点击手柄只选中块。
 #[gpui_kit::test]
 fn dragging_a_block_handle_reorders_it(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "aaa\n\nbbb\n\nccc\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "aaa\n\nbbb\n\nccc\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
     let selector = |name: &str, id: aero_core::BlockId| -> &'static str {
@@ -1856,7 +1856,7 @@ fn dragging_a_block_handle_reorders_it(cx: &mut TestAppContext) {
 fn dragging_into_a_highlight_shows_a_distinct_into_indicator(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, point, px};
     let source = "first\n\n:::highlight\ninside\n:::\n\nlast\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     let (first, highlight) = cx.update(|_, cx| {
@@ -1886,7 +1886,7 @@ fn dragging_into_a_highlight_shows_a_distinct_into_indicator(cx: &mut TestAppCon
 fn dragging_an_empty_highlight_moves_its_fences(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, point, px};
     let source = "first\n\n:::highlight\n:::\n\nlast\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     let (first, highlight) = cx.update(|_, cx| {
@@ -1912,7 +1912,7 @@ fn dragging_an_empty_highlight_moves_its_fences(cx: &mut TestAppContext) {
 /// 拖到列表项右侧 24 px 时，块缩进成该项的子项。
 #[gpui_kit::test]
 fn dragging_onto_the_right_edge_nests_under_the_list_item(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "- a\n- b\n\npara\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "- a\n- b\n\npara\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
     let selector = |name: &str, id: aero_core::BlockId| -> &'static str {
@@ -1940,7 +1940,7 @@ fn dragging_onto_the_right_edge_nests_under_the_list_item(cx: &mut TestAppContex
 /// `Esc` 取消拖拽，松手不再改文档。
 #[gpui_kit::test]
 fn escape_cancels_a_block_drag(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "aaa\n\nbbb\n\nccc\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "aaa\n\nbbb\n\nccc\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
     let selector = |name: &str, id: aero_core::BlockId| -> &'static str {
@@ -1970,7 +1970,7 @@ fn escape_cancels_a_block_drag(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn color_menu_filters_and_applies_to_the_selection(cx: &mut TestAppContext) {
     let source = "正文 中文😀 后文\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "中文😀", cx);
@@ -2018,7 +2018,7 @@ fn color_menu_filters_and_applies_to_the_selection(cx: &mut TestAppContext) {
 /// 选区盖住整块时，颜色菜单可以改去给块上色，而不是包一层行内属性。
 #[gpui_kit::test]
 fn color_menu_can_apply_a_full_selection_to_the_whole_block(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "第一段\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "第一段\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "第一段", cx);
@@ -2034,7 +2034,7 @@ fn color_menu_can_apply_a_full_selection_to_the_whole_block(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn color_menu_whole_block_preview_uses_pending_color(cx: &mut TestAppContext) {
     let source = "第一段\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "第一段", cx);
@@ -2055,7 +2055,7 @@ fn color_menu_whole_block_preview_uses_pending_color(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn color_menu_colors_blocks_when_no_text_is_selected(cx: &mut TestAppContext) {
     let source = "第一段\n\n第二段\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     open_color_menu(&editor, cx);
@@ -2094,14 +2094,14 @@ fn color_menu_colors_blocks_when_no_text_is_selected(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn color_menu_warns_about_invalid_existing_values(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "段落 {background=\"#bad\"}\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "段落 {background=\"#bad\"}\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     open_color_menu(&editor, cx);
     assert!(cx.debug_bounds("color-invalid-value-#bad").is_some(), "块旧无效色值应提示");
     cx.simulate_keystrokes("escape");
 
-    let (_dir2, _vault2, _path2, editor) =
+    let (_dir2, _workspace2, _path2, editor) =
         open(cx, "第一段{background=\"rgba(1,2,3,1.5)\"} {background=\"#bad\"}\n");
     let cx = &mut VisualTestContext::from_window(*cx.windows().last().unwrap(), cx);
     focus_unit(&editor, 0, cx);
@@ -2161,7 +2161,7 @@ fn picker_color_serialization_preserves_source_format_and_alpha_precision(_cx: &
 /// `/` 菜单里的颜色（7.1）：`/颜色` 开菜单，`/蓝色背景` 直接给当前块上色。
 #[gpui_kit::test]
 fn slash_colors_hit_directly_or_open_the_menu(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "段落\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "段落\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_keystrokes("end");
@@ -2209,7 +2209,7 @@ fn click_toolbar(id: &'static str, cx: &mut VisualTestContext) {
 /// `⋯`：给当前块补上 `^id` 并复制 `[[笔记#^id]]`。已有 id 时不重复写。
 #[gpui_kit::test]
 fn toolbar_more_menu_copies_a_block_link_and_adds_an_id(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "正文", cx);
@@ -2236,7 +2236,7 @@ fn toolbar_more_menu_copies_a_block_link_and_adds_an_id(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn copying_a_sync_reference_writes_one_undoable_source_identity(cx: &mut TestAppContext) {
     let original = "source body\n";
-    let (_dir, _vault, _path, editor) = open(cx, original);
+    let (_dir, _workspace, _path, editor) = open(cx, original);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         editor.update(cx, |e, cx| {
@@ -2267,7 +2267,7 @@ fn copying_a_sync_reference_writes_one_undoable_source_identity(cx: &mut TestApp
 #[gpui_kit::test]
 fn enter_in_the_sync_picker_confirms_the_source_without_splitting_the_document(cx: &mut TestAppContext) {
     let original = "Before after.\n";
-    let (dir, _vault, _path, editor) = open(cx, original);
+    let (dir, _workspace, _path, editor) = open(cx, original);
     std::fs::write(dir.path().join("Origin.md"), "sync source\n").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let requests = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -2297,7 +2297,7 @@ fn enter_in_the_sync_picker_confirms_the_source_without_splitting_the_document(c
 #[gpui_kit::test]
 fn selection_toolbar_appears_after_pause_and_toggles_bold(cx: &mut TestAppContext) {
     let source = "正文 中文😀 后文\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "中文😀", cx);
@@ -2322,7 +2322,7 @@ fn selection_toolbar_appears_after_pause_and_toggles_bold(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn selection_toolbar_opens_color_menu_and_escapes_in_layers(cx: &mut TestAppContext) {
     let source = "正文 中文😀 后文\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "中文😀", cx);
@@ -2348,7 +2348,7 @@ fn selection_toolbar_opens_color_menu_and_escapes_in_layers(cx: &mut TestAppCont
 /// 选区消失或块选中态都不画工具条；鼠标松手立刻出现，不等 300 ms。
 #[gpui_kit::test]
 fn selection_toolbar_hides_without_selection_and_shows_on_mouse_up(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "第一段\n\n第二段\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "第一段\n\n第二段\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "第一段", cx);
@@ -2373,7 +2373,7 @@ fn selection_toolbar_hides_without_selection_and_shows_on_mouse_up(cx: &mut Test
 /// `转换 ▾` 用现有的块类型转换；当前类型按下。
 #[gpui_kit::test]
 fn selection_toolbar_converts_the_current_block(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "一段话\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "一段话\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "一段话", cx);
@@ -2390,7 +2390,7 @@ fn selection_toolbar_converts_the_current_block(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn inline_color_wraps_the_selection_and_paints_it_in_preview(cx: &mut TestAppContext) {
     let source = "正文 中文😀 后文\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|_, cx| crate::colors::remember(aero_core::colors::Slot::Background, "blue", cx));
     focus_unit(&editor, 0, cx);
@@ -2423,7 +2423,7 @@ fn custom_inline_color_paints_on_preview_commit_and_reload(cx: &mut TestAppConte
     use aero_core::colors::Slot;
 
     let source = "前 [中文😀]{.red .blue .bg-blue} 后\n";
-    let (_dir, vault, path, editor) = open(cx, source);
+    let (_dir, workspace, path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for (input, stored) in
         [("#269a6d80", "#269A6D80"), ("rgba(38,154,109,0.374900)", "rgba(38,154,109,0.374900)")]
@@ -2453,7 +2453,7 @@ fn custom_inline_color_paints_on_preview_commit_and_reload(cx: &mut TestAppConte
 
         cx.executor().advance_clock(Duration::from_millis(600));
         cx.run_until_parked();
-        let (reopened, _) = Editor::load(vault.clone(), path.clone()).unwrap();
+        let (reopened, _) = Editor::load(workspace.clone(), path.clone()).unwrap();
         assert_eq!(reopened.to_string(), expected);
         cx.update(|_, cx| {
             let analysis = aero_core::markup::analyze(&expected);
@@ -2470,7 +2470,7 @@ fn custom_inline_color_paints_on_preview_commit_and_reload(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn highlight_history_clears_source_and_preview_background(cx: &mut TestAppContext) {
     let source = "正文 中文😀 后文\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "中文😀", cx);
@@ -2492,7 +2492,7 @@ fn highlight_history_clears_source_and_preview_background(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn highlight_delimiter_deletion_invalidates_source_background(cx: &mut TestAppContext) {
     let source = "==中文😀==\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     assert!(!highlight_quads(cx).is_empty());
@@ -2510,7 +2510,7 @@ fn highlight_delimiter_deletion_invalidates_source_background(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn highlight_preview_paints_table_and_nested_callout_in_both_themes(cx: &mut TestAppContext) {
     let source = "| 表头 |\n|---|\n| ==单元格== |\n\n> [!note]+ Outer\n> ==正文==\n>\n> > [!tip]+ Inner\n> > ==嵌套==\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     for mode in [gpui_kit::component::ThemeMode::Light, gpui_kit::component::ThemeMode::Dark] {
@@ -2532,7 +2532,7 @@ fn highlight_preview_paints_table_and_nested_callout_in_both_themes(cx: &mut Tes
 #[gpui_kit::test]
 fn highlight_preview_accepts_trailing_whitespace(cx: &mut TestAppContext) {
     let source = "==正文==  \n续行\n\n# ==标题==  \n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     assert_eq!(highlight_quads(cx).len(), 2);
@@ -2543,7 +2543,7 @@ fn highlight_preview_accepts_trailing_whitespace(cx: &mut TestAppContext) {
 fn highlight_preview_preserves_empty_cells_and_column_alignment(cx: &mut TestAppContext) {
     let source =
         "| A | B | C |\n|:---|---:|:---:|\n| ==left== | ==long== | ==center== |\n| | ==x== | ==中== |\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     let quads = highlight_quads(cx);
@@ -2557,7 +2557,7 @@ fn highlight_preview_preserves_empty_cells_and_column_alignment(cx: &mut TestApp
 #[gpui_kit::test]
 fn highlight_preview_preserves_hard_break_inside_mark(cx: &mut TestAppContext) {
     let source = "==a  \nb==\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     let quads = highlight_quads(cx);
@@ -2569,7 +2569,7 @@ fn highlight_preview_preserves_hard_break_inside_mark(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn highlight_preview_preserves_inline_html_break(cx: &mut TestAppContext) {
     let source = "==a==<br>==b==\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     let quads = highlight_quads(cx);
@@ -2581,7 +2581,7 @@ fn highlight_preview_preserves_inline_html_break(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn highlight_preview_wraps_long_text_without_horizontal_clipping(cx: &mut TestAppContext) {
     let source = format!("=={}==\n", "中文 wrap ".repeat(70).trim_end());
-    let (_dir, _vault, _path, editor) = open(cx, &source);
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     let quads = highlight_quads(cx);
@@ -2601,7 +2601,7 @@ fn highlight_wrapped_paragraph_reserves_height_before_table(cx: &mut TestAppCont
         "=={}==\n\n| 表头 | 内容 |\n|---|---|\n| 普通 | 单元格 |\n",
         "这是一段用于检查自动换行的黄色高亮文本，包含中文😀，也包含 English words。".repeat(4),
     );
-    let (_dir, _vault, _path, editor) = open(cx, &source);
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for width in [1280., 620., 420., 1000.] {
         cx.simulate_resize(size(px(width), px(1400.)));
@@ -2639,7 +2639,7 @@ fn highlight_wrapped_table_cells_reserve_height_before_next_row(cx: &mut TestApp
     let source = format!(
         "| Left | Center | Right |\n|:---|:---:|---:|\n| =={content}== | =={content}== | =={content}== |\n| next | next | next |\n"
     );
-    let (_dir, _vault, _path, editor) = open(cx, &source);
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for width in [1280., 620., 420., 1000.] {
         cx.simulate_resize(size(px(width), px(1400.)));
@@ -2664,7 +2664,7 @@ fn highlight_wrapped_table_cells_reserve_height_before_next_row(cx: &mut TestApp
 #[gpui_kit::test]
 fn highlight_table_preserves_hard_breaks_and_empty_rows(cx: &mut TestAppContext) {
     let source = "| A | B |\n|---|---:|\n| | |\n| | ==a<br><br>b== |\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     let quads = highlight_quads(cx);
@@ -2692,7 +2692,7 @@ fn highlight_table_preserves_hard_breaks_and_empty_rows(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn inline_format_shortcuts_toggle_and_keep_selection_with_atomic_history(cx: &mut TestAppContext) {
     let source = "正文 中文😀 末尾\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     for (key, delimiter) in
@@ -2718,7 +2718,7 @@ fn inline_format_shortcuts_toggle_and_keep_selection_with_atomic_history(cx: &mu
 
 #[gpui_kit::test]
 fn inline_format_empty_markers_type_inside_and_toggle_off(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| editor.update(cx, |e, cx| e.focus_at(0, None, window, cx)));
     for (key, marker) in
@@ -2741,7 +2741,7 @@ fn inline_format_empty_markers_type_inside_and_toggle_off(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn inline_format_tables_callouts_links_and_whitespace(cx: &mut TestAppContext) {
     let source = "> [!note]- 提示\n> 中文\n\n| 表头 |\n|---|\n| a\\|中文 |\n\n[中文](https://example.com)\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for ix in 0..3 {
         focus_unit(&editor, ix, cx);
@@ -2755,7 +2755,7 @@ fn inline_format_tables_callouts_links_and_whitespace(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn inline_format_invalid_context_keeps_document_and_history(cx: &mut TestAppContext) {
     let source = "```md\ninside\n```\n\n[链接](https://inside)\n\n$inside$\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for ix in 0..3 {
         focus_unit(&editor, ix, cx);
@@ -2769,7 +2769,7 @@ fn inline_format_invalid_context_keeps_document_and_history(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn inline_format_preedit_is_untouched(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
-    let (_dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     let input = cx.update(|_, cx| editor.read(cx).focused.as_ref().unwrap().textarea.clone());
@@ -2789,7 +2789,7 @@ fn inline_format_preedit_is_untouched(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn auto_pairs_typing_skips_all_generated_delimiters_and_keeps_caret(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input(" (**中** ==文== `码` $x$ \"引\")!");
@@ -2800,7 +2800,7 @@ fn auto_pairs_typing_skips_all_generated_delimiters_and_keeps_caret(cx: &mut Tes
 
 #[gpui_kit::test]
 fn auto_pairs_empty_backspace_and_undo_redo_are_atomic(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input(" ");
@@ -2822,7 +2822,7 @@ fn auto_pairs_empty_backspace_and_undo_redo_are_atomic(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn auto_pairs_skip_has_no_undo_entry_and_loaded_closers_are_literal(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "body\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "body\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input("(");
@@ -2839,7 +2839,7 @@ fn auto_pairs_skip_has_no_undo_entry_and_loaded_closers_are_literal(cx: &mut Tes
 
 #[gpui_kit::test]
 fn auto_pairs_work_with_wikilink_embed_completion_and_reuse_brackets(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (dir, _workspace, _path, editor) = open(cx, "正文\n");
     std::fs::write(dir.path().join("b.md"), "# B\n").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
@@ -2858,7 +2858,7 @@ fn auto_pairs_work_with_wikilink_embed_completion_and_reuse_brackets(cx: &mut Te
 
 #[gpui_kit::test]
 fn auto_pairs_preserve_paste_selection_and_code_context(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "body\n\n```\ncode\n```\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "body\n\n```\ncode\n```\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(" ( [[ ** $ `".into())));
@@ -2877,7 +2877,7 @@ fn auto_pairs_preserve_paste_selection_and_code_context(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn auto_pairs_nested_callouts_and_tables_preserve_structure(cx: &mut TestAppContext) {
     let source = "> [!note]\n> 正文\n\n| A | B |\n| --- | --- |\n| 中文 | 末 |\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for label in ["正文", "中文"] {
         focus_text(&editor, label, cx);
@@ -2894,7 +2894,7 @@ fn auto_pairs_nested_callouts_and_tables_preserve_structure(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn auto_pairs_ime_preedit_and_committed_punctuation_stay_literal(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
-    let (_dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     let input = cx.update(|_, cx| editor.read(cx).focused.as_ref().unwrap().textarea.clone());
@@ -2924,7 +2924,7 @@ fn auto_pairs_ime_preedit_and_committed_punctuation_stay_literal(cx: &mut TestAp
 
 #[gpui_kit::test]
 fn inline_link_shortcut_wraps_selection_prefills_url_and_undoes_atomically(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "正文 中文😀 后\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "正文 中文😀 后\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "中文😀", cx);
@@ -2949,7 +2949,7 @@ fn inline_link_shortcut_wraps_selection_prefills_url_and_undoes_atomically(cx: &
 
 #[gpui_kit::test]
 fn inline_link_placeholder_is_selected_and_new_input_preserves_markdown(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "正文 **加粗** 后\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "正文 **加粗** 后\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     select_inline_text(&editor, "**加粗**", cx);
@@ -2966,7 +2966,7 @@ fn inline_link_placeholder_is_selected_and_new_input_preserves_markdown(cx: &mut
 #[gpui_kit::test]
 fn inline_link_existing_addresses_keep_titles_callouts_and_table_pipes(cx: &mut TestAppContext) {
     let source = "> [!note]\n> [中文](<https://old.example/a b> '标题')\n\n| A | B |\n| --- | --- |\n| a\\|b [中\\|文](https://old.example \"T\") | 末 |\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for (ix, label, url) in [(0, "中文", "https://old.example/a b"), (1, "中\\|文", "https://old.example")]
     {
@@ -2988,7 +2988,7 @@ fn inline_link_existing_addresses_keep_titles_callouts_and_table_pipes(cx: &mut 
 
 #[gpui_kit::test]
 fn inline_link_without_selection_opens_and_reopens_note_completion(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (dir, _workspace, _path, editor) = open(cx, "正文\n");
     std::fs::write(dir.path().join("b.md"), "# B\n").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
@@ -3010,7 +3010,7 @@ fn inline_link_without_selection_opens_and_reopens_note_completion(cx: &mut Test
 #[gpui_kit::test]
 fn inline_link_shortcut_respects_code_math_images_and_multiline_selection(cx: &mut TestAppContext) {
     let source = "正文 `code` $math$ ![[embed]] ![image](url)\n第二行\n\n```\ncodeblock\n```\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     for label in ["ode", "math", "embed", "image", "正文 `code` $math$ ![[embed]] ![image](url)\n第二行"]
@@ -3029,7 +3029,7 @@ fn inline_link_shortcut_respects_code_math_images_and_multiline_selection(cx: &m
 #[gpui_kit::test]
 fn inline_link_shortcut_does_not_consume_ime_preedit(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
-    let (_dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     let input = cx.update(|_, cx| editor.read(cx).focused.as_ref().unwrap().textarea.clone());
@@ -3048,7 +3048,7 @@ fn inline_link_shortcut_does_not_consume_ime_preedit(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn embed_completion_inserts_images_pdf_and_notes_with_one_step_undo(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (dir, _workspace, _path, editor) = open(cx, "正文\n");
     std::fs::create_dir(dir.path().join("a.assets")).unwrap();
     std::fs::create_dir(dir.path().join("docs")).unwrap();
     std::fs::write(dir.path().join("a.assets/图#.png"), b"image bytes").unwrap();
@@ -3086,7 +3086,7 @@ fn embed_completion_inserts_images_pdf_and_notes_with_one_step_undo(cx: &mut Tes
 
 #[gpui_kit::test]
 fn front_matter_alias_completion_inserts_canonical_target_and_display_title(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "body\n");
+    let (dir, _workspace, _path, editor) = open(cx, "body\n");
     std::fs::write(
         dir.path().join("b.md"),
         "---\ntitle: Display\naliases: [Quicksilver]\n---\n\n# Heading\n",
@@ -3104,7 +3104,7 @@ fn front_matter_alias_completion_inserts_canonical_target_and_display_title(cx: 
 
 #[gpui_kit::test]
 fn embed_completion_mouse_disambiguates_and_preserves_closing_brackets_and_caret(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "body ![[]] after\n");
+    let (dir, _workspace, _path, editor) = open(cx, "body ![[]] after\n");
     for folder in ["x", "y"] {
         std::fs::create_dir(dir.path().join(folder)).unwrap();
         std::fs::write(dir.path().join(folder).join("photo.png"), b"image").unwrap();
@@ -3133,7 +3133,7 @@ fn embed_completion_mouse_disambiguates_and_preserves_closing_brackets_and_caret
 
 #[gpui_kit::test]
 fn embed_completion_supports_unsaved_headings_and_assigns_block_id_atomically(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "# 当前标题\n\n正文\n\n目标正文\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "# 当前标题\n\n正文\n\n目标正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input("新");
@@ -3161,7 +3161,7 @@ fn embed_completion_supports_unsaved_headings_and_assigns_block_id_atomically(cx
 
 #[gpui_kit::test]
 fn embed_completion_loading_errors_stale_replies_and_unresolved_targets(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "body\n");
+    let (dir, _workspace, _path, editor) = open(cx, "body\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input(" [[missing");
@@ -3205,7 +3205,7 @@ fn embed_completion_loading_errors_stale_replies_and_unresolved_targets(cx: &mut
 #[gpui_kit::test]
 fn embed_completion_ime_in_callout_and_table_does_not_insert_alias(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
-    let (dir, _vault, _path, editor) = open(cx, "> [!note]\n> 正文\n\n| A |\n| --- |\n| 内容 |\n");
+    let (dir, _workspace, _path, editor) = open(cx, "> [!note]\n> 正文\n\n| A |\n| --- |\n| 内容 |\n");
     std::fs::create_dir(dir.path().join("a.assets")).unwrap();
     std::fs::write(dir.path().join("a.assets/中文.png"), b"image").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -3243,7 +3243,7 @@ fn embed_completion_ime_in_callout_and_table_does_not_insert_alias(cx: &mut Test
 
 #[gpui_kit::test]
 fn embed_completion_rejects_removed_attachment_and_pdf_fragment_namespace(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "body\n");
+    let (dir, _workspace, _path, editor) = open(cx, "body\n");
     let asset = dir.path().join("paper.pdf");
     std::fs::write(&asset, b"pdf").unwrap();
     std::fs::write(dir.path().join("paper.pdf.md"), "# Note section\n").unwrap();
@@ -3288,7 +3288,7 @@ fn embed_completion_rejects_removed_attachment_and_pdf_fragment_namespace(cx: &m
 
 #[gpui_kit::test]
 fn block_ref_current_note_assigns_and_inserts_as_one_undo_group(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "目标正文\n\n引用\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "目标正文\n\n引用\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input("未保存");
@@ -3327,7 +3327,7 @@ fn block_ref_current_note_assigns_and_inserts_as_one_undo_group(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn block_ref_mouse_writes_external_id_and_undo_keeps_it(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "body [[]] after\n");
+    let (dir, _workspace, _path, editor) = open(cx, "body [[]] after\n");
     let target = dir.path().join("C#.md");
     let original = "# Intro\n\n```rs\nneedle 中文\n```\n";
     std::fs::write(&target, original).unwrap();
@@ -3370,7 +3370,7 @@ fn block_ref_mouse_writes_external_id_and_undo_keeps_it(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn block_ref_external_stale_file_and_removed_file_never_overwrite(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "body\n");
+    let (dir, _workspace, _path, editor) = open(cx, "body\n");
     let target = dir.path().join("b.md");
     std::fs::write(&target, "needle\n").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -3393,7 +3393,7 @@ fn block_ref_external_stale_file_and_removed_file_never_overwrite(cx: &mut TestA
 #[gpui_kit::test]
 fn block_ref_reuses_existing_id_and_handles_ime_alias_in_table(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
-    let (_dir, _vault, _path, editor) = open(cx, "| A |\n| --- |\n| 内容 |\n\n中文😀 ^stable-id\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "| A |\n| --- |\n| 内容 |\n\n中文😀 ^stable-id\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     let input = cx.update(|_, cx| editor.read(cx).focused.as_ref().unwrap().textarea.clone());
@@ -3424,7 +3424,7 @@ fn block_ref_reuses_existing_id_and_handles_ime_alias_in_table(cx: &mut TestAppC
 
 #[gpui_kit::test]
 fn block_ref_mode_transition_empty_and_duplicate_ids_are_safe(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "body\n");
+    let (dir, _workspace, _path, editor) = open(cx, "body\n");
     let target = dir.path().join("b.md");
     let original = "needle ^dup\n\nother ^dup\n";
     std::fs::write(&target, original).unwrap();
@@ -3460,7 +3460,7 @@ fn block_ref_mode_transition_empty_and_duplicate_ids_are_safe(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn block_ref_reveal_expands_callout_and_ignores_missing_or_ambiguous_id(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) =
+    let (_dir, _workspace, _path, editor) =
         open(cx, "> [!note]- 折叠\n> 内文 ^inside\n\nfirst ^dup\n\nsecond ^dup\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -3480,7 +3480,7 @@ fn block_ref_reveal_expands_callout_and_ignores_missing_or_ambiguous_id(cx: &mut
 
 #[gpui_kit::test]
 fn heading_completion_uses_unsaved_current_note_and_undo(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "# 原标题\n\n正文\n\n## 第二节\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "# 原标题\n\n正文\n\n## 第二节\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input("未保存");
@@ -3511,7 +3511,7 @@ fn heading_completion_uses_unsaved_current_note_and_undo(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 fn heading_completion_mouse_resolves_title_and_reuses_closing_brackets(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "正文 [[知识#]] 后\n");
+    let (dir, _workspace, _path, editor) = open(cx, "正文 [[知识#]] 后\n");
     std::fs::write(dir.path().join("C#.md"), "---\ntitle: 知识\n---\n\n# Intro\n\n## **中文** C#\n").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
@@ -3537,7 +3537,7 @@ fn heading_completion_mouse_resolves_title_and_reuses_closing_brackets(cx: &mut 
 
 #[gpui_kit::test]
 fn heading_completion_mode_change_rejects_old_reply_and_blocks_empty_results(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "body\n");
+    let (dir, _workspace, _path, editor) = open(cx, "body\n");
     std::fs::write(dir.path().join("b.md"), "# Target\n").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
@@ -3578,7 +3578,7 @@ fn heading_completion_mode_change_rejects_old_reply_and_blocks_empty_results(cx:
 
 #[gpui_kit::test]
 fn heading_completion_rejects_ambiguous_or_removed_notes(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "body\n");
+    let (dir, _workspace, _path, editor) = open(cx, "body\n");
     for folder in ["x", "y"] {
         std::fs::create_dir(dir.path().join(folder)).unwrap();
         std::fs::write(dir.path().join(folder).join("b.md"), "# Target\n").unwrap();
@@ -3612,7 +3612,7 @@ fn heading_completion_rejects_ambiguous_or_removed_notes(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn heading_completion_ime_alias_and_table_structure(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
-    let (_dir, _vault, _path, editor) = open(cx, "# 中文😀\n\n| A |\n| --- |\n| 内容 |\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "# 中文😀\n\n| A |\n| --- |\n| 内容 |\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 1, cx);
     let input = cx.update(|_, cx| editor.read(cx).focused.as_ref().unwrap().textarea.clone());
@@ -3643,7 +3643,7 @@ fn heading_completion_ime_alias_and_table_structure(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn heading_reveal_expands_callout_and_matches_setext(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) =
+    let (_dir, _workspace, _path, editor) =
         open(cx, "标题\n----\n\n> [!note]- 折叠\n> ## **内部** 标题\n>\n> 正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -3662,7 +3662,7 @@ fn heading_reveal_expands_callout_and_matches_setext(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn wiki_keyboard_completion_alias_and_undo(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (dir, _workspace, _path, editor) = open(cx, "正文\n");
     std::fs::write(dir.path().join("b.md"), "---\ntitle: 知识库😀\n---\n").unwrap();
     std::fs::write(dir.path().join("z.md"), "Z\n").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -3704,7 +3704,7 @@ fn wiki_keyboard_completion_alias_and_undo(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn wiki_mouse_completion_reuses_closing_brackets_and_preserves_caret(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "正文 [[]] 后\n");
+    let (dir, _workspace, _path, editor) = open(cx, "正文 [[]] 后\n");
     std::fs::create_dir(dir.path().join("x")).unwrap();
     std::fs::create_dir(dir.path().join("y")).unwrap();
     std::fs::write(dir.path().join("x/同名.md"), "X\n").unwrap();
@@ -3730,7 +3730,7 @@ fn wiki_mouse_completion_reuses_closing_brackets_and_preserves_caret(cx: &mut Te
 
 #[gpui_kit::test]
 fn wiki_loading_failure_escape_and_stale_catalog(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "body\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "body\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input(" [[missing");
@@ -3762,12 +3762,14 @@ fn wiki_loading_failure_escape_and_stale_catalog(cx: &mut TestAppContext) {
     wiki_catalog(&editor, &[], cx);
     cx.simulate_keystrokes("tab");
     assert_eq!(text(&editor, cx), "body [[missing2]]\n");
-    cx.update(|_, cx| assert!(!editor.read(cx).vault.exists(&VaultPath::new("missing2.md").unwrap())));
+    cx.update(|_, cx| {
+        assert!(!editor.read(cx).workspace.exists(&WorkspacePath::new("missing2.md").unwrap()))
+    });
 }
 
 #[gpui_kit::test]
 fn wiki_cursor_selection_and_removed_target_do_not_use_stale_menu(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "body\n");
+    let (dir, _workspace, _path, editor) = open(cx, "body\n");
     std::fs::write(dir.path().join("b.md"), "B\n").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
@@ -3790,7 +3792,7 @@ fn wiki_cursor_selection_and_removed_target_do_not_use_stale_menu(cx: &mut TestA
 #[gpui_kit::test]
 fn wiki_ime_preedit_does_not_confirm_or_write_source(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
-    let (dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (dir, _workspace, _path, editor) = open(cx, "正文\n");
     std::fs::write(dir.path().join("中文.md"), "Z\n").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
@@ -3816,7 +3818,7 @@ fn wiki_ime_preedit_does_not_confirm_or_write_source(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn wiki_completion_in_callouts_and_tables_preserves_markdown(cx: &mut TestAppContext) {
     let source = "> [!note]\n> 正文\n\n| A |\n| --- |\n| 内容 |\n\n```md\n代码\n```\n\n$$\n公式\n$$\n";
-    let (dir, _vault, _path, editor) = open(cx, source);
+    let (dir, _workspace, _path, editor) = open(cx, source);
     std::fs::write(dir.path().join("b.md"), "---\ntitle: 知识\n---\n").unwrap();
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for (ix, needle) in [(0, "正文"), (1, "内容"), (2, "代码"), (3, "公式")] {
@@ -3864,7 +3866,7 @@ fn tag_catalog(editor: &Entity<Editor>, entries: &[(&str, u64)], cx: &mut Visual
 
 #[gpui_kit::test]
 fn tag_completion_keyboard_frequency_filter_and_undo(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "body\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "body\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input(" #");
@@ -3899,7 +3901,7 @@ fn tag_completion_keyboard_frequency_filter_and_undo(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn tag_completion_mouse_replaces_suffix_and_preserves_punctuation(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "body #st，tail\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "body #st，tail\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.update(|_, cx| {
@@ -3925,7 +3927,7 @@ fn tag_completion_mouse_replaces_suffix_and_preserves_punctuation(cx: &mut TestA
 
 #[gpui_kit::test]
 fn tag_completion_loading_failure_empty_and_stale_reply(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "body\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "body\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input(" #r");
@@ -3963,7 +3965,7 @@ fn tag_completion_loading_failure_empty_and_stale_reply(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn tag_completion_ime_and_selection_do_not_confirm_stale_menu(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
-    let (_dir, _vault, _path, editor) = open(cx, "正文\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input(" #");
@@ -4002,7 +4004,7 @@ fn tag_completion_ime_and_selection_do_not_confirm_stale_menu(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn tag_completion_respects_heading_and_works_in_callout_and_table(cx: &mut TestAppContext) {
     let source = "# Heading\n\n> [!note]\n> 引用\n\n| A |\n| --- |\n| 单元 |\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for (ix, needle) in [(0, "Heading"), (1, "引用"), (2, "单元")] {
         focus_unit(&editor, ix, cx);
@@ -4029,7 +4031,7 @@ fn tag_completion_respects_heading_and_works_in_callout_and_table(cx: &mut TestA
 #[gpui_kit::test]
 fn command_availability_excludes_noop_and_unsupported_conversions(cx: &mut TestAppContext) {
     let source = "# Title\n\n> quote\n\n| A | B |\n| --- | --- |\n| x | y |\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.update(|_, cx| {
@@ -4048,7 +4050,7 @@ fn command_availability_excludes_noop_and_unsupported_conversions(cx: &mut TestA
 fn callout_preview_folds_without_editing_source(cx: &mut TestAppContext) {
     let source =
         "> [!warning]- Caution\n> **Body**\n>\n> - first\n> - second\n\n> [!mystery] Unknown\n> kept\n";
-    let (dir, _vault, _path, editor) = open(cx, source);
+    let (dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -4082,7 +4084,7 @@ fn callout_preview_renders_all_default_titles(cx: &mut TestAppContext) {
         .into_iter()
         .map(|kind| format!("> [!{kind}]\n> body\n\n"))
         .collect::<String>();
-    let (_dir, _vault, _path, editor) = open(cx, &source);
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -4104,7 +4106,7 @@ fn callout_preview_renders_all_default_titles(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn callout_fold_button_is_keyboard_accessible(cx: &mut TestAppContext) {
     let source = "> [!info]- Keyboard\n> body\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let (_, cx) = cx.add_window_view(|window, cx| gpui_kit::component::Root::new(editor.clone(), window, cx));
     cx.run_until_parked();
     cx.update(|window, cx| {
@@ -4131,7 +4133,7 @@ fn callout_fold_button_is_keyboard_accessible(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn nested_callouts_keep_independent_folds_and_atomic_source_editing(cx: &mut TestAppContext) {
     let source = "> [!note]+ Outer\n> intro\n>\n> > [!tip]- Inner\n> > hidden\n>\n> | A | B |\n> | --- | ---: |\n> | **x** | 2 |\n";
-    let (dir, _vault, _path, editor) = open(cx, source);
+    let (dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -4182,7 +4184,7 @@ fn nested_callouts_keep_independent_folds_and_atomic_source_editing(cx: &mut Tes
 #[gpui_kit::test]
 fn callout_preview_handles_quotes_lists_empty_and_literal_markers(cx: &mut TestAppContext) {
     let source = "> ordinary quote\n>\n> > [!example] Nested\n> > body\n\n- > [!question] Listed\n  > answer\n\n> [!note]\n\n```md\n> [!danger] Literal\n```\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -4197,7 +4199,7 @@ fn callout_preview_handles_quotes_lists_empty_and_literal_markers(cx: &mut TestA
 #[gpui_kit::test]
 fn search_reveals_content_inside_collapsed_callouts(cx: &mut TestAppContext) {
     let source = "> [!note]- Outer\n> > [!tip]- Inner\n> > needle\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     cx.update(|_, cx| editor.update(cx, |e, cx| e.reveal_indexed_block(0, cx)));
@@ -4222,7 +4224,7 @@ fn search_reveals_content_inside_collapsed_callouts(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn table_preview_enables_horizontal_overflow(cx: &mut TestAppContext) {
     let source = "| Name | 中间 | Count |\n| :--- | :---: | ---: |\n| **bold** | `code` | 42 |\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     cx.update(|_, cx| {
@@ -4254,7 +4256,7 @@ fn wide_table_scroll_keeps_vertical_document_navigation(cx: &mut TestAppContext)
         ["wide cell with content"; 12].join(" | ")
     );
     source.push_str(&(0..60).map(|i| format!("paragraph {i}\n\n")).collect::<String>());
-    let (_dir, _vault, _path, editor) = open(cx, &source);
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(gpui_kit::size(px(420.), px(600.)));
     cx.run_until_parked();
@@ -4291,7 +4293,7 @@ fn wide_table_scroll_keeps_vertical_document_navigation(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn typing_enter_backspace_undo_and_save(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "hello\n\nworld\n");
+    let (dir, _workspace, _path, editor) = open(cx, "hello\n\nworld\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let file = dir.path().join("a.md");
 
@@ -4338,7 +4340,7 @@ fn typing_enter_backspace_undo_and_save(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn enter_in_middle_splits_and_arrows_cross_blocks(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "ab\n\ncd\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "ab\n\ncd\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
 
     // 光标放到 "ab" 的 a|b，⏎ 拆成 a / b
@@ -4362,7 +4364,7 @@ fn enter_in_middle_splits_and_arrows_cross_blocks(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn shift_enter_soft_breaks_and_code_fence_enter_inserts_newline(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "ab\n\n```\nx\n```\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "ab\n\n```\nx\n```\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
 
     // ⇧⏎：段落内软换行，不拆块
@@ -4396,7 +4398,7 @@ fn shift_enter_soft_breaks_and_code_fence_enter_inserts_newline(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn list_items_continue_and_exit(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "- one\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "- one\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
 
     focus_unit(&editor, 0, cx);
@@ -4416,7 +4418,7 @@ fn list_items_continue_and_exit(cx: &mut TestAppContext) {
 /// Esc 只关菜单、保留字符；空段落上确认写出骨架；一次 ⌘Z 撤掉整个动作。
 #[gpui_kit::test]
 fn slash_menu_converts_block(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "hello\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "hello\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let menu_open = |cx: &mut VisualTestContext| cx.update(|_, cx| editor.read(cx).slash.is_some());
     let selected_label = |cx: &mut VisualTestContext| {
@@ -4486,7 +4488,7 @@ fn slash_menu_converts_block(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn typing_hashes_and_a_space_on_a_heading_sets_that_level(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "# 沙箱限制\n\n### 三级\n\n正文\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "# 沙箱限制\n\n### 三级\n\n正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| editor.update(cx, |e, cx| e.focus_unit(0, 2, window, cx)));
     cx.simulate_input("## ");
@@ -4513,7 +4515,7 @@ fn typing_hashes_and_a_space_on_a_heading_sets_that_level(cx: &mut TestAppContex
 /// `⌘⌥0–8` 直接转换当前块。
 #[gpui_kit::test]
 fn convert_shortcuts(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "a\n\nb\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "a\n\nb\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 1, cx);
     cx.simulate_keystrokes("cmd-alt-4");
@@ -4536,7 +4538,7 @@ fn convert_shortcuts(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn conversion_shortcuts_and_slash_reject_lossy_items_and_keep_continuations(cx: &mut TestAppContext) {
     let source = "- first\n\n  continuation\n\n  - nested ^kid\n\nafter\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     rich_root(&editor, cx);
     focus_unit(&editor, 0, cx);
@@ -4558,7 +4560,7 @@ fn conversion_shortcuts_and_slash_reject_lossy_items_and_keep_continuations(cx: 
 
 #[gpui_kit::test]
 fn slash_emoji_keeps_the_command_location_for_unicode_input(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "before\n\nafter\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "before\n\nafter\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input(" /emoji");
@@ -4574,7 +4576,7 @@ fn slash_emoji_keeps_the_command_location_for_unicode_input(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn slash_emoji_preserves_surrounding_text_and_spaces(cx: &mut TestAppContext) {
     let source = "before  after\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.update(|_, cx| {
@@ -4597,7 +4599,7 @@ fn emoji_command_preserves_selection_and_does_not_edit_until_input(cx: &mut Test
     use gpui_kit::Focusable as _;
 
     let source = "before after\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let command = crate::actions::commands()
         .into_iter()
@@ -4627,7 +4629,7 @@ fn emoji_command_preserves_selection_and_does_not_edit_until_input(cx: &mut Test
 
 #[gpui_kit::test]
 fn slash_emoji_does_not_open_for_a_different_input_after_refocus(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "/emoji\n\nafter\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "/emoji\n\nafter\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.update(|_, cx| editor.update(cx, |e, cx| e.update_slash(cx)));
@@ -4652,7 +4654,7 @@ fn slash_emoji_does_not_open_for_a_different_input_after_refocus(cx: &mut TestAp
 /// 点击浏览态的块：画这一块的就是文本控件，按下的那一刻光标就落在点击处，不等下一帧。
 #[gpui_kit::test]
 fn click_positions_cursor_in_block(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "hello\n\nworld\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "hello\n\nworld\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
     let cursor = |cx: &mut VisualTestContext| {
@@ -4682,7 +4684,7 @@ fn click_positions_cursor_in_block(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn external_reload_resets_callout_fold_choices(cx: &mut TestAppContext) {
     let source = "> [!note]- Before\n> old\n";
-    let (dir, _vault, _path, editor) = open(cx, source);
+    let (dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -4710,7 +4712,7 @@ fn external_reload_resets_callout_fold_choices(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn external_check_defers_disk_read_and_parse(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "old\n");
+    let (dir, _workspace, _path, editor) = open(cx, "old\n");
     std::fs::write(dir.path().join("a.md"), "new from disk\n").unwrap();
     editor.update(cx, |e, cx| {
         e.check_external(cx);
@@ -4722,7 +4724,7 @@ fn external_check_defers_disk_read_and_parse(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn save_defers_conflict_backup_until_background_work(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "base\n");
+    let (dir, _workspace, _path, editor) = open(cx, "base\n");
     std::fs::write(dir.path().join("a.md"), "theirs\n").unwrap();
     editor.update(cx, |e, cx| {
         e.doc.edit(aero_core::Edit::insert(0, "mine ")).unwrap();
@@ -4737,7 +4739,7 @@ fn save_defers_conflict_backup_until_background_work(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn editing_during_external_check_preserves_local_changes(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "base\n");
+    let (dir, _workspace, _path, editor) = open(cx, "base\n");
     std::fs::write(dir.path().join("a.md"), "theirs\n").unwrap();
     editor.update(cx, |e, cx| {
         e.check_external(cx);
@@ -4757,7 +4759,7 @@ fn editing_during_external_check_preserves_local_changes(cx: &mut TestAppContext
 /// 外部改了文件、这里没有未保存修改：下一次轮询静默重载（方案 12）。
 #[gpui_kit::test]
 fn external_change_reloads_when_clean(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "old\n");
+    let (dir, _workspace, _path, editor) = open(cx, "old\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let file = dir.path().join("a.md");
 
@@ -4779,7 +4781,7 @@ fn external_change_reloads_when_clean(cx: &mut TestAppContext) {
 /// 外部改了文件、这里有未保存修改：磁盘版本另存为冲突副本，本地版本照常落盘。
 #[gpui_kit::test]
 fn external_change_while_dirty_writes_conflict_copy(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "base\n");
+    let (dir, _workspace, _path, editor) = open(cx, "base\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let file = dir.path().join("a.md");
 
@@ -4828,7 +4830,7 @@ fn conflict_copies(dir: &std::path::Path) -> Vec<String> {
 
 #[gpui_kit::test]
 fn repeated_conflicts_keep_every_disk_version(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "base\n");
+    let (dir, _workspace, _path, editor) = open(cx, "base\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let first = editor.update(cx, |e, _| e.backup_disk(b"first").unwrap());
     let second = editor.update(cx, |e, _| e.backup_disk(b"second").unwrap());
@@ -4839,7 +4841,7 @@ fn repeated_conflicts_keep_every_disk_version(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn unreadable_disk_state_stops_saving(cx: &mut TestAppContext) {
-    let (dir, _vault, _path, editor) = open(cx, "base\n");
+    let (dir, _workspace, _path, editor) = open(cx, "base\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input("!");
@@ -4866,7 +4868,7 @@ fn unreadable_disk_state_stops_saving(cx: &mut TestAppContext) {
 fn ime_preedit_commit_and_undo_preserve_markdown(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
     let source = "前😀 **ab** 后\n";
-    let (dir, _vault, _path, editor) = open(cx, source);
+    let (dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     for (preedit, committed) in [("nihao", "你好"), ("にほんご", "日本語")] {
         focus_unit(&editor, 0, cx);
@@ -4899,7 +4901,7 @@ fn ime_preedit_commit_and_undo_preserve_markdown(cx: &mut TestAppContext) {
 fn ime_cancel_does_not_change_document_or_disk(cx: &mut TestAppContext) {
     use gpui_kit::EntityInputHandler;
     let source = "[[目标]]\n";
-    let (dir, _vault, _path, editor) = open(cx, source);
+    let (dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     let input = cx.update(|_, cx| editor.read(cx).focused.as_ref().unwrap().textarea.clone());
@@ -4928,14 +4930,14 @@ fn ime_cancel_does_not_change_document_or_disk(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn failed_conflict_backup_preserves_both_versions_and_can_retry(cx: &mut TestAppContext) {
     use super::{EditorEvent, SaveState};
-    let (dir, vault, path, editor) = open(cx, "base\n");
+    let (dir, workspace, path, editor) = open(cx, "base\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
-    let long_path = VaultPath::new(&format!("{}.md", "a".repeat(190))).unwrap();
-    vault.rename(&path, &long_path).unwrap();
+    let long_path = WorkspacePath::new(&format!("{}.md", "a".repeat(190))).unwrap();
+    workspace.rename(&path, &long_path).unwrap();
     editor.update(cx, |e, cx| e.set_path(long_path.clone(), cx));
     focus_unit(&editor, 0, cx);
     cx.simulate_input("!");
-    let file = vault.fs_path(&long_path);
+    let file = workspace.fs_path(&long_path);
     std::fs::write(&file, "theirs from disk\n").unwrap();
     let failures = std::rc::Rc::new(std::cell::Cell::new(0));
     let sink = failures.clone();
@@ -4966,7 +4968,7 @@ fn failed_conflict_backup_preserves_both_versions_and_can_retry(cx: &mut TestApp
     assert!(editor.update(cx, |e, _| e.flush_sync()).is_err());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs from disk\n");
     // 去掉失败原因后重试，仍需先备份磁盘版本。
-    vault.rename(&long_path, &path).unwrap();
+    workspace.rename(&long_path, &path).unwrap();
     editor.update(cx, |e, cx| {
         e.set_path(path, cx);
         e.save_now(cx);
@@ -4980,9 +4982,9 @@ fn failed_conflict_backup_preserves_both_versions_and_can_retry(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn conflict_choice_keeps_backup_when_save_fails(cx: &mut TestAppContext) {
-    let (dir, vault, _path, editor) = open(cx, "base\n");
-    let copy = VaultPath::new("a.conflict-backup.md").unwrap();
-    vault.create_bytes(&copy, b"disk version\n").unwrap();
+    let (dir, workspace, _path, editor) = open(cx, "base\n");
+    let copy = WorkspacePath::new("a.conflict-backup.md").unwrap();
+    workspace.create_bytes(&copy, b"disk version\n").unwrap();
     std::fs::rename(dir.path().join("a.md"), dir.path().join("original.md")).unwrap();
     std::fs::create_dir(dir.path().join("a.md")).unwrap();
     editor.update(cx, |e, cx| {
@@ -4990,15 +4992,15 @@ fn conflict_choice_keeps_backup_when_save_fails(cx: &mut TestAppContext) {
         e.take_disk_version(cx);
     });
     cx.run_until_parked();
-    assert_eq!(std::fs::read(vault.fs_path(&copy)).unwrap(), b"disk version\n");
+    assert_eq!(std::fs::read(workspace.fs_path(&copy)).unwrap(), b"disk version\n");
     assert_eq!(std::fs::read(dir.path().join("original.md")).unwrap(), b"base\n");
 }
 
 #[gpui_kit::test]
 fn conflict_choice_does_not_replace_newer_input(cx: &mut TestAppContext) {
-    let (_dir, vault, _path, editor) = open(cx, "base\n");
-    let copy = VaultPath::new("a.conflict-backup.md").unwrap();
-    vault.create_bytes(&copy, b"disk version\n").unwrap();
+    let (_dir, workspace, _path, editor) = open(cx, "base\n");
+    let copy = WorkspacePath::new("a.conflict-backup.md").unwrap();
+    workspace.create_bytes(&copy, b"disk version\n").unwrap();
     editor.update(cx, |e, cx| {
         e.set_banner(Some(super::Banner::Conflict { copy: copy.clone() }), cx);
         e.take_disk_version(cx);
@@ -5007,14 +5009,14 @@ fn conflict_choice_does_not_replace_newer_input(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(cx.update(|cx| editor.read(cx).doc.to_string()), "new base\n");
-    assert!(vault.fs_path(&copy).is_file());
+    assert!(workspace.fs_path(&copy).is_file());
 }
 
 /// 10.2 的横幅：重载 → 蓝色并 10 s 自动消失；冲突 → 黄色，"使用磁盘版本"把副本换进来并删掉副本。
 #[gpui_kit::test]
 fn banners_for_reload_and_conflict(cx: &mut TestAppContext) {
     use super::{Banner, EditorEvent};
-    let (dir, _vault, _path, editor) = open(cx, "base\n");
+    let (dir, _workspace, _path, editor) = open(cx, "base\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let file = dir.path().join("a.md");
     let touched: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>> = Default::default();
@@ -5051,7 +5053,7 @@ fn banners_for_reload_and_conflict(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "theirs!\n");
     let copies = conflict_copies(dir.path());
     assert_eq!(copies.len(), 1);
-    let copy = VaultPath::new(&copies[0]).unwrap();
+    let copy = WorkspacePath::new(&copies[0]).unwrap();
     cx.update(|_, cx| assert_eq!(editor.read(cx).banner(), Some(&Banner::Conflict { copy: copy.clone() })));
     assert_eq!(touched.borrow().as_slice(), [vec![copies[0].clone()]]);
 
@@ -5074,7 +5076,7 @@ fn banners_for_reload_and_conflict(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn external_deletion_stops_autosave_until_restored(cx: &mut TestAppContext) {
     use super::{Banner, EditorEvent};
-    let (dir, _vault, _path, editor) = open(cx, "base\n");
+    let (dir, _workspace, _path, editor) = open(cx, "base\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let file = dir.path().join("a.md");
     let events: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>> = Default::default();
@@ -5131,7 +5133,7 @@ fn external_deletion_stops_autosave_until_restored(cx: &mut TestAppContext) {
     assert_eq!(events.borrow().as_slice(), ["deleted", "saved", "deleted", "close"]);
 
     // 另存为：写到新路径并改跟它
-    let target = VaultPath::new("sub/restored.md").unwrap();
+    let target = WorkspacePath::new("sub/restored.md").unwrap();
     editor.update(cx, |e, cx| e.save_as(target.clone(), cx)).unwrap();
     cx.run_until_parked();
     assert_eq!(std::fs::read_to_string(dir.path().join("sub/restored.md")).unwrap(), "base!?\n");
@@ -5144,7 +5146,7 @@ fn external_deletion_stops_autosave_until_restored(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn empty_note_starts_writing(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "");
+    let (_dir, _workspace, _path, editor) = open(cx, "");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
 
     cx.update(|window, cx| editor.update(cx, |e, cx| e.start_writing(window, cx)));
@@ -5166,7 +5168,7 @@ fn empty_note_starts_writing(cx: &mut TestAppContext) {
 fn reveal_indexed_block_scrolls_and_highlights(cx: &mut TestAppContext) {
     // 60 段：测试窗口 1080 px 高，要保证目标块上下都有足够内容可滚
     let body: String = (0..60).map(|i| format!("paragraph {i}\n\n")).collect();
-    let (_dir, _vault, _path, editor) = open(cx, &body);
+    let (_dir, _workspace, _path, editor) = open(cx, &body);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -5213,7 +5215,7 @@ fn selected(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Option<std::
 #[gpui_kit::test]
 fn block_selection_keyboard_flow(cx: &mut TestAppContext) {
     let source = "# Title\n\n- one\n- two\n\nlast\n";
-    let (dir, _vault, _path, editor) = open(cx, source);
+    let (dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let file = dir.path().join("a.md");
 
@@ -5313,7 +5315,7 @@ fn block_selection_keyboard_flow(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn selected_container_routes_input_to_its_first_editable_child(cx: &mut TestAppContext) {
     let source = ":::highlight\nfirst ^first\n\nsecond\n:::\n\nafter\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let id = cx.update(|window, cx| {
         editor.update(cx, |e, cx| {
@@ -5332,7 +5334,7 @@ fn selected_container_routes_input_to_its_first_editable_child(cx: &mut TestAppC
 #[gpui_kit::test]
 fn first_input_in_a_selected_empty_highlight_keeps_its_closing_fence(cx: &mut TestAppContext) {
     let source = ":::highlight\n:::\n\nafter\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         editor.update(cx, |e, cx| e.select_block_by_id(e.doc.blocks().roots[0].id, window, cx))
@@ -5346,7 +5348,7 @@ fn first_input_in_a_selected_empty_highlight_keeps_its_closing_fence(cx: &mut Te
 #[gpui_kit::test]
 fn first_input_in_a_selected_empty_quote_keeps_its_container(cx: &mut TestAppContext) {
     let source = "> \n\nafter\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         editor.update(cx, |e, cx| e.select_block_by_id(e.doc.blocks().roots[0].id, window, cx))
@@ -5361,7 +5363,7 @@ fn first_input_in_a_selected_empty_quote_keeps_its_container(cx: &mut TestAppCon
 fn dragging_text_across_containers_deletes_only_the_selected_children(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, point, px};
     let source = ":::highlight\nfirst ^first\n:::\n\n> second ^second\n\nafter\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     let ids = cx.update(|_, cx| editor.read(cx).units.iter().map(|u| u.id).collect::<Vec<_>>());
@@ -5386,7 +5388,7 @@ fn dragging_text_across_containers_deletes_only_the_selected_children(cx: &mut T
 #[gpui_kit::test]
 fn copying_task_body_strips_alignment_spaces_from_the_clipboard(cx: &mut TestAppContext) {
     let source = "- [ ] first\n      continued\n\n  - nested ^nested\n- sibling\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_keystrokes("escape cmd-c");
@@ -5397,7 +5399,7 @@ fn copying_task_body_strips_alignment_spaces_from_the_clipboard(cx: &mut TestApp
 #[gpui_kit::test]
 fn cutting_first_list_body_keeps_its_item_and_continuation(cx: &mut TestAppContext) {
     let source = "- first ^first\n\n  continuation ^cont\n\n  - nested ^nested\n- sibling\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_keystrokes("escape cmd-x");
@@ -5411,7 +5413,7 @@ fn cutting_first_list_body_keeps_its_item_and_continuation(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn gutter_type_and_handle_open_menu_without_geometry_or_document_changes(cx: &mut TestAppContext) {
     let source = "intro\n\n- item\n\nend\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let selector = |name: &str, id: aero_core::BlockId| -> &'static str {
         Box::leak(format!("{name}-{}", id.0).into_boxed_str())
@@ -5445,7 +5447,7 @@ fn gutter_type_and_handle_open_menu_without_geometry_or_document_changes(cx: &mu
 #[gpui_kit::test]
 fn tab_and_shift_tab_change_the_list_item_level(cx: &mut TestAppContext) {
     let source = "- first\n- second ^second\n\n  continuation\n\n  - nested ^nested\n- third\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 1, cx);
     let depth = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
@@ -5485,7 +5487,7 @@ fn visual_indent_increase_enforces_level_and_width_limits(_cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn visual_indent_bounds_show_the_current_available_width(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "plain\n\nindented {indent=2}\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "plain\n\nindented {indent=2}\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
     let (plain, indented) = cx.update(|_, cx| {
@@ -5505,7 +5507,7 @@ fn paragraph_menu_applies_visual_indent_with_boundaries(cx: &mut TestAppContext)
         ("para {indent=8}\n", 4, "para {indent=8}\n"),
         ("para\n", 5, "para\n"),
     ] {
-        let (_dir, _vault, _path, editor) = open(cx, source);
+        let (_dir, _workspace, _path, editor) = open(cx, source);
         let cx = &mut VisualTestContext::from_window(*cx.windows().last().unwrap(), cx);
         cx.update(|window, cx| {
             editor.update(cx, |e, cx| {
@@ -5534,7 +5536,7 @@ fn paragraph_menu_applies_visual_indent_with_boundaries(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn list_menu_changes_structure_instead_of_visual_indent(cx: &mut TestAppContext) {
     let source = "- first\n- second ^second\n\n  continuation\n\n  - nested ^nested\n- third\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         editor.update(cx, |e, cx| {
@@ -5575,7 +5577,7 @@ fn list_menu_changes_structure_instead_of_visual_indent(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn tab_handles_empty_items_and_unavailable_list_targets(cx: &mut TestAppContext) {
     let source = "- first\n- \n- third\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 1, cx);
     cx.simulate_keystrokes("tab");
@@ -5601,7 +5603,7 @@ fn tab_handles_empty_items_and_unavailable_list_targets(cx: &mut TestAppContext)
     cx.simulate_keystrokes("cmd-z cmd-z");
     assert_eq!(text(&editor, cx), source);
 
-    let (_dir2, _vault2, _path2, editor) = open(cx, "- only\n");
+    let (_dir2, _workspace2, _path2, editor) = open(cx, "- only\n");
     let cx = &mut VisualTestContext::from_window(*cx.windows().last().unwrap(), cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_keystrokes("tab");
@@ -5610,7 +5612,7 @@ fn tab_handles_empty_items_and_unavailable_list_targets(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn tab_inside_a_nested_code_block_is_not_list_indent(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "- ```\n  code\n  ```\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "- ```\n  code\n  ```\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_keystrokes("tab shift-tab");
@@ -5625,7 +5627,7 @@ fn tab_inside_a_nested_code_block_is_not_list_indent(cx: &mut TestAppContext) {
 fn list_operation_targets_remain_reachable_with_and_without_virtualization(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, point, px, size};
     let source = "before\n\n- first\n\n  continuation\n\n  - nested\n- second\n\nafter\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(size(px(1000.), px(900.)));
     for virtualized in [false, true] {
@@ -5702,7 +5704,7 @@ fn list_operation_targets_remain_reachable_with_and_without_virtualization(cx: &
 fn container_handles_stay_in_the_editor_gutter_and_target_the_container(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, point, px, size};
     let source = "before\n\n::::highlight\nouter\n\n> quote\n\n:::highlight\ninner\n:::\n::::\n\nafter\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(size(px(1000.), px(900.)));
     settle(cx);
@@ -5744,7 +5746,7 @@ fn container_handles_stay_in_the_editor_gutter_and_target_the_container(cx: &mut
 /// 编辑态里 ⇧↑ / ⇧↓ 在首 / 末行升级为块选区；不在边上时仍是控件内的字符选区。
 #[gpui_kit::test]
 fn shift_arrows_upgrade_to_block_selection_at_block_edges(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "first\n\nline a\nline b\n\nthird\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "first\n\nline a\nline b\n\nthird\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
 
     // 多行段落的末行：⇧↑ 只扩展字符选区
@@ -5779,7 +5781,7 @@ fn shift_arrows_upgrade_to_block_selection_at_block_edges(cx: &mut TestAppContex
 /// wikilink 标题片段跳转：滚到对应标题并高亮；找不到的标题什么都不动。
 #[gpui_kit::test]
 fn reveal_heading_jumps_and_ignores_missing(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) =
+    let (_dir, _workspace, _path, editor) =
         open(cx, "# 甲\n\n段落\n\n## 乙\n\n段落二\n\n## **粗** `码` [[链接|别名]]  Case\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let ids =
@@ -5802,7 +5804,7 @@ fn reveal_heading_jumps_and_ignores_missing(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn image_embeds_render_as_bitmaps_and_honour_the_width_parameter(cx: &mut TestAppContext) {
     let body = "![[wide.png]]\n\n![[thumb.png|120]]\n\n前面 ![[wide.png]] 后面\n\n![[missing.png]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, body);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, body);
     write_attachment(&dir, "a.assets/wide.png", 600, 300);
     write_attachment(&dir, "a.assets/thumb.png", 600, 300);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -5834,7 +5836,7 @@ fn image_embeds_render_as_bitmaps_and_honour_the_width_parameter(cx: &mut TestAp
 /// 同一段里的多张图并排，按宽度比例分掉行宽，不叠成上下两张。
 #[gpui_kit::test]
 fn images_in_one_paragraph_share_the_line(cx: &mut TestAppContext) {
-    let (dir, _cache, _vault, editor) = open_with_images(cx, "![[wide.png|400]] ![[tall.png|200]]\n");
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, "![[wide.png|400]] ![[tall.png|200]]\n");
     write_attachment(&dir, "a.assets/wide.png", 400, 200);
     write_attachment(&dir, "a.assets/tall.png", 200, 400);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -5862,7 +5864,7 @@ fn images_in_one_paragraph_share_the_line(cx: &mut TestAppContext) {
 /// 附件是后来才放进来的：点「重试」就能出图，不用重开笔记。
 #[gpui_kit::test]
 fn image_failures_recover_after_retry(cx: &mut TestAppContext) {
-    let (dir, _cache, _vault, editor) = open_with_images(cx, "![[later.png]]\n");
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, "![[later.png]]\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         window.replace_root(cx, |window, cx| gpui_kit::component::Root::new(editor.clone(), window, cx));
@@ -5880,7 +5882,7 @@ fn image_failures_recover_after_retry(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn editing_an_image_keeps_the_preview_size(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, point, px};
-    let (dir, _cache, _vault, editor) = open_with_images(cx, "正文\n\n![[photo.png]]\n");
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, "正文\n\n![[photo.png]]\n");
     write_attachment(&dir, "a.assets/photo.png", 200, 100);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
@@ -5924,7 +5926,7 @@ fn editing_an_image_keeps_the_preview_size(cx: &mut TestAppContext) {
 /// 单击图片只选中这张图（不进编辑态，也不给整块上底色）；双击全屏看图，`Esc` / `Space` 关掉。
 #[gpui_kit::test]
 fn clicking_an_image_selects_its_block_and_double_click_opens_the_viewer(cx: &mut TestAppContext) {
-    let (dir, _cache, _vault, editor) = open_with_images(cx, "![[photo.png]]\n");
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, "![[photo.png]]\n");
     write_attachment(&dir, "a.assets/photo.png", 400, 200);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
@@ -5965,7 +5967,7 @@ fn clicking_an_image_selects_its_block_and_double_click_opens_the_viewer(cx: &mu
 #[gpui_kit::test]
 fn dragging_an_image_corner_rewrites_the_width(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, MouseButton, point, px};
-    let (dir, _cache, _vault, editor) = open_with_images(cx, "![[photo.png]]\n");
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, "![[photo.png]]\n");
     write_attachment(&dir, "a.assets/photo.png", 800, 400);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
@@ -6009,7 +6011,7 @@ fn dragging_an_image_corner_rewrites_the_width(cx: &mut TestAppContext) {
 /// 粘贴位图：写进 `<note>.assets/`、插入嵌入、单步撤销；纯文字粘贴仍走文本控件。
 #[gpui_kit::test]
 fn pasting_a_bitmap_imports_it_and_leaves_text_paste_alone(cx: &mut TestAppContext) {
-    let (dir, _cache, _vault, editor) = open_with_images(cx, "正文\n");
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, "正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.update(|_, cx| {
@@ -6043,7 +6045,7 @@ fn pasting_a_bitmap_imports_it_and_leaves_text_paste_alone(cx: &mut TestAppConte
 /// 单方括号链接交给浏览器；没有协议时补上 `http://`。
 #[gpui_kit::test]
 fn markdown_links_open_in_the_browser(cx: &mut TestAppContext) {
-    let (_dir, _cache, _vault, editor) = open_with_images(cx, "[url](www.google.com)\n");
+    let (_dir, _cache, _workspace, editor) = open_with_images(cx, "[url](www.google.com)\n");
     let visual = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     visual.update(|window, cx| {
         editor.update(cx, |e, cx| e.open_external_link("https://example.com", window, cx));
@@ -6061,7 +6063,7 @@ fn markdown_links_open_in_the_browser(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn attachment_import_defers_file_copy(cx: &mut TestAppContext) {
-    let (dir, _cache, _vault, editor) = open_with_images(cx, "正文\n");
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, "正文\n");
     let outside = tempfile::tempdir().unwrap();
     let source = outside.path().join("shot.png");
     std::fs::write(&source, image_bytes(8, 8)).unwrap();
@@ -6080,10 +6082,10 @@ fn attachment_import_defers_file_copy(cx: &mut TestAppContext) {
     assert!(text(&editor, cx).contains("![[shot.png]]"));
 }
 
-/// 拖到编辑区的文件和 `⌘V` 同一套规则：图片变嵌入，其他文件变库内指针。
+/// 拖到编辑区的文件和 `⌘V` 同一套规则：图片变嵌入，其他文件变 Workspace 内指针。
 #[gpui_kit::test]
 fn dropping_files_onto_the_editor_imports_them(cx: &mut TestAppContext) {
-    let (dir, _cache, _vault, editor) = open_with_images(cx, "正文\n");
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, "正文\n");
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("shot.png"), image_bytes(8, 8)).unwrap();
     std::fs::write(outside.path().join("notes.zip"), b"archive").unwrap();
@@ -6107,10 +6109,10 @@ fn dropping_files_onto_the_editor_imports_them(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read(dir.path().join("a.assets/notes.zip")).unwrap(), b"archive");
 }
 
-/// Finder 里复制的文件：图片 / PDF 变嵌入，其他文件变库内指针，原名保留且不覆盖同名文件。
+/// Finder 里复制的文件：图片 / PDF 变嵌入，其他文件变 Workspace 内指针，原名保留且不覆盖同名文件。
 #[gpui_kit::test]
 fn pasting_external_files_imports_them_with_their_names(cx: &mut TestAppContext) {
-    let (dir, _cache, _vault, editor) = open_with_images(cx, "正文\n");
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, "正文\n");
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("图 1.png"), image_bytes(10, 10)).unwrap();
     std::fs::write(outside.path().join("notes.zip"), b"archive").unwrap();
@@ -6130,7 +6132,10 @@ fn pasting_external_files_imports_them_with_their_names(cx: &mut TestAppContext)
     cx.run_until_parked();
     let body = text(&editor, cx);
     assert!(body.contains("![[图 1-2.png]]"), "同名不覆盖，改名导入: {body:?}");
-    assert!(body.contains("[[notes.zip]](a.assets/notes.zip)"), "非图片 / PDF 插入库内指针: {body:?}");
+    assert!(
+        body.contains("[[notes.zip]](a.assets/notes.zip)"),
+        "非图片 / PDF 插入 Workspace 内指针: {body:?}"
+    );
     assert_eq!(std::fs::read(dir.path().join("a.assets/图 1.png")).unwrap(), b"already here");
     assert_eq!(std::fs::read(dir.path().join("a.assets/图 1-2.png")).unwrap(), image_bytes(10, 10));
     assert_eq!(std::fs::read(dir.path().join("a.assets/notes.zip")).unwrap(), b"archive");
@@ -6140,7 +6145,7 @@ fn pasting_external_files_imports_them_with_their_names(cx: &mut TestAppContext)
 /// 上一行以中文结尾就 panic（`ops::delete_units`）。附件本身留在磁盘上。
 #[gpui_kit::test]
 fn backspace_deletes_a_selected_image_block_after_multibyte_text(cx: &mut TestAppContext) {
-    let (dir, _cache, _vault, editor) = open_with_images(cx, "上一段中文。\n\n![[photo.png]]\n");
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, "上一段中文。\n\n![[photo.png]]\n");
     write_attachment(&dir, "a.assets/photo.png", 80, 40);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
@@ -6204,7 +6209,7 @@ fn nested_sync_placeholders_navigate_to_the_resolved_source(cx: &mut TestAppCont
 fn note_embeds_render_their_target_and_follow_changes(cx: &mut TestAppContext) {
     use super::embeds_ui::EmbedView;
     let body = "![[b]]\n\n![[b#二]]\n\n![[b#^k]]\n\n![[缺失的笔记]]\n\n![[a]]\n";
-    let (dir, _cache, _vault, editor) = open_with_images(cx, body);
+    let (dir, _cache, _workspace, editor) = open_with_images(cx, body);
     std::fs::write(
         dir.path().join("b.md"),
         "---\ntitle: 乙\n---\n\n# 一\n\n**甲正文**\n\n## 二\n\n二正文 ^k\n",
@@ -6251,7 +6256,7 @@ fn note_embeds_render_their_target_and_follow_changes(cx: &mut TestAppContext) {
     // 来源笔记改了：失效后重读，嵌入跟着变
     std::fs::write(dir.path().join("b.md"), "# 一\n\n改过的正文\n").unwrap();
     cx.update(|_, cx| {
-        let changed = [aero_core::VaultPath::new("b.md").unwrap()];
+        let changed = [aero_core::WorkspacePath::new("b.md").unwrap()];
         editor.update(cx, |e, cx| e.invalidate_embeds(&changed, cx));
     });
     settle(cx);
@@ -6268,7 +6273,7 @@ fn note_embeds_render_their_target_and_follow_changes(cx: &mut TestAppContext) {
 /// `$$…$$` 块渲染成位图；语法错误显示源码 + 错误，内容不丢。
 #[gpui_kit::test]
 fn math_blocks_render_as_bitmaps_and_fall_back_to_source(cx: &mut TestAppContext) {
-    let (_dir, _cache, _vault, editor) = open_with_images(cx, "$$\n\\int_0^1 x\\,dx\n$$\n\n正文\n");
+    let (_dir, _cache, _workspace, editor) = open_with_images(cx, "$$\n\\int_0^1 x\\,dx\n$$\n\n正文\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         window.replace_root(cx, |window, cx| gpui_kit::component::Root::new(editor.clone(), window, cx));
@@ -6281,7 +6286,7 @@ fn math_blocks_render_as_bitmaps_and_fall_back_to_source(cx: &mut TestAppContext
     assert!(cx.debug_bounds("math-error").is_none());
 
     // 换成写坏的公式：源码 + 错误
-    let (_dir, _cache, _vault, broken) = open_with_images(cx, "$$\n\\frac{\n$$\n");
+    let (_dir, _cache, _workspace, broken) = open_with_images(cx, "$$\n\\frac{\n$$\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[1], cx);
     cx.update(|window, cx| {
         window.replace_root(cx, |window, cx| gpui_kit::component::Root::new(broken.clone(), window, cx));
@@ -6295,7 +6300,7 @@ fn math_blocks_render_as_bitmaps_and_fall_back_to_source(cx: &mut TestAppContext
 /// 段落里的 `$…$` 渲染成行内位图，代码里的美元符号保持源码。
 #[gpui_kit::test]
 fn inline_math_renders_inside_a_paragraph(cx: &mut TestAppContext) {
-    let (_dir, _cache, _vault, editor) = open_with_images(cx, "能量 $E=mc^2$ 守恒\n\n` $E$ `\n");
+    let (_dir, _cache, _workspace, editor) = open_with_images(cx, "能量 $E=mc^2$ 守恒\n\n` $E$ `\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         window.replace_root(cx, |window, cx| gpui_kit::component::Root::new(editor.clone(), window, cx));
@@ -6338,7 +6343,7 @@ fn inline_math_renders_inside_a_paragraph(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn block_reference_label_keeps_the_prose_alignment_and_source(cx: &mut TestAppContext) {
     let source = "# 标题\n\n一条足够长的目标正文，用来验证来源摘要占用真实的排版宽度。 ^anchor\n\n前缀 [[#^anchor]] 后缀 {align=right}\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|_, cx| editor.update(cx, |e, cx| e.refresh_embeds(cx)));
     settle(cx);
@@ -6369,7 +6374,7 @@ fn block_reference_label_keeps_the_prose_alignment_and_source(cx: &mut TestAppCo
 fn focusing_a_block_keeps_the_following_block_in_place(cx: &mut TestAppContext) {
     use gpui_kit::{Bounds, Pixels, px, size};
     let source = "# 标题一\n\n这是一段很长的正文，用来看点击之后会不会跳。这是一段很长的正文，用来看点击之后会不会跳。这是一段很长的正文，用来看点击之后会不会跳。这是一段很长的正文，用来看点击之后会不会跳。\n\n## 小标题\n\n> 引用一行\n\n- 列表项\n";
-    let (_dir, _vault, _path, editor) = open(cx, source);
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.simulate_resize(size(px(1280.), px(900.)));
     cx.update(|window, cx| {
@@ -6407,7 +6412,7 @@ fn focusing_a_block_keeps_the_following_block_in_place(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn editing_a_math_block_keeps_a_live_preview(cx: &mut TestAppContext) {
     use gpui_kit::px;
-    let (_dir, _cache, _vault, editor) = open_with_images(cx, "$$\n\\int_0^1 x\\,dx\n$$\n\n后面的段落\n");
+    let (_dir, _cache, _workspace, editor) = open_with_images(cx, "$$\n\\int_0^1 x\\,dx\n$$\n\n后面的段落\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     cx.update(|window, cx| {
         window.replace_root(cx, |window, cx| gpui_kit::component::Root::new(editor.clone(), window, cx));
@@ -6432,7 +6437,8 @@ fn editing_a_math_block_keeps_a_live_preview(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn local_parse_retains_units_and_drifts_nested_list_ranges(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "first paragraph\n\n- item\n  - nested\n\nlast paragraph\n");
+    let (_dir, _workspace, _path, editor) =
+        open(cx, "first paragraph\n\n- item\n  - nested\n\nlast paragraph\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     editor.update(cx, |e, cx| {
@@ -6454,7 +6460,7 @@ fn large_source() -> String {
 
 #[gpui_kit::test]
 fn large_syntax_edits_coalesce_and_keep_the_input_entity(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, &large_source());
+    let (_dir, _workspace, _path, editor) = open(cx, &large_source());
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     let input = editor.read_with(cx, |e, _| e.focused.as_ref().unwrap().textarea.clone());
@@ -6486,7 +6492,7 @@ fn large_syntax_edits_coalesce_and_keep_the_input_entity(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 fn reload_rejects_a_parse_from_the_previous_session(cx: &mut TestAppContext) {
-    let (_dir, vault, path, editor) = open(cx, &large_source());
+    let (_dir, workspace, path, editor) = open(cx, &large_source());
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     editor.update(cx, |e, cx| {
@@ -6494,7 +6500,7 @@ fn reload_rejects_a_parse_from_the_previous_session(cx: &mut TestAppContext) {
         e.focused.as_mut().unwrap().range.end += 3;
         e.after_doc_change(cx);
         assert!(e.parse_task.is_some());
-        let stamp = vault.write_bytes(&path, b"replacement\n").unwrap();
+        let stamp = workspace.write_bytes(&path, b"replacement\n").unwrap();
         e.install_document(aero_core::Document::from_text("replacement\n"), stamp, cx);
     });
     cx.run_until_parked();
@@ -6504,7 +6510,7 @@ fn reload_rejects_a_parse_from_the_previous_session(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn large_wiki_query_cancels_old_work_and_defers_enter(cx: &mut TestAppContext) {
-    let (_dir, _vault, _path, editor) = open(cx, "body\n");
+    let (_dir, _workspace, _path, editor) = open(cx, "body\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     focus_unit(&editor, 0, cx);
     cx.simulate_input(" [[Target");
@@ -6512,7 +6518,7 @@ fn large_wiki_query_cancels_old_work_and_defers_enter(cx: &mut TestAppContext) {
         editor.update(cx, |e, cx| {
             let mut notes = (0..300)
                 .map(|i| aero_core::links::NoteSummary {
-                    path: VaultPath::new(&format!("note-{i}.md")).unwrap(),
+                    path: WorkspacePath::new(&format!("note-{i}.md")).unwrap(),
                     title: format!("Target {i}"),
                     aliases: vec![],
                 })

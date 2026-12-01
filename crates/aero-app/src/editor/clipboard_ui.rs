@@ -9,7 +9,7 @@ struct Cuts(std::collections::HashMap<String, Cut>);
 impl Global for Cuts {}
 struct Cut {
     editor: WeakEntity<Editor>,
-    vault: String,
+    workspace: String,
     change: FileChange,
     pending: bool,
     blocked: Option<String>,
@@ -47,7 +47,7 @@ impl Editor {
     pub(super) fn copy_blocks(&self, text: String, cx: &mut Context<Self>) {
         let payload = aero_core::clipboard::Payload {
             version: 1,
-            vault: self.vault.id().into(),
+            workspace: self.workspace.id().into(),
             path: self.path.to_string(),
             document: aero_core::identity::read(&self.doc).ok().and_then(|m| m.id),
             cut: None,
@@ -86,7 +86,7 @@ impl Editor {
         self.io.pending_cuts.push(token.clone());
         let cut = Cut {
             editor: cx.weak_entity(),
-            vault: self.vault.id().into(),
+            workspace: self.workspace.id().into(),
             pending: true,
             blocked: None,
             change: FileChange {
@@ -105,7 +105,7 @@ impl Editor {
             source,
             aero_core::clipboard::Payload {
                 version: 1,
-                vault: self.vault.id().into(),
+                workspace: self.workspace.id().into(),
                 path: self.path.to_string(),
                 document: Some(document),
                 cut: Some(token),
@@ -136,7 +136,7 @@ impl Editor {
             .cut
             .as_ref()
             .and_then(|t| cx.try_global::<Cuts>()?.0.get(t))
-            .filter(|cut| cut.vault == self.vault.id())
+            .filter(|cut| cut.workspace == self.workspace.id())
             .and_then(|cut| cut.blocked.clone())
         {
             window.push_notification(gpui_kit::component::notification::Notification::error(error), cx);
@@ -146,7 +146,7 @@ impl Editor {
             .cut
             .as_ref()
             .and_then(|token| cx.try_global::<Cuts>()?.0.get(token))
-            .filter(|cut| cut.pending && cut.vault == self.vault.id())
+            .filter(|cut| cut.pending && cut.workspace == self.workspace.id())
             .filter(|cut| {
                 if cut.editor.entity_id() == cx.entity_id() {
                     self.path == cut.change.path
@@ -215,7 +215,7 @@ impl Editor {
             before: self.doc.to_bytes(),
             position,
             cut,
-            journal: crate::paths::app_data_dir().join("transactions").join(self.vault.id()),
+            journal: crate::paths::app_data_dir().join("transactions").join(self.workspace.id()),
         }));
         true
     }

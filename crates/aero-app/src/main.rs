@@ -1,5 +1,5 @@
 //! Aero 桌面应用（GPUI）。本 crate 只是 `aero-core` 的一个客户端：
-//! 所有文本、块、vault 逻辑都在 core 里，这里只负责窗口、布局、交互与保存时机。
+//! 所有文本、块、workspace 逻辑都在 core 里，这里只负责窗口、布局、交互与保存时机。
 //!
 //! 模块对应 `docs/ui_design.md` 的章节：
 //! - [`workspace`]：主窗口三栏 + 状态栏（第 2 节）、首次运行页（第 11 节）
@@ -13,11 +13,12 @@ mod branding;
 mod catalog;
 mod cli;
 mod colors;
-mod demo_vault;
+mod demo_workspace;
 mod diagnostics;
 mod editor;
 mod file_tree;
 mod matching;
+mod mcp;
 mod paths;
 mod quick_open;
 mod render;
@@ -40,7 +41,7 @@ use std::path::PathBuf;
 use gpui_kit::component::{Root, Theme, TitleBar};
 use gpui_kit::*;
 
-use crate::workspace::Workspace;
+use crate::workspace::WorkspaceView;
 
 /// debug 构建里由脚本驱动界面、窗口停在屏幕外（`ui_channel`，`.agents/skills/aero-ui-test/`）。
 fn ui_parked() -> bool {
@@ -59,13 +60,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = cli::wants_cli(&args);
     let diagnostics = diagnostics::init(if cli { "cli" } else { "gui" });
-    // 子命令走 CLI（方案 13.1）。无参数，或第一个参数是库目录，才启动图形界面。
+    // 子命令走 CLI（方案 13.1）。无参数，或第一个参数是 Workspace 目录，才启动图形界面。
     if cli {
         let code = cli::run(&args);
         drop(diagnostics);
         std::process::exit(code);
     }
-    let initial_vault: Option<PathBuf> = args.first().map(PathBuf::from);
+    let initial_workspace: Option<PathBuf> = args.first().map(PathBuf::from);
 
     gpui_kit::application().with_assets(branding::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -102,7 +103,7 @@ fn main() {
                             sync_window_theme(window, cx);
                         })
                         .detach();
-                        Workspace::new(initial_vault, paths::app_data_dir(), window, cx)
+                        WorkspaceView::new(initial_workspace, paths::app_data_dir(), window, cx)
                     });
                     cx.new(|cx| Root::new(workspace, window, cx))
                 })

@@ -103,7 +103,7 @@ Application
 ### 2.6 对外部修改与同步友好
 
 - 文件被其他工具或同步软件修改时，应用能正确感知、合并、不覆盖。
-- 索引和缓存不进入 vault，不给同步工具制造噪音。
+- 索引和缓存不进入 Workspace，不给同步工具制造噪音。
 - 不绑定任何同步方案。
 
 ---
@@ -139,11 +139,11 @@ Rust (edition 2024)
 │   ├── resvg                               SVG → 位图
 │   └── 链接卡片元数据抓取（规划）
 │
-├── notify + ignore                         文件监听、vault 扫描
+├── notify + ignore                         文件监听、Workspace 扫描
 │
 ├── GPUI Executor（主）/ Tokio（受限）      异步模型见第 15 节
 │
-├── MCP Server (rmcp，规划)                 AI 接入
+├── MCP Server (rmcp)                       AI 接入
 │
 └── CLI (clap)                              脚本与 AI 的通用接口
 ```
@@ -174,7 +174,7 @@ GPUI 处于 pre-1.0，版本间有 breaking change。上游已把 GPUI + gpui-ba
 ```text
 aero/
 ├── crates/
-│   ├── aero-core        文本、块模型、Markdown、vault、链接、附件、编辑与索引抽取；无 UI
+│   ├── aero-core        文本、块模型、Markdown、Workspace、链接、附件、编辑与索引抽取；无 UI
 │   ├── aero-index       zvec 全文 / 向量索引、SQLite 元数据、增量同步与 RRF 融合
 │   ├── aero-embedding   ort + tokenizers，本地 CPU 推理与固定版本模型的显式下载
 │   └── aero-app         GPUI 桌面应用、后台服务与 CLI（src/cli.rs）
@@ -204,13 +204,13 @@ AI = Another Client
 1. **只重写被编辑的 Block。** 未改动的字节原样写回，序列化器没有"格式化整篇文档"的入口。
 2. **未知语法原样保留。** 解析不了的内容成为 `Raw` block，渲染为源码，写回时逐字节一致。
 3. **每个扩展语法必须可降级。** 在 GitHub / 任意 Markdown 编辑器 / 纯文本编辑器中打开，内容仍然可读、顺序不乱。
-4. **索引不进 vault。** vault 内只放小体积、值得同步的配置。
+4. **索引不进 Workspace。** Workspace 内只放小体积、值得同步的配置。
 
 ---
 
 ## 5. 数据存储设计
 
-### 5.1 Vault
+### 5.1 Workspace
 
 一个知识库本质上就是普通文件夹：
 
@@ -229,7 +229,7 @@ AI = Another Client
 ├── projects/
 │   └── knowledge-app.md
 └── .aero/
-    ├── vault.toml
+    ├── workspace.toml
     ├── config.toml
     └── templates/
 ```
@@ -246,12 +246,12 @@ AI = Another Client
 
 ```text
 .aero/
-├── vault.toml       vault_id（ULID）、格式版本
+├── workspace.toml       workspace_id（ULID）、格式版本
 ├── config.toml      附件目录、链接解析偏好、新建内容的序列化风格
 └── templates/       新建笔记模板
 ```
 
-其中 `vault_id` 用来把 vault 与应用数据目录里的索引关联起来。
+其中 `workspace_id` 用来把 Workspace 与应用数据目录里的索引关联起来。
 
 ### 5.3 索引与缓存放在应用数据目录
 
@@ -259,27 +259,27 @@ macOS 根目录为 `~/Library/Application Support/Aero/`；Linux 使用 `$XDG_DA
 
 ```text
 Aero/
-├── index/<vault-id>/
+├── index/<workspace-id>/
 │   ├── meta.sqlite          全文索引元数据、链接、标签
 │   ├── fts/                 zvec 全文 Collection
 │   └── semantic/            独立向量 Collection 与 metadata.sqlite
-├── cache/<vault-id>/        图片、公式、图表和 PDF 位图
+├── cache/<workspace-id>/        图片、公式、图表和 PDF 位图
 ├── models/<固定模型版本>/   下载并校验的 ONNX 模型与 tokenizer
 ├── state.toml              最近库、标签页、收藏、面板与编辑器偏好
 ├── search.toml             模型下载许可、语义搜索与暂停状态
-└── demo-vault/             可编辑示例库
+└── demo-workspace/             可编辑示例 Workspace
 ```
 
-索引与渲染缓存可在退出应用后删除重建，不进入 vault。模型可重新下载，但删除后离线语义搜索需等模型重新就绪。`state.toml`、`search.toml` 是用户偏好，`demo-vault/` 是真实笔记，都不属于可丢弃的索引缓存；不要为清索引而删除整个应用数据目录。示例库更新规则见 [README](../README.md)。
+索引与渲染缓存可在退出应用后删除重建，不进入 Workspace。模型可重新下载，但删除后离线语义搜索需等模型重新就绪。`state.toml`、`search.toml` 是用户偏好，`demo-workspace/` 是真实笔记，都不属于可丢弃的索引缓存；不要为清索引而删除整个应用数据目录。示例 Workspace 更新规则见 [README](../README.md)。
 
 Debug 构建支持用 `AERO_DATA_DIR` 指向隔离目录，供测试使用；release 构建不使用该覆盖。
 
 ### 5.4 附件
 
 - **默认每篇笔记一个附件子目录**：`<note>.md` 的附件放在同级的 `<note>.assets/`。加 `.assets` 后缀而不是直接同名，是为了与"同名笔记文件夹"（如 `rust/tokio/` 下还有笔记）区分，文件树中可以把 `*.assets/` 折叠到所属笔记之下。
-- 可在 `config.toml` 改为 vault 根 `assets/` 或笔记同级目录。
+- 可在 `config.toml` 改为 Workspace 根 `assets/` 或笔记同级目录。
 - 粘贴图片：写入所属笔记的附件目录，文件名 `<ulid-short>.<ext>`，插入 `![[01k5a8.png]]`。
-- 图片/附件路径解析顺序：所属笔记的 `.assets/` → 相对笔记所在目录 → vault 内唯一文件名。
+- 图片/附件路径解析顺序：所属笔记的 `.assets/` → 相对笔记所在目录 → Workspace 内唯一文件名。
 - 重命名/移动笔记时一并移动其 `.assets/` 目录并更新引用；删除笔记时若附件目录非空，提示用户一并删除或保留。
 - 附件目录只被建立索引（用于引用计数与孤儿附件检测），内容不进全文索引。
 
@@ -384,7 +384,7 @@ created: 2026-09-14              # 仅在应用内新建笔记时写入一次
 
 - 类型 ULID。
 - **按需生成**，触发条件：用户显式要求；被其他笔记以 id 引用；配置 `always_assign_id = true`。
-- 打开已有 vault 时绝不批量注入 `id`。
+- 打开已有 Workspace 时绝不批量注入 `id`。
 
 #### 6.3.5 Tags
 
@@ -444,7 +444,7 @@ $$
   })?;
   ```
   颜色在 `layout` 阶段设定，所以公式直接按主题前景色排版，**不需要** 9.9 里"单色 SVG + alpha 蒙版着色"那条绕路；相应地缓存键要带上主题色。字体用 `ratex-render` 的 `embed-fonts` 特性内嵌 KaTeX TTF，运行时不依赖 `font_dir`，打进 `.app` 即可用。`ratex-svg`（→ resvg 光栅化）与 `ratex-pdf` 暂不需要，留给导出。
-  渲染服务（9.9）的请求"源"因此要从"vault 内文件"泛化成"文件 | 公式源码"：图片按文件内容指纹入盘，公式按源码 + 字号 + 颜色指纹入盘。
+  渲染服务（9.9）的请求"源"因此要从"Workspace 内文件"泛化成"文件 | 公式源码"：图片按文件内容指纹入盘，公式按源码 + 字号 + 颜色指纹入盘。
 - 渲染失败或语法不支持时显示源码 + 错误提示，内容不丢。
 - 备选 `typst` + `mitex`（质量更高但二进制多 5–10 MB），仅在 RaTeX 停滞时启用。ReX 上游已停更，不考虑。
 
@@ -647,7 +647,7 @@ Block 与 CommonMark 的块级节点一一对应，分两类：
 
 ```rust
 struct Document {
-    path: VaultPath,
+    path: WorkspacePath,
     text: Rope,                    // 唯一文本真相
     front_matter: Option<Range<Anchor>>,
     blocks: BlockTree,             // 只持有 range，不复制文本
@@ -867,7 +867,7 @@ Inline 树节点同样带 `attrs`，承载 6.3.10 的行内属性列表。
 ```text
 请求（源、宽度 / 字号、HiDPI 倍率，公式 / 图表含主题信息）
   → 内存缓存命中：返回位图
-  → 后台检查内容指纹与磁盘缓存 cache/<vault-id>/<kind>/
+  → 后台检查内容指纹与磁盘缓存 cache/<workspace-id>/<kind>/
   → 未命中：后台解码 / 渲染 → 原子写缓存 → 通知界面
 ```
 
@@ -930,7 +930,7 @@ M0 实测（`bench-10k`，120k block，Apple M5 Pro）：查询 p95 ≤ 3 ms；�
 
 - `aero-embedding` 直接使用 `ort` + `tokenizers`，固定 multilingual-e5-small int8 模型，384 维、CPU 单线程、每批最多 4 段、每段最多 256 tokens。当前没有 fastembed、模型档位或远程 Embedding。
 - 模型下载与语义搜索是两个默认关闭的开关；用户先允许下载，再显式点击下载。约 135 MB 的固定文件经过大小与 SHA-256 校验后发布；笔记与查询不上传。
-- `aero-index::semantic` 用独立 zvec HNSW / cosine Collection 与 SQLite 元数据，放在 `index/<vault-id>/semantic/`，不占用全文 Collection 的锁。模型 ID 或缓存格式变化可重建语义缓存。
+- `aero-index::semantic` 用独立 zvec HNSW / cosine Collection 与 SQLite 元数据，放在 `index/<workspace-id>/semantic/`，不占用全文 Collection 的锁。模型 ID 或缓存格式变化可重建语义缓存。
 - 按可索引正文块提取纯文本，长块切成带有限重叠的片段并保留 `block_ord`；不是把相邻短块合并。每段加限长标题前缀，超过 2 MiB 的笔记等超预算输入不进入语义索引。
 - 全文与语义查询独立返回；先显示全文，再由 `fuse_results` 以 RRF（k=60）按路径和块去重融合，稳定同分时优先全文。当前未使用引擎 `MultiQuery`。模型不可用时全文搜索继续工作。
 - 专用后台线程在输入空闲 800 ms 后分批索引，可手动暂停，查询优先于索引；模型空闲 60 秒后卸载。保存、删除、外部变化与忽略规则变化触发增量同步，版本校验避免发布过期片段。
@@ -944,7 +944,7 @@ M0 实测（`bench-10k`，120k block，Apple M5 Pro）：查询 p95 ≤ 3 ms；�
 
 ### 10.6 与第三方索引工具的关系
 
-vault 就是 Markdown 文件，用户可以同时用 [zvec-grep](https://github.com/zvec-ai/zvec-grep)（`zg`，Node.js CLI + MCP，同样基于 zvec）等第三方工具对 vault 建索引并接给自己的 agent，这是"AI = Another Client"的自然结果。Aero 不复用 zg 作为组件（Node 运行时、索引落在项目根目录都与本方案冲突），但借鉴其检索管线设计：prose 按 section/chunk 分块并保留源位置、"语义发现 → BM25 锚定 → 精确文本验证"三段式、MCP 工具签名（`query` + `fts[]` + `fuse`）。规划中的 Aero MCP 将提供：Block 级结构、链接/反链/标签、带审阅的写入。
+Workspace 就是 Markdown 文件，用户可以同时用 [zvec-grep](https://github.com/zvec-ai/zvec-grep)（`zg`，Node.js CLI + MCP，同样基于 zvec）等第三方工具对 Workspace 建索引并接给自己的 agent，这是"AI = Another Client"的自然结果。Aero 不复用 zg 作为组件（Node 运行时、索引落在项目根目录都与本方案冲突），但借鉴其检索管线设计：prose 按 section/chunk 分块并保留源位置、"语义发现 → BM25 锚定 → 精确文本验证"三段式、MCP 工具签名（`query` + `fts[]` + `fuse`）。规划中的 Aero MCP 将提供：Block 级结构、链接/反链/标签、带审阅的写入。
 
 ---
 
@@ -960,7 +960,7 @@ vault 就是 Markdown 文件，用户可以同时用 [zvec-grep](https://github.
 
 ## 12. 文件监听与外部修改
 
-- `notify` 监听 vault；初次扫描使用 `ignore` crate（支持 `.gitignore` 与 `.aero/ignore`）。
+- `notify` 监听 Workspace；初次扫描使用 `ignore` crate（支持 `.gitignore` 与 `.aero/ignore`）。
 - 事件 debounce 200 ms；忽略 `.aero/`、附件目录以外的非 `.md` 文件，以及自身刚写入的路径（按 `(path, hash)` 在 2 s 窗口内过滤）。
 - macOS FSEvents 会合并事件、其他编辑器的原子保存会产生 `Remove + Create`，统一按"路径最终状态"处理，不依赖事件类型。
 - 磁盘文件变化且当前文档**无未保存修改**：静默重载，光标按块 hash 匹配复位。
@@ -983,22 +983,25 @@ aero index rebuild | status
 aero export <note> --format md|html|json
 ```
 
-上述七个子命令已在 `aero-app/src/cli.rs` 实现，输出支持 `--json`；`search` 当前只查全文。按现存路径读、导出、追加和新建可以绕开被 GUI 占用的索引；搜索、反链、状态在锁冲突时读取临时全文副本，重建仍需独占。参数和新鲜度限制见 [CLI 记录](qa/m2-cli.md)。MCP 尚未实现。
+上述七个子命令已在 `aero-app/src/cli.rs` 实现，输出支持 `--json`；`search` 当前只查全文。按现存路径读、导出、追加和新建可以绕开被 GUI 占用的索引；搜索、反链、状态在锁冲突时读取临时全文副本，重建仍需独占。参数和新鲜度限制见 [CLI 记录](qa/m2-cli.md)。
 
-### 13.2 MCP Server（规划，尚未实现）
+### 13.2 MCP Server
 
-- 实现基于 `rmcp`，传输先支持 stdio（Claude Desktop / Cursor 等本地客户端），Streamable HTTP 列入 Phase 3。
-- 工具：`search_notes`、`semantic_search`（Phase 3）、`read_note`、`read_block`、`list_notes`、`get_backlinks`、`get_tags`、`create_note`、`append_to_note`、`replace_block`。
-- 资源：`aero://note/<id>`、`aero://block/<note>/<id>`。
-- **写权限模型**：默认"审阅模式"，AI 的写入以待确认变更出现在应用内（diff 视图），用户确认后落盘；可对单个客户端授予直接写入权限。写入同样只重写目标块。
-- 隐私：MCP Server 只监听本机；应用设置页明确列出所有会把内容发往本机以外的功能（远程 Embedding、远程 LLM），默认全部关闭。
+- `aero --workspace <目录> mcp --client <名称>` 用 `rmcp` 提供本地 stdio 服务，和 CLI 共用 Workspace 与索引。桌面占用索引时复用 CLI 的全文副本查询路径。
+- 加上 `--transport http` 在 `127.0.0.1:8765/mcp` 启动 Streamable HTTP，可用 `--port` 改端口。每个请求都需要 Bearer 令牌，可用 `AERO_MCP_TOKEN` 配置，否则启动时生成并输出到标准错误。服务校验 Host，拒绝带浏览器 Origin 的请求。同一个 HTTP 进程服务同一个 Workspace，支持多个客户端。[连接方式](../README.md#本地-mcp)
+- HTTP 支持新版客户端的无会话请求，并兼容旧版客户端的初始化、SSE 连接和会话关闭流程。 [MCP 协议规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+- 桌面状态栏按 Workspace 汇总 stdio 和有会话的 HTTP 客户端。会话关闭或 MCP 服务进程退出后，在线数在下一次轮询时更新。客户端未显式关闭的 HTTP 会话按空闲超时到期。无会话 HTTP 在请求处理期间显示活动数。
+- 工具包括 `search_notes`、`semantic_search`、`read_note`、`read_block`、`list_notes`、`get_backlinks`、`get_tags`、`create_note`、`append_to_note`、`replace_block`。语义搜索读取已提交的本地向量索引，复用桌面的模型与开关。[语义搜索参数](semantic-search.md#mcp-语义搜索)
+- 资源包括 `aero://note/<id>`、`aero://block/<note>/<id>`。笔记地址也接受编码后的相对路径，块 ID 可带 `^`。
+- **审阅写入**。MCP 写入默认保存到应用数据目录的 Workspace 审阅队列。状态栏显示待审阅数量，右侧面板展示逐项差异与应用、拒绝操作。应用走现有保存屏障和事务历史，提交时重新核对磁盘内容。stdio 客户端的本地启动命令可用 `--allow-direct-writes` 显式授予直接写入权限。HTTP 写入始终需要桌面审阅。
+- **隐私**。客户端可以读取所配置 Workspace 的笔记。stdio 通过本地进程管道传输，Streamable HTTP 通过回环地址传输。远程 Embedding 与远程 LLM 属于后续评估。
 - **v1 不做应用内 AI**（对话、摘要、改写等）。用户在自己选择的 AI 客户端（Claude Desktop、Cursor、Codex 等）里通过 MCP 使用知识库，Aero 只负责把知识库暴露得足够好。若日后加入应用内 AI，须复用同一套 `aero-core` API，并通过 OpenAI 兼容接口优先对接本地模型（Ollama / llama.cpp）。
 
 ---
 
 ## 14. 同步
 
-- **v1 不实现同步引擎，做到 sync-agnostic**：vault 交给 iCloud / Dropbox / Syncthing / git 等工具，应用负责第 12 节的外部修改处理，这是 local-first 与"Markdown = Source of Truth"下最一致的方案。
+- **v1 不实现同步引擎，做到 sync-agnostic**：Workspace 交给 iCloud / Dropbox / Syncthing / git 等工具，应用负责第 12 节的外部修改处理，这是 local-first 与"Markdown = Source of Truth"下最一致的方案。
 - 内建 git 支持（自动提交、历史查看）作为 M4 候选，它与文件真相天然兼容。
 - CRDT（Loro / Automerge）方案的前提是并发编辑期间以 CRDT 状态为真相、Markdown 为投影，这与第一条原则冲突。只有在明确需要实时协作时才重新评估，并且要求 CRDT 层完全可从 Markdown 重建。
 
@@ -1006,7 +1009,7 @@ aero export <note> --format md|html|json
 
 ## 15. 并发与异步模型
 
-下列为架构约束与目标；当前 GUI 同步解析的边界见 7.4，文件操作后台化和切库保存屏障见 [2026-09-26 记录](qa/performance-followup-2026-09-26.md)。语义服务使用独立线程，模型下载用同步 `ureq`；MCP 与远程 Embedding 尚未实现。
+下列为架构约束与目标。文件操作后台化和 Workspace 切换时的保存屏障见 [2026-09-26 记录](qa/performance-followup-2026-09-26.md)。语义服务使用独立线程，模型下载用同步 `ureq`。MCP 的 Tokio 运行时随 MCP 子命令启动，远程 Embedding 属于后续评估。
 
 - 主执行器是 GPUI 的 `ForegroundExecutor` / `BackgroundExecutor`；`aero-core` 的异步接口不绑定运行时（返回 `Future`，内部用 `async-channel` / `futures` 原语）。
 - Tokio 只存在于 `aero-mcp`（`rmcp` 依赖）与远程 HTTP 调用（链接卡片抓取、可选的远程 Embedding）中，运行在独立线程的 runtime 上，与 GPUI 侧通过 channel 通信。GUI 代码不得直接依赖 Tokio。
@@ -1018,9 +1021,9 @@ aero export <note> --format md|html|json
 ## 16. 平台与分发
 
 - **macOS 首发，最低 macOS 15**（与 gpui-component 的要求一致，只跟最新两代）；Linux（Wayland/X11）与 Windows 列入 M4，单人投入下视 M1–M3 的实际进度决定是否推进。
-- **无移动端**：GPUI 不支持 iOS/Android。策略是坦白告知：vault 就是 Markdown 文件，配合任意手机 Markdown 编辑器与同步工具即可读写。产品文档中明确写出。
+- **无移动端**：GPUI 不支持 iOS/Android。策略是坦白告知：Workspace 就是 Markdown 文件，配合任意手机 Markdown 编辑器与同步工具即可读写。产品文档中明确写出。
 - 当前分发：macOS `.app` / `.dmg` 打包、签名与公证脚本已有；正式签名公证的验收仍未关闭。自动更新、Linux AppImage/Flatpak 与 Windows MSIX 为后续目标；当前「检查更新」没有配置更新源。
-- **零远程遥测**：不自动上传使用数据或崩溃信息。仅在本机保存有上限的诊断记录，不含 vault 正文、标题、查询、剪贴板或真实路径；由用户检查后决定是否手动提交，详见 16.1。
+- **零远程遥测**：不自动上传使用数据或崩溃信息。仅在本机保存有上限的诊断记录，不含 Workspace 正文、标题、查询、剪贴板或真实路径；由用户检查后决定是否手动提交，详见 16.1。
 - **开源**：仓库已采用 Apache-2.0，M1 可用后公开；此前保持私有以避免在编辑器骨架不稳时消耗精力应对外部反馈。
 - **原生动态库**：zvec-rust 依赖 `libzvec_c_api.dylib / .so / .dll`（macOS 版 23 MB，只依赖系统库，minos 14.0）。链路已在 M0 跑通（ADR 0003，`spikes/zvec-index/bundle.sh`）：
   - 构建不联网：`scripts/fetch-zvec.sh` 下载预编译包并比对 `scripts/zvec-prebuilt.sha256`，解到 `vendor/zvec/lib`（gitignore）；`.cargo/config.toml` 设 `ZVEC_LIB_DIR` + `ZVEC_AUTO_BUILD=0`，zvec-rust 关掉 `bundled` feature。
@@ -1053,7 +1056,7 @@ aero export <note> --format md|html|json
 
 - 所有持久化字段采用白名单；正文、标题、文件名 / 绝对或相对路径、搜索词、标签文本、剪贴板、公式 / Mermaid 源码、任意对象 Debug 均不落盘。文档 / 附件使用会话内匿名编号，不使用可跨会话推断文件名的裸哈希。
 - 旧 `log` 记录仅保留级别、来源位置等安全元数据；原始错误和第三方输出只保留在主动开启的终端调试中，新的业务事件使用稳定错误类别 / 状态。修正现有公式、Mermaid 和路径日志。
-- panic payload 和系统崩溃报告可能含用户信息：默认 panic 报告保存位置、栈和 payload 类型，不直接保存任意 payload；系统报告单独由用户选择，不隐式打包用户状态、索引或 vault 文件。
+- panic payload 和系统崩溃报告可能含用户信息：默认 panic 报告保存位置、栈和 payload 类型，不直接保存任意 payload；系统报告单独由用户选择，不隐式打包用户状态、索引或 Workspace 文件。
 
 **异常结束与导出**：
 
@@ -1062,7 +1065,7 @@ aero export <note> --format md|html|json
 - 原生 SIGSEGV / SIGABRT 依赖 macOS `.ips` 报告；发布构建记录 commit、版本、平台、二进制 UUID，归档匹配的 dSYM 和动态库身份。不得以 catch_unwind 宣称捕获原生崩溃。
 - 设置提供详细诊断开关、打开日志目录和导出诊断包；CLI 也提供导出入口用于 GUI 无法启动时。诊断包只选取受管理的会话日志 / panic 报告与构建清单，使用 create-only 发布，用户手动提交。
 
-**验收**：所有测试直接在本机 macOS 执行，不在沙箱中运行。自动覆盖字段隐私、并发关联、轮转 / 容量、队列丢弃、写盘失败、panic / 正常退出 / 异常结束及导出范围；真实 Aero 窗口使用隔离 vault 与数据目录验证日志、详细开关和导出。记录可重复的写入开销测量，不以微基准宣称 GUI 性能预算已达标。
+**验收**：所有测试直接在本机 macOS 执行，不在沙箱中运行。自动覆盖字段隐私、并发关联、轮转 / 容量、队列丢弃、写盘失败、panic / 正常退出 / 异常结束及导出范围；真实 Aero 窗口使用隔离 Workspace 与数据目录验证日志、详细开关和导出。记录可重复的写入开销测量，不以微基准宣称 GUI 性能预算已达标。
 
 **状态**：已按本节方案实现本地结构化记录、操作关联、性能汇总、panic 报告、详细模式、设置 / CLI 导出与 release 符号归档。所有验证直接在本机 macOS 执行：正式模块 936 项、本地 GPUI 补丁 924 项、打包检查 12 项通过；最终保存 → 索引通知关联补充后，应用 603 项与链接集成 17 项再次通过。真实窗口验证内容隐私、导出、正常退出及重启恢复；release 运行时 / 应用 / dSYM UUID 匹配。范围、开销和限制见 [诊断验收记录](qa/local-diagnostics-2026-10-10.md)。更细的帧级采样和人工提供系统崩溃报告仍为后续诊断能力，不扩大为自动远程遥测。
 
@@ -1113,8 +1116,7 @@ G10 的排版和输入法几何已接通，系统简体拼音和日文候选窗�
 
 | 范围 | 未交付能力 | 当前定位 |
 | --- | --- | --- |
-| M3 · AI 接入 | MCP Server（stdio）、笔记／块读取与检索工具、审阅模式写入、变更面板与 MCP 状态 | M3 主要剩余项；Streamable HTTP 与 MCP `semantic_search` 属于 Phase 3。应用内语义搜索已接入，不等于 MCP 工具已交付。 |
-| 编辑与导航 | 专注模式、文内查找、模糊标题跳转、浏览历史、vault 切换器、分栏 | 尚未接入；对应设计见 `ui_design.md`，不计为现有快捷键能力。 |
+| 编辑与导航 | 专注模式、文内查找、模糊标题跳转、浏览历史、Workspace 切换器、分栏 | 尚未接入；对应设计见 `ui_design.md`，不计为现有快捷键能力。 |
 | 知识组织 | 属性结构化编辑、标签重命名、正文／属性条标签点击搜索、未链接提及、反链完整分页、局部图谱 | 主要为 M4 范围；全局图谱属于更远路线。 |
 | 内容与分发 | 链接卡片、HTML 粘贴转 Markdown、SVG／HEIC 图片附件、GUI 导出／打印、自动更新 | 链接卡片、HTML 转换和 GUI 导出／打印列入 M4；其余尚未形成当前交付承诺。CLI 的 Markdown／HTML／JSON 导出已经存在。 |
 | 个性化与平台 | 字体／字号／正文列宽、主题、自定义快捷键；Linux／Windows 及对应 IME | 设置项仍待实现；跨平台仅在 M1–M3 进度允许时启动。 |
@@ -1144,7 +1146,7 @@ G10 的排版和输入法几何已接通，系统简体拼音和日文候选窗�
 - 能复用就不自研：gpui-base 文本引擎、zvec、comrak、`ignore`、`notify`。
 - 先做窄而深的垂直切片（打开 → 编辑 → 保存 → 搜索），再横向铺功能。
 - 不做里程碑范围之外的「顺手」功能；新增想法先记在对应里程碑的后续范围中。
-- 每个里程碑结束发一个可安装的 build 给自己日常使用，用自己的 vault 吃自己的狗粮。
+- 每个里程碑结束发一个可安装的 build 给自己日常使用，用自己的 Workspace 吃自己的狗粮。
 
 ### M0 · Spike（约 60 小时，2026-10 → 2026-11 中）
 
@@ -1152,11 +1154,11 @@ G10 的排版和输入法几何已接通，系统简体拼音和日文候选窗�
 - ~~comrak vs markdown-rs：在测试语料上测 inline 位置精度与往返，限时一周定型。~~ **已完成（2026-09-15，ADR 0002）**：comrak。
 - ~~Rope 选型：anchor 漂移、10 MB 文件的编辑延迟。~~ **已完成（2026-09-15，ADR 0004）**：`ropey =2.0.0-beta.1`（与 gpui-base 同型，字节索引）+ aero-core 自建 marker 表做 Anchor；10 MB 上编辑 0.4 µs、快照 O(1)、marker 平移 49 µs，1 万次随机编辑后锚点零错误。M0 四个 spike 全部关闭。
 - ~~zvec-rust 专项：`bench-10k` 查询延迟、高频小 upsert 的写后可见延迟、macOS dylib 进 `Contents/Frameworks` 并签名公证的完整链路、`ZVEC_LIB_DIR` 离线构建、是否可静态链接。~~ **已完成（2026-09-15，ADR 0003）**：zvec 定为唯一索引引擎。查询 p95 ≤ 3 ms、写后 2 ms 可见、bundle 与离线构建跑通；静态链接放弃；发现 `delete_by_filter` 僵尸主键 bug 与 jieba 全词典 200 MB 内存两项，均有绕过方案（10.3）。
-- ~~产出：`aero-core` 骨架、`FullTextIndex` / `VectorIndex` trait、往返测试框架、`docs/decisions/` 记录。~~ **已完成（2026-09-15）**：`crates/aero-core` 含 `text`（Rope + Edit）、`anchors`（marker 表）、`block`、`parse`（comrak + 后处理，8.2）、`document`（两段式编辑管线、undo、7.3 身份匹配）、`index`（trait + 内存实现）、`vault`（路径、枚举、原子写）；`tests/roundtrip.rs` 覆盖 CommonMark spec 655 例、样本、合成文档、随机编辑序列（proptest）与可选的真实笔记目录（`AERO_CORPUS_DIR`）。spikes 目录保留到 M1a 开始前再删。
+- ~~产出：`aero-core` 骨架、`FullTextIndex` / `VectorIndex` trait、往返测试框架、`docs/decisions/` 记录。~~ **已完成（2026-09-15）**：`crates/aero-core` 含 `text`（Rope + Edit）、`anchors`（marker 表）、`block`、`parse`（comrak + 后处理，8.2）、`document`（两段式编辑管线、undo、7.3 身份匹配）、`index`（trait + 内存实现）、`Workspace`（路径、枚举、原子写）；`tests/roundtrip.rs` 覆盖 CommonMark spec 655 例、样本、合成文档、随机编辑序列（proptest）与可选的真实笔记目录（`AERO_CORPUS_DIR`）。spikes 目录保留到 M1a 开始前再删。
 
 ### M1a · 能打开、能编辑、能保存（约 160 小时，2026-11 中 → 2027-03）
 
-- 打开 vault、文件树（`*.assets/` 折叠到所属笔记下）、打开/新建/重命名笔记。
+- 打开 Workspace、文件树（`*.assets/` 折叠到所属笔记下）、打开/新建/重命名笔记。
 - 块级 Live Preview 编辑器：段落、标题、无序/有序/任务列表、代码块、分割线；引用/callout 与表格以 `Raw` 显示并可编辑源码。
 - 单一 undo 栈、块级选区、`/` 菜单的最小集合（切换块类型）。
 - 自动保存、原子写、外部修改静默重载；有未保存修改时的冲突副本。
@@ -1274,7 +1276,7 @@ G10 的排版和输入法几何已接通，系统简体拼音和日文候选窗�
 
 ### M3 · AI 与富内容（约 135 小时，2027-09 初 → 2027-12 初）
 
-- MCP Server（stdio）、审阅模式写入。
+- MCP Server（stdio 和本地 Streamable HTTP）、审阅模式写入。
 - 语义索引（zvec-rust）与混合检索（应用侧 RRF）、本地 Embedding；当前实现见 10.4，其他模型档位仍待评估。
 - mermaid 渲染（merman，接入 GPUI 文本测量回调，约 15 小时）。
 - PDF 嵌入（hayro，首页/指定页位图 + 翻页，约 20 小时）。

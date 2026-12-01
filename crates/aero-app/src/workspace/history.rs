@@ -6,16 +6,16 @@ use aero_core::transaction::FileChange;
 #[derive(Default)]
 struct History {
     records: std::collections::HashMap<(String, String), Vec<FileChange>>,
-    latest: std::collections::HashMap<(String, VaultPath), (String, bool)>,
+    latest: std::collections::HashMap<(String, WorkspacePath), (String, bool)>,
 }
 impl Global for History {}
 
-pub(crate) fn contains(vault: &str, token: &str, cx: &App) -> bool {
-    cx.try_global::<History>().is_some_and(|h| h.records.contains_key(&(vault.into(), token.into())))
+pub(crate) fn contains(workspace: &str, token: &str, cx: &App) -> bool {
+    cx.try_global::<History>().is_some_and(|h| h.records.contains_key(&(workspace.into(), token.into())))
 }
 
 pub(super) fn record(
-    vault: &str,
+    workspace: &str,
     token: &str,
     changes: &[FileChange],
     direction: Option<bool>,
@@ -26,20 +26,20 @@ pub(super) fn record(
     }
     cx.update_global::<History, _>(|history, _| {
         if direction.is_none() {
-            history.records.insert((vault.into(), token.into()), changes.to_vec());
+            history.records.insert((workspace.into(), token.into()), changes.to_vec());
         }
         for change in changes {
             history
                 .latest
-                .insert((vault.into(), change.path.clone()), (token.into(), direction != Some(false)));
+                .insert((workspace.into(), change.path.clone()), (token.into(), direction != Some(false)));
         }
     });
 }
 
-pub(crate) fn attach(vault: &str, path: &VaultPath, doc: &mut aero_core::Document, cx: &App) {
+pub(crate) fn attach(workspace: &str, path: &WorkspacePath, doc: &mut aero_core::Document, cx: &App) {
     let Some(history) = cx.try_global::<History>() else { return };
-    let Some((token, applied)) = history.latest.get(&(vault.into(), path.clone())) else { return };
-    let Some(changes) = history.records.get(&(vault.into(), token.clone())) else { return };
+    let Some((token, applied)) = history.latest.get(&(workspace.into(), path.clone())) else { return };
+    let Some(changes) = history.records.get(&(workspace.into(), token.clone())) else { return };
     let Some(change) = changes.iter().find(|c| &c.path == path) else { return };
     if (if *applied { &change.after } else { &change.before }).as_deref() == Some(doc.to_bytes().as_slice()) {
         let after = change
@@ -63,7 +63,7 @@ pub(crate) fn attach(vault: &str, path: &VaultPath, doc: &mut aero_core::Documen
     }
 }
 
-impl Workspace {
+impl WorkspaceView {
     pub(super) fn request_history(
         &mut self,
         token: &str,
@@ -74,13 +74,13 @@ impl Workspace {
         let Some(open) = &self.open else { return };
         let Some(changes) = cx
             .try_global::<History>()
-            .and_then(|h| h.records.get(&(open.vault.id().into(), token.into())))
+            .and_then(|h| h.records.get(&(open.workspace.id().into(), token.into())))
             .cloned()
         else {
             window.push_notification(Notification::warning("此关联操作的会话记录已不可用。"), cx);
             return;
         };
-        for editor in Editor::live_editors(open.vault.id(), cx) {
+        for editor in Editor::live_editors(open.workspace.id(), cx) {
             let editor = editor.read(cx);
             if changes.iter().any(|c| &c.path == editor.path())
                 && editor.history_transaction(redo) != Some(token)
@@ -107,7 +107,7 @@ impl Workspace {
                 history_changes: None,
                 direction: Some(redo),
                 open: None,
-                journal: self.data_dir.join("transactions").join(open.vault.id()),
+                journal: self.data_dir.join("transactions").join(open.workspace.id()),
             }),
             window,
             cx,

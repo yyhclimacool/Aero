@@ -2,7 +2,7 @@
 
 use crate::{Document, Edit};
 use crate::{
-    Vault, VaultPath,
+    Workspace, WorkspacePath,
     links::{Resolution, Resolver},
     transaction::FileChange,
 };
@@ -15,22 +15,22 @@ pub struct Relocation {
     pub notes: Vec<FileChange>,
     pub resources: Vec<FileChange>,
     moved: HashMap<String, String>,
-    origin: VaultPath,
+    origin: WorkspacePath,
     destination: String,
     resolver: Resolver,
 }
 
 impl Relocation {
     pub fn prepare(
-        vault: &Vault,
+        workspace: &Workspace,
         source: &str,
         origin: &Payload,
-        destination: &VaultPath,
+        destination: &WorkspacePath,
         document: &str,
         moving: bool,
     ) -> Result<Self, String> {
-        let snapshot = crate::block_refs::vault_snapshot(vault)?;
-        Self::prepare_from_snapshot(vault, source, origin, destination, document, moving, snapshot)
+        let snapshot = crate::block_refs::workspace_snapshot(workspace)?;
+        Self::prepare_from_snapshot(workspace, source, origin, destination, document, moving, snapshot)
     }
 
     /// Plan a paste against a complete snapshot that includes current editor buffers.
@@ -39,19 +39,19 @@ impl Relocation {
     ///
     /// Returns an error if identities or links cannot be preserved.
     pub fn prepare_from_snapshot(
-        vault: &Vault,
+        workspace: &Workspace,
         source: &str,
         origin: &Payload,
-        destination: &VaultPath,
+        destination: &WorkspacePath,
         document: &str,
         moving: bool,
         snapshot: (Resolver, Vec<FileChange>),
     ) -> Result<Self, String> {
-        let origin_path = VaultPath::new(&origin.path).map_err(|e| e.to_string())?;
+        let origin_path = WorkspacePath::new(&origin.path).map_err(|e| e.to_string())?;
         let (resolver, notes) = snapshot;
-        if origin.vault != vault.id() {
+        if origin.workspace != workspace.id() {
             if moving {
-                return Err("跨库剪切只能作为副本粘贴".into());
+                return Err("跨 Workspace 剪切只能作为副本粘贴".into());
             }
             return Ok(Self {
                 source: copy_tree(source, origin, document)?,
@@ -83,7 +83,7 @@ impl Relocation {
                 destination: document.into(),
                 resolver,
             };
-            result.source = result.rebase(vault, destination)?;
+            result.source = result.rebase(workspace, destination)?;
             return Ok(result);
         }
         let mut tree = Document::from_text(source);
@@ -161,7 +161,7 @@ impl Relocation {
             destination: document.into(),
             resolver,
         };
-        result.source = result.rebase(vault, destination)?;
+        result.source = result.rebase(workspace, destination)?;
         result.source = result.rewrite(&result.source, &result.origin);
         for i in 0..result.notes.len() {
             let note = &result.notes[i];
@@ -176,7 +176,7 @@ impl Relocation {
 
     /// Redirect only references to identities carried by this move. Short IDs
     /// are scoped to the original document; formal block IDs remain global.
-    pub fn rewrite(&self, text: &str, note: &VaultPath) -> String {
+    pub fn rewrite(&self, text: &str, note: &WorkspacePath) -> String {
         let mut edits = Vec::new();
         for span in crate::links::scan_for_rename(text) {
             let Some(old) = span.fragment.as_deref().and_then(|f| f.strip_prefix('^')) else { continue };
@@ -204,10 +204,10 @@ impl Relocation {
         replace(text, edits)
     }
 
-    fn rebase(&mut self, vault: &Vault, destination: &VaultPath) -> Result<String, String> {
+    fn rebase(&mut self, workspace: &Workspace, destination: &WorkspacePath) -> Result<String, String> {
         let text = self.source.clone();
-        let attachments = crate::attachments::Catalog::read(vault).map_err(|e| e.to_string())?;
-        let files = crate::rename::file_catalog(vault).map_err(|e| e.to_string())?;
+        let attachments = crate::attachments::Catalog::read(workspace).map_err(|e| e.to_string())?;
+        let files = crate::rename::file_catalog(workspace).map_err(|e| e.to_string())?;
         let attachment_target = |target: &str| -> Result<Option<String>, String> {
             let bare = target.split(['#', '?']).next().unwrap_or(target);
             let Resolution::Resolved { path, .. } = attachments.resolve(bare, &self.origin) else {
@@ -294,7 +294,7 @@ fn relative(directory: &str, target: &str) -> String {
         .join("/")
 }
 
-fn origin_target(target: &str, origin: &VaultPath, resolver: &Resolver) -> bool {
+fn origin_target(target: &str, origin: &WorkspacePath, resolver: &Resolver) -> bool {
     matches!(resolver.resolve(target, None, origin.parent()), Resolution::Resolved { path, .. } if path == *origin)
 }
 
@@ -311,7 +311,8 @@ fn replace(text: &str, mut edits: Vec<Edit>) -> String {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Payload {
     pub version: u8,
-    pub vault: String,
+    #[serde(rename = "vault")]
+    pub workspace: String,
     pub path: String,
     pub document: Option<String>,
     pub cut: Option<String>,
@@ -363,7 +364,7 @@ fn copy_tree_resolved(
 /// Returns an error if the source contains ambiguous block identities or its metadata cannot be edited safely.
 pub fn copy_document(
     mut doc: Document,
-    origin: &VaultPath,
+    origin: &WorkspacePath,
     mut resolver: Resolver,
 ) -> Result<Document, String> {
     use crate::{identity, links};
@@ -518,7 +519,7 @@ mod tests {
             .filter_map(|(_, b)| b.persisted_id.as_deref().map(str::to_owned))
             .collect();
         assert_eq!(original_block_ids, ["container", "inner"]);
-        let doc = copy_document(origin, &VaultPath::new("source.md").unwrap(), Resolver::new()).unwrap();
+        let doc = copy_document(origin, &WorkspacePath::new("source.md").unwrap(), Resolver::new()).unwrap();
         let copied = identity::read(&doc).unwrap();
         let id = copied.id.unwrap();
         assert_ne!(id, old_doc);
@@ -548,7 +549,8 @@ mod tests {
         let parent = crate::identity::new_document_id();
         for metadata in [format!("aero:\n  parent: {parent}"), format!("aero: {{parent: {parent}}}")] {
             let original = Document::from_text(&format!("---\n{metadata}\n---\n\nOld child\n"));
-            let copy = copy_document(original, &VaultPath::new("old.md").unwrap(), Resolver::new()).unwrap();
+            let copy =
+                copy_document(original, &WorkspacePath::new("old.md").unwrap(), Resolver::new()).unwrap();
             let meta = crate::identity::read(&copy).unwrap();
             assert!(meta.id.is_some());
             assert_eq!(meta.parent, None);
@@ -558,8 +560,13 @@ mod tests {
 
     #[test]
     fn copied_subtree_rejects_ambiguous_aliases() {
-        let origin =
-            Payload { version: 1, vault: "v".into(), path: "source.md".into(), document: None, cut: None };
+        let origin = Payload {
+            version: 1,
+            workspace: "v".into(),
+            path: "source.md".into(),
+            document: None,
+            cut: None,
+        };
         assert!(
             copy_tree(
                 "first {aero-aliases=\"same\"} ^one\n\nsecond {aero-aliases=\"same\"} ^two",
@@ -573,7 +580,7 @@ mod tests {
     #[test]
     fn markdown_relative_links_keep_original_targets_fragments_and_unicode() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         std::fs::create_dir_all(dir.path().join("from")).unwrap();
         std::fs::create_dir_all(dir.path().join("to")).unwrap();
         std::fs::write(dir.path().join("from/source.md"), "remaining").unwrap();
@@ -581,17 +588,17 @@ mod tests {
         std::fs::write(dir.path().join("to/dest.md"), "destination").unwrap();
         let origin = Payload {
             version: 1,
-            vault: vault.id().into(),
+            workspace: workspace.id().into(),
             path: "from/source.md".into(),
             document: None,
             cut: None,
         };
         let source = "[note](文档%20name.md#heading)\n\n[web](https://example.com/path?q=1)";
         let plan = Relocation::prepare(
-            &vault,
+            &workspace,
             source,
             &origin,
-            &VaultPath::new("to/dest.md").unwrap(),
+            &WorkspacePath::new("to/dest.md").unwrap(),
             &crate::identity::new_document_id(),
             false,
         )
@@ -601,9 +608,9 @@ mod tests {
     }
 
     #[test]
-    fn same_vault_copy_preserves_external_identity_addresses_and_remaps_internal_aliases() {
+    fn same_workspace_copy_preserves_external_identity_addresses_and_remaps_internal_aliases() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         let origin_id = crate::identity::new_document_id();
         let external_id = crate::identity::new_document_id();
         let destination_id = crate::identity::new_document_id();
@@ -625,13 +632,14 @@ mod tests {
         .unwrap();
         let origin = Payload {
             version: 1,
-            vault: vault.id().into(),
+            workspace: workspace.id().into(),
             path: "source.md".into(),
             document: Some(origin_id),
             cut: None,
         };
-        let destination = VaultPath::new("destination.md").unwrap();
-        let plan = Relocation::prepare(&vault, &text, &origin, &destination, &destination_id, false).unwrap();
+        let destination = WorkspacePath::new("destination.md").unwrap();
+        let plan =
+            Relocation::prepare(&workspace, &text, &origin, &destination, &destination_id, false).unwrap();
         let doc = Document::from_text(&plan.source);
         let id = doc.blocks().roots[0].persisted_id.as_deref().unwrap();
         assert_ne!(id, primary);
@@ -640,14 +648,14 @@ mod tests {
         assert!(plan.source.contains(&format!("![[id:{destination_id}#^{id}|alias]]")), "{}", plan.source);
         assert!(plan.source.contains(&format!("[[id:{destination_id}#^{id}|title]]")), "{}", plan.source);
         let only_reference =
-            Relocation::prepare(&vault, &outside, &origin, &destination, &destination_id, false).unwrap();
+            Relocation::prepare(&workspace, &outside, &origin, &destination, &destination_id, false).unwrap();
         assert_eq!(only_reference.source, outside);
     }
 
     #[test]
     fn relocation_upgrades_scoped_ids_and_preserves_original_resource_locations() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         let origin_id = crate::identity::new_document_id();
         let destination_id = crate::identity::new_document_id();
         std::fs::create_dir_all(dir.path().join("Source.assets")).unwrap();
@@ -663,14 +671,14 @@ mod tests {
         std::fs::write(dir.path().join("Other.md"), "same short ^old\n\n[[#^old|unrelated]]\n").unwrap();
         let payload = Payload {
             version: 1,
-            vault: vault.id().into(),
+            workspace: workspace.id().into(),
             path: "Source.md".into(),
             document: Some(origin_id.clone()),
             cut: Some("token".into()),
         };
-        let dest = VaultPath::new("folder/Dest.md").unwrap();
+        let dest = WorkspacePath::new("folder/Dest.md").unwrap();
         let source = "body ^old\n\n[[#^old|self]]\n\n![[a.png]]\n\n![a](Source.assets/a.png)\n";
-        let plan = Relocation::prepare(&vault, source, &payload, &dest, &destination_id, true).unwrap();
+        let plan = Relocation::prepare(&workspace, source, &payload, &dest, &destination_id, true).unwrap();
         let doc = Document::from_text(&plan.source);
         let id = doc.blocks().roots[0].persisted_id.as_deref().unwrap();
         assert!(crate::identity::is_block_id(id));
@@ -693,22 +701,22 @@ mod tests {
     #[test]
     fn relocation_rejects_unreadable_or_invalid_managed_notes() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         std::fs::write(dir.path().join("Source.md"), "source").unwrap();
         std::fs::write(dir.path().join("Bad.md"), [0xff, 0xff]).unwrap();
         let payload = Payload {
             version: 1,
-            vault: vault.id().into(),
+            workspace: workspace.id().into(),
             path: "Source.md".into(),
             document: None,
             cut: None,
         };
         assert!(
             Relocation::prepare(
-                &vault,
+                &workspace,
                 "body",
                 &payload,
-                &VaultPath::new("Source.md").unwrap(),
+                &WorkspacePath::new("Source.md").unwrap(),
                 &crate::identity::new_document_id(),
                 false
             )
@@ -719,8 +727,13 @@ mod tests {
     #[test]
     fn each_copy_has_fresh_ids_and_internal_references_follow_the_copy() {
         let source = "first {aero-aliases=\"old-alias\" .red} ^old\n\n[[#^old|local]]\n\n![[#^old]]\n\n[[Else#^old|external]]";
-        let origin =
-            Payload { version: 1, vault: "v".into(), path: "Source.md".into(), document: None, cut: None };
+        let origin = Payload {
+            version: 1,
+            workspace: "v".into(),
+            path: "Source.md".into(),
+            document: None,
+            cut: None,
+        };
         let destination = crate::identity::new_document_id();
         let first = copy_tree(source, &origin, &destination).unwrap();
         let second = copy_tree(source, &origin, &destination).unwrap();

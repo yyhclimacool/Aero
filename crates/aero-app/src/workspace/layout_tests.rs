@@ -1,30 +1,30 @@
 //! 标签页、收藏、三栏宽度与分割线的回归（`ui_design.md` 2.1 / 2.3 / 4.1）。
 
-use aero_core::VaultPath;
+use aero_core::WorkspacePath;
 use gpui_kit::{
     App, Entity, Modifiers, MouseButton, MouseDownEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 
 use super::tests::{open, wait_until};
-use super::{SidebarTab, Workspace};
+use super::{SidebarTab, WorkspaceView};
 use crate::actions::{
     ActivateTab, CloseOtherTabs, CloseTab, NewTab, NextTab, PrevTab, ReopenClosedTab, ToggleSidebar,
 };
 
-fn note(p: &str) -> VaultPath {
-    VaultPath::new(p).unwrap()
+fn note(p: &str) -> WorkspacePath {
+    WorkspacePath::new(p).unwrap()
 }
 
-fn tab_paths(w: &Workspace, cx: &App) -> Vec<String> {
+fn tab_paths(w: &WorkspaceView, cx: &App) -> Vec<String> {
     let open = w.open.as_ref().unwrap();
     open.tabs.iter().map(|t| t.path(cx).map(|p| p.as_str().to_owned()).unwrap_or_default()).collect()
 }
 
-fn active(w: &Workspace) -> usize {
+fn active(w: &WorkspaceView) -> usize {
     w.open.as_ref().unwrap().active
 }
 
-fn with_root(cx: &mut VisualTestContext, workspace: &Entity<Workspace>) {
+fn with_root(cx: &mut VisualTestContext, workspace: &Entity<WorkspaceView>) {
     cx.update(|window, cx| {
         window.replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
     });
@@ -35,7 +35,7 @@ fn draw(cx: &mut VisualTestContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
-fn close_index(cx: &mut VisualTestContext, workspace: &Entity<Workspace>) {
+fn close_index(cx: &mut VisualTestContext, workspace: &Entity<WorkspaceView>) {
     with_root(cx, workspace);
     cx.run_until_parked();
     cx.update(|_, cx| {
@@ -93,7 +93,7 @@ fn closing_a_dirty_tab_waits_for_the_latest_save(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn vault_close_keeps_the_session_until_saves_and_indexes_finish(cx: &mut TestAppContext) {
+fn workspace_close_keeps_the_session_until_saves_and_indexes_finish(cx: &mut TestAppContext) {
     let (dir, _data, workspace) = open(cx, Some("body\n"));
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     with_root(cx, &workspace);
@@ -104,7 +104,7 @@ fn vault_close_keeps_the_session_until_saves_and_indexes_finish(cx: &mut TestApp
     });
     cx.simulate_input("saved before leaving");
     workspace.update_in(cx, |w, window, cx| {
-        w.on_close_vault(&crate::actions::CloseVault, window, cx);
+        w.on_close_workspace(&crate::actions::CloseWorkspace, window, cx);
         assert!(w.open.is_some(), "the session must own all outstanding saves and native cleanup");
     });
     cx.run_until_parked();
@@ -120,7 +120,7 @@ fn closing_keeps_the_document_visible_until_cleanup_finishes(cx: &mut TestAppCon
     draw(cx);
     let before = cx.debug_bounds("editor").unwrap();
     workspace.update_in(cx, |w, window, cx| {
-        w.request_operation(super::PendingOperation::CloseVault, window, cx);
+        w.request_operation(super::PendingOperation::CloseWorkspace, window, cx);
         assert!(w.session_closing);
     });
     // Draw before the asynchronous cleanup continuation can dispose of the session.
@@ -243,7 +243,7 @@ fn long_document_scrolls_to_references_and_opens_outgoing_note(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn status_vault_path_click_copies_the_full_directory(cx: &mut TestAppContext) {
+fn status_workspace_path_click_copies_the_full_directory(cx: &mut TestAppContext) {
     let (dir, _data, workspace) = open(cx, Some("# A\n"));
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     with_root(cx, &workspace);
@@ -400,7 +400,7 @@ fn tabs_and_favorites_come_back_after_a_restart(cx: &mut TestAppContext) {
     let root = dir.path().to_path_buf();
     let (first, cx) = cx.add_window_view({
         let (root, data) = (root.clone(), data.path().to_path_buf());
-        move |window, cx| Workspace::new(Some(root), data, window, cx)
+        move |window, cx| WorkspaceView::new(Some(root), data, window, cx)
     });
     cx.run_until_parked();
     let (tabs, favorites) = first.update_in(cx, |w, window, cx| {
@@ -415,7 +415,7 @@ fn tabs_and_favorites_come_back_after_a_restart(cx: &mut TestAppContext) {
 
     let (second, cx) = cx.add_window_view({
         let data = data.path().to_path_buf();
-        move |window, cx| Workspace::new(Some(root), data, window, cx)
+        move |window, cx| WorkspaceView::new(Some(root), data, window, cx)
     });
     cx.run_until_parked();
     cx.update(|_, cx| {
@@ -456,7 +456,7 @@ fn favorites_follow_renames_and_drop_trashed_notes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn consecutive_creates_finish_before_queued_vault_close(cx: &mut TestAppContext) {
+fn consecutive_creates_finish_before_queued_workspace_close(cx: &mut TestAppContext) {
     let (dir, _data, workspace) = open(cx, Some("# A\n"));
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     with_root(cx, &workspace);
@@ -464,7 +464,7 @@ fn consecutive_creates_finish_before_queued_vault_close(cx: &mut TestAppContext)
         for _ in 0..3 {
             w.on_new_note(&crate::actions::NewNote, window, cx);
         }
-        w.request_operation(super::PendingOperation::CloseVault, window, cx);
+        w.request_operation(super::PendingOperation::CloseWorkspace, window, cx);
         assert!(w.file_guard.is_some());
         assert_eq!(w.operation_queue.len(), 3);
     });
@@ -480,7 +480,7 @@ fn consecutive_creates_finish_before_queued_vault_close(cx: &mut TestAppContext)
 
 fn open_long_title_tabs(
     cx: &mut TestAppContext,
-) -> (tempfile::TempDir, tempfile::TempDir, Entity<Workspace>) {
+) -> (tempfile::TempDir, tempfile::TempDir, Entity<WorkspaceView>) {
     let source = format!("# {}\n", "很长的标签标题 Long-unbroken-document-title ".repeat(12));
     let (dir, data, workspace) = open(cx, Some(&source));
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -718,7 +718,7 @@ fn breadcrumb_folders_reveal_themselves_in_the_file_tree(cx: &mut TestAppContext
         tree
     });
     draw(cx);
-    for crumb in ["crumb-vault", "crumb:项目", "crumb:项目/进行中", "crumb-note"] {
+    for crumb in ["crumb-workspace", "crumb:项目", "crumb:项目/进行中", "crumb-note"] {
         assert!(cx.debug_bounds(crumb).is_some(), "路径里有 {crumb}");
     }
     let at = cx.debug_bounds("crumb:项目").unwrap().center();
@@ -741,13 +741,13 @@ fn saving_a_note_leaves_the_tree_alone_and_new_files_rescan_in_the_background(cx
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     let tree = cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().tree.clone());
     workspace.update_in(cx, |w, window, cx| {
-        w.on_vault_changed(&Batch { changed: vec![note("a.md")], ..Default::default() }, window, cx);
+        w.on_workspace_changed(&Batch { changed: vec![note("a.md")], ..Default::default() }, window, cx);
         assert!(!tree.read(cx).is_scanning(), "只改内容不重扫");
     });
     std::fs::write(dir.path().join("b.md"), "# B\n").unwrap();
     workspace.update_in(cx, |w, window, cx| {
-        w.on_vault_changed(&Batch { changed: vec![note("b.md")], ..Default::default() }, window, cx);
-        w.on_vault_changed(&Batch { rescan: true, ..Default::default() }, window, cx);
+        w.on_workspace_changed(&Batch { changed: vec![note("b.md")], ..Default::default() }, window, cx);
+        w.on_workspace_changed(&Batch { rescan: true, ..Default::default() }, window, cx);
         assert!(tree.read(cx).is_scanning(), "新笔记触发重扫");
         assert!(!tree.read(cx).contains(&note("b.md")), "界面线程上没有同步遍历");
     });

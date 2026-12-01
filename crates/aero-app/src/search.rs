@@ -1,6 +1,6 @@
 //! 索引服务：把 `aero_index::Indexer`（同步、阻塞）包成一个实体，UI 只跟它打交道。
 //!
-//! - 打开 vault 时在后台线程打开索引并与磁盘对齐（每篇一把锁，期间搜索与保存不用等整个同步）；
+//! - 打开 workspace 时在后台线程打开索引并与磁盘对齐（每篇一把锁，期间搜索与保存不用等整个同步）；
 //! - 编辑器保存 / 重命名 / 删除后增量更新；文件监听报告的路径按指纹对齐（`note_touched`）；
 //! - 空闲 30 s `flush()`，退出前异步 drain / flush 并等待原生句柄关闭；
 //! - `optimize()`：全量同步写入超过阈值后立刻做一次；平时累计增量写入达到阈值、且距上次超过 10 分钟，
@@ -15,7 +15,7 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use aero_core::links::{NoteSummary, Resolver};
-use aero_core::{FileStamp, Vault, VaultPath};
+use aero_core::{FileStamp, Workspace, WorkspacePath};
 use aero_index::{Indexer, Refresh, SearchHit, SyncReport};
 use gpui_kit::*;
 
@@ -185,12 +185,12 @@ impl Drop for SearchShutdown {
 }
 
 impl SearchService {
-    /// 打开（或创建）`data_dir/<vault_id>/` 下的索引并开始同步。
-    pub fn new(vault: Arc<Vault>, data_dir: PathBuf, cx: &mut Context<Self>) -> Self {
+    /// 打开（或创建）`data_dir/<workspace_id>/` 下的索引并开始同步。
+    pub fn new(workspace: Arc<Workspace>, data_dir: PathBuf, cx: &mut Context<Self>) -> Self {
         let indexer: Arc<Mutex<Option<Indexer>>> = Arc::default();
         let shared = Arc::new(Shared::default());
-        let catalog = crate::catalog::Catalog::new(vault.clone());
-        let sync_thread = spawn_sync(vault, data_dir, indexer.clone(), shared.clone());
+        let catalog = crate::catalog::Catalog::new(workspace.clone());
+        let sync_thread = spawn_sync(workspace, data_dir, indexer.clone(), shared.clone());
 
         // 前台轮询进度，直到进入稳定状态
         let poll = cx.spawn(async move |this, cx| {
@@ -293,7 +293,7 @@ impl SearchService {
     /// 当前笔记的反向链接；磁盘读取与 SQLite 查询都在后台执行。
     pub fn backlinks(
         &self,
-        path: VaultPath,
+        path: WorkspacePath,
         fragment: Option<String>,
         limit: usize,
         cx: &App,
@@ -325,20 +325,24 @@ impl SearchService {
     }
 
     /// 补全始终以当前文件列表为准；尚未索引的笔记从磁盘补标题与别名，全部在后台完成。
-    pub fn completion_notes(&self, vault: Arc<Vault>, cx: &App) -> Task<Result<Vec<NoteSummary>, String>> {
-        let snapshot = self.catalog_snapshot_for(vault, cx);
+    pub fn completion_notes(
+        &self,
+        workspace: Arc<Workspace>,
+        cx: &App,
+    ) -> Task<Result<Vec<NoteSummary>, String>> {
+        let snapshot = self.catalog_snapshot_for(workspace, cx);
         cx.background_spawn(async move { snapshot.await.map(|s| s.notes.as_ref().clone()) })
     }
 
     pub(crate) fn catalog_snapshot_for(
         &self,
-        vault: Arc<Vault>,
+        workspace: Arc<Workspace>,
         cx: &App,
     ) -> Task<Result<Arc<crate::catalog::Snapshot>, String>> {
-        if self.catalog.vault_id() == vault.id() {
+        if self.catalog.workspace_id() == workspace.id() {
             return self.catalog_snapshot(cx);
         }
-        let catalog = crate::catalog::Catalog::new(vault);
+        let catalog = crate::catalog::Catalog::new(workspace);
         cx.background_spawn(async move { catalog.snapshot() })
     }
 
@@ -349,7 +353,7 @@ impl SearchService {
         cx.background_spawn(async move {
             shared.wait_for_writes(through, false).await;
             let snapshot = catalog.snapshot()?;
-            log::trace!("vault catalog version {}", snapshot.version);
+            log::trace!("workspace catalog version {}", snapshot.version);
             Ok(snapshot)
         })
     }
@@ -358,8 +362,8 @@ impl SearchService {
     /// 当前笔记用内存版本替换，且调用方已移除正在补全的半成品标签。
     pub fn completion_tags(
         &self,
-        vault: Arc<Vault>,
-        current_path: VaultPath,
+        workspace: Arc<Workspace>,
+        current_path: WorkspacePath,
         current_source: String,
         cx: &App,
     ) -> Task<Result<Vec<aero_index::TagCount>, String>> {
@@ -383,13 +387,13 @@ impl SearchService {
                     counts.insert(item.tag, item.note_count);
                 }
             } else {
-                for path in vault.notes().map_err(|e| e.to_string())? {
+                for path in workspace.notes().map_err(|e| e.to_string())? {
                     if path == current_path {
                         continue;
                     }
-                    let doc = match vault.read(&path) {
+                    let doc = match workspace.read(&path) {
                         Ok((doc, _)) => doc,
-                        Err(_) if !vault.exists(&path) => continue,
+                        Err(_) if !workspace.exists(&path) => continue,
                         Err(err) => return Err(err.to_string()),
                     };
                     for tag in aero_core::index::tags_for_note(&doc) {
@@ -404,8 +408,12 @@ impl SearchService {
         })
     }
 
-    /// 侧栏标签树用的全库目录：索引空闲时读 `note_tags`，否则扫磁盘。不排除当前笔记。
-    pub fn vault_tags(&self, vault: Arc<Vault>, cx: &App) -> Task<Result<Vec<aero_index::TagCount>, String>> {
+    /// 侧栏标签树用的全 Workspace 目录：索引空闲时读 `note_tags`，否则扫磁盘。不排除当前笔记。
+    pub fn workspace_tags(
+        &self,
+        workspace: Arc<Workspace>,
+        cx: &App,
+    ) -> Task<Result<Vec<aero_index::TagCount>, String>> {
         let indexer = self.indexer.clone();
         let shared = self.shared.clone();
         let through = self.submitted_writes;
@@ -418,10 +426,10 @@ impl SearchService {
                 }
             }
             let mut counts = std::collections::BTreeMap::<String, u64>::new();
-            for path in vault.notes().map_err(|e| e.to_string())? {
-                let doc = match vault.read(&path) {
+            for path in workspace.notes().map_err(|e| e.to_string())? {
+                let doc = match workspace.read(&path) {
                     Ok((doc, _)) => doc,
-                    Err(_) if !vault.exists(&path) => continue,
+                    Err(_) if !workspace.exists(&path) => continue,
                     Err(err) => return Err(err.to_string()),
                 };
                 for tag in aero_core::index::tags_for_note(&doc) {
@@ -434,13 +442,19 @@ impl SearchService {
 
     /// 预览点 wikilink 用的解析表：已索引笔记（含 front matter 标题与别名）加尚未索引的文件。
     /// 引擎不可用时在后台读取文档，保留标题与别名匹配。
-    pub fn link_resolver(&self, vault: Arc<Vault>, cx: &App) -> Task<Resolver> {
-        let snapshot = self.catalog_snapshot_for(vault, cx);
+    pub fn link_resolver(&self, workspace: Arc<Workspace>, cx: &App) -> Task<Resolver> {
+        let snapshot = self.catalog_snapshot_for(workspace, cx);
         cx.background_spawn(async move { snapshot.await.map(|s| s.resolver.clone()).unwrap_or_default() })
     }
 
     /// 编辑器保存后：用刚落盘的文本增量索引。
-    pub fn note_saved(&mut self, path: VaultPath, text: String, stamp: FileStamp, cx: &mut Context<Self>) {
+    pub fn note_saved(
+        &mut self,
+        path: WorkspacePath,
+        text: String,
+        stamp: FileStamp,
+        cx: &mut Context<Self>,
+    ) {
         self.catalog.touch([path.clone()]);
         cx.notify();
         self.run(cx, false, move |ix| {
@@ -450,13 +464,13 @@ impl SearchService {
 
     /// 文件在磁盘上被外部改动后重读。
     #[cfg(test)]
-    pub fn note_changed(&mut self, path: VaultPath, cx: &mut Context<Self>) {
+    pub fn note_changed(&mut self, path: WorkspacePath, cx: &mut Context<Self>) {
         self.catalog.touch([path.clone()]);
         cx.notify();
         self.run(cx, false, move |ix| ix.index_note(&path).map(|_| true).map_err(|e| e.to_string()));
     }
 
-    pub fn note_removed(&mut self, path: VaultPath, cx: &mut Context<Self>) {
+    pub fn note_removed(&mut self, path: WorkspacePath, cx: &mut Context<Self>) {
         self.catalog.touch([path.clone()]);
         cx.notify();
         self.run(cx, false, move |ix| ix.remove_note(&path).map(|_| true).map_err(|e| e.to_string()));
@@ -509,7 +523,7 @@ impl SearchService {
     }
 
     /// 文件监听报告这些路径有动静：逐篇按指纹对齐（新建 / 改动 → 重索引，消失 → 删除，没变 → 跳过）。
-    pub fn notes_touched(&mut self, paths: Vec<VaultPath>, cx: &mut Context<Self>) {
+    pub fn notes_touched(&mut self, paths: Vec<WorkspacePath>, cx: &mut Context<Self>) {
         self.catalog.touch(paths.iter().cloned());
         if paths.is_empty() {
             return;
@@ -768,7 +782,7 @@ impl Drop for SearchService {
 /// 专用线程：打开索引，然后逐篇对齐。每篇单独拿锁，保存 / 搜索可以插队。
 /// 返回线程句柄；起不来时置 `Failed` 并返回 `None`。
 fn spawn_sync(
-    vault: Arc<Vault>,
+    workspace: Arc<Workspace>,
     data_dir: PathBuf,
     indexer: Arc<Mutex<Option<Indexer>>>,
     shared: Arc<Shared>,
@@ -777,7 +791,7 @@ fn spawn_sync(
     let operation = crate::diagnostics::Operation::new("index_startup", Default::default());
     let spawned = std::thread::Builder::new().name("aero-index-sync".into()).spawn(move || {
         let _scope = operation.enter();
-        let opened = Indexer::open(vault, &data_dir);
+        let opened = Indexer::open(workspace, &data_dir);
         let plan = match opened {
             Ok(mut ix) => {
                 if shared.stop_sync() {
@@ -890,7 +904,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use aero_core::{Vault, VaultPath};
+    use aero_core::{Workspace, WorkspacePath};
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
     use super::{IDLE_FLUSH, Phase, SearchService};
@@ -917,8 +931,8 @@ mod tests {
             "---\ntitle: Display\naliases: ['雪 山', Quicksilver]\n---\nbody\n",
         )
         .unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &service);
         // A file not present in the indexed catalog must still expose its aliases.
         std::fs::write(dir.path().join("b.md"), "---\naliases: Unindexed\n---\nbody\n").unwrap();
@@ -926,12 +940,12 @@ mod tests {
             if !indexed {
                 cx.update(|cx| service.read(cx).close_blocking());
             }
-            let task = cx.update(|cx| service.read(cx).completion_notes(vault.clone(), cx));
+            let task = cx.update(|cx| service.read(cx).completion_notes(workspace.clone(), cx));
             let notes = cx.foreground_executor().block_on(task).unwrap();
             assert_eq!(notes[0].title, "Display");
             assert_eq!(notes[0].aliases, ["雪 山", "Quicksilver"]);
             assert_eq!(notes[1].aliases, ["Unindexed"]);
-            let task = cx.update(|cx| service.read(cx).link_resolver(vault.clone(), cx));
+            let task = cx.update(|cx| service.read(cx).link_resolver(workspace.clone(), cx));
             let resolver = cx.foreground_executor().block_on(task);
             assert!(
                 matches!(resolver.resolve("Quicksilver", None, ""), aero_core::links::Resolution::Resolved { path, .. } if path.as_str() == "a.md")
@@ -958,13 +972,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "body\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &service);
         let report = aero_core::rename::RenamePlan::prepare(
-            &vault,
-            VaultPath::new("a.md").unwrap(),
-            VaultPath::new("new.md").unwrap(),
+            &workspace,
+            WorkspacePath::new("a.md").unwrap(),
+            WorkspacePath::new("new.md").unwrap(),
         )
         .unwrap()
         .execute()
@@ -999,18 +1013,18 @@ mod tests {
         let new_source = "---\naliases: NewAlias\n---\nrenameunique #fresh\n";
         std::fs::write(dir.path().join("a.md"), old_source).unwrap();
         std::fs::write(dir.path().join("b.md"), "[[a]]\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &service);
-        let from = VaultPath::new("a.md").unwrap();
-        let to = VaultPath::new("新名字.md").unwrap();
-        let (_, old_stamp) = vault.read(&from).unwrap();
-        let report = aero_core::rename::RenamePlan::prepare(&vault, from.clone(), to.clone())
+        let from = WorkspacePath::new("a.md").unwrap();
+        let to = WorkspacePath::new("新名字.md").unwrap();
+        let (_, old_stamp) = workspace.read(&from).unwrap();
+        let report = aero_core::rename::RenamePlan::prepare(&workspace, from.clone(), to.clone())
             .unwrap()
             .execute()
             .unwrap();
         std::fs::write(dir.path().join(to.as_str()), new_source).unwrap();
-        let (_, new_stamp) = vault.read(&to).unwrap();
+        let (_, new_stamp) = workspace.read(&to).unwrap();
         // The old save was submitted before rename; editor Reloaded saves the new path after it.
         service.update(cx, |s, cx| {
             s.note_saved(from.clone(), old_source.into(), old_stamp, cx);
@@ -1024,8 +1038,8 @@ mod tests {
                 s.search("renameunique".into(), 10, cx),
                 s.backlinks(to.clone(), None, 10, cx),
                 s.note_summaries(cx),
-                s.link_resolver(vault.clone(), cx),
-                s.completion_tags(vault.clone(), VaultPath::new("b.md").unwrap(), String::new(), cx),
+                s.link_resolver(workspace.clone(), cx),
+                s.completion_tags(workspace.clone(), WorkspacePath::new("b.md").unwrap(), String::new(), cx),
             )
         });
         let hits = cx.foreground_executor().block_on(search).unwrap();
@@ -1054,16 +1068,16 @@ mod tests {
             std::fs::write(dir.path().join("a.md"), "targetunique\n").unwrap();
             std::fs::write(dir.path().join("b.md"), "[[a]]\n").unwrap();
             let data = tempfile::tempdir().unwrap();
-            let vault = Arc::new(Vault::open(dir.path()).unwrap());
-            let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+            let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+            let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
             idle(cx, &service);
-            let from = VaultPath::new("a.md").unwrap();
-            let to = VaultPath::new("new.md").unwrap();
-            let report = aero_core::rename::RenamePlan::prepare(&vault, from.clone(), to.clone())
+            let from = WorkspacePath::new("a.md").unwrap();
+            let to = WorkspacePath::new("new.md").unwrap();
+            let report = aero_core::rename::RenamePlan::prepare(&workspace, from.clone(), to.clone())
                 .unwrap()
                 .execute()
                 .unwrap();
-            let (doc, stamp) = vault.read(&to).unwrap();
+            let (doc, stamp) = workspace.read(&to).unwrap();
             set_phase(&service, phase, cx);
             service.update(cx, |s, cx| {
                 s.notes_renamed(report, cx);
@@ -1075,8 +1089,8 @@ mod tests {
                     s.search("targetunique".into(), 10, cx),
                     s.backlinks(to.clone(), None, 10, cx),
                     s.note_summaries(cx),
-                    s.link_resolver(vault.clone(), cx),
-                    s.completion_tags(vault.clone(), to.clone(), String::new(), cx),
+                    s.link_resolver(workspace.clone(), cx),
+                    s.completion_tags(workspace.clone(), to.clone(), String::new(), cx),
                 )
             });
             cx.run_until_parked();
@@ -1104,16 +1118,18 @@ mod tests {
         let source = "---\naliases: stablealias\n---\nrenamechainunique\n";
         std::fs::write(dir.path().join("a.md"), source).unwrap();
         std::fs::write(dir.path().join("ref.md"), "[[a]]\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &service);
         set_phase(&service, super::PHASE_SYNCING, cx);
         for (from, to) in [("a.md", "b.md"), ("b.md", "c.md")] {
-            let from = VaultPath::new(from).unwrap();
-            let to = VaultPath::new(to).unwrap();
-            let report =
-                aero_core::rename::RenamePlan::prepare(&vault, from, to.clone()).unwrap().execute().unwrap();
-            let (doc, stamp) = vault.read(&to).unwrap();
+            let from = WorkspacePath::new(from).unwrap();
+            let to = WorkspacePath::new(to).unwrap();
+            let report = aero_core::rename::RenamePlan::prepare(&workspace, from, to.clone())
+                .unwrap()
+                .execute()
+                .unwrap();
+            let (doc, stamp) = workspace.read(&to).unwrap();
             service.update(cx, |s, cx| {
                 s.notes_renamed(report, cx);
                 s.note_saved(to, doc.text().to_string(), stamp, cx);
@@ -1123,7 +1139,8 @@ mod tests {
         let task = cx.update(|cx| service.read(cx).search("renamechainunique".into(), 10, cx));
         let hits = cx.foreground_executor().block_on(task).unwrap();
         assert_eq!(hits.iter().map(|hit| hit.path.as_str()).collect::<Vec<_>>(), ["c.md"]);
-        let task = cx.update(|cx| service.read(cx).backlinks(VaultPath::new("c.md").unwrap(), None, 10, cx));
+        let task =
+            cx.update(|cx| service.read(cx).backlinks(WorkspacePath::new("c.md").unwrap(), None, 10, cx));
         assert_eq!(cx.foreground_executor().block_on(task).unwrap().total, 1);
         cx.update(|cx| service.read(cx).close_blocking());
     }
@@ -1135,13 +1152,13 @@ mod tests {
         std::fs::create_dir(dir.path().join("group")).unwrap();
         std::fs::write(dir.path().join("group/a.md"), "movedunique\n").unwrap();
         std::fs::write(dir.path().join("source.md"), "[[group/a]]\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &service);
         let report = aero_core::rename::RenamePlan::prepare(
-            &vault,
-            VaultPath::new("group").unwrap(),
-            VaultPath::new("moved").unwrap(),
+            &workspace,
+            WorkspacePath::new("group").unwrap(),
+            WorkspacePath::new("moved").unwrap(),
         )
         .unwrap()
         .execute()
@@ -1154,8 +1171,8 @@ mod tests {
         set_phase(&service, super::PHASE_IDLE, cx);
         let hits = cx.foreground_executor().block_on(query).unwrap();
         assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["moved/a.md"]);
-        let query =
-            cx.update(|cx| service.read(cx).backlinks(VaultPath::new("moved/a.md").unwrap(), None, 10, cx));
+        let query = cx
+            .update(|cx| service.read(cx).backlinks(WorkspacePath::new("moved/a.md").unwrap(), None, 10, cx));
         assert_eq!(cx.foreground_executor().block_on(query).unwrap().total, 1);
         cx.update(|cx| service.read(cx).close_blocking());
     }
@@ -1165,11 +1182,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "body\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &service);
-        let from = VaultPath::new("a.md").unwrap();
-        let (_, stamp) = vault.read(&from).unwrap();
+        let from = WorkspacePath::new("a.md").unwrap();
+        let (_, stamp) = workspace.read(&from).unwrap();
         service.update(cx, |s, cx| s.note_saved(from.clone(), "body\n".into(), stamp, cx));
         let (search, backlinks, summaries, resolver, tags) = cx.update(|cx| {
             let s = service.read(cx);
@@ -1177,14 +1194,15 @@ mod tests {
                 s.search("body".into(), 10, cx),
                 s.backlinks(from.clone(), None, 10, cx),
                 s.note_summaries(cx),
-                s.link_resolver(vault.clone(), cx),
-                s.completion_tags(vault.clone(), from.clone(), String::new(), cx),
+                s.link_resolver(workspace.clone(), cx),
+                s.completion_tags(workspace.clone(), from.clone(), String::new(), cx),
             )
         });
-        let report = aero_core::rename::RenamePlan::prepare(&vault, from, VaultPath::new("new.md").unwrap())
-            .unwrap()
-            .execute()
-            .unwrap();
+        let report =
+            aero_core::rename::RenamePlan::prepare(&workspace, from, WorkspacePath::new("new.md").unwrap())
+                .unwrap()
+                .execute()
+                .unwrap();
         set_phase(&service, super::PHASE_SYNCING, cx);
         service.update(cx, |s, cx| s.notes_renamed(report, cx));
         cx.run_until_parked();
@@ -1201,13 +1219,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "body\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &service);
         let report = aero_core::rename::RenamePlan::prepare(
-            &vault,
-            VaultPath::new("a.md").unwrap(),
-            VaultPath::new("new.md").unwrap(),
+            &workspace,
+            WorkspacePath::new("a.md").unwrap(),
+            WorkspacePath::new("new.md").unwrap(),
         )
         .unwrap()
         .execute()
@@ -1234,7 +1252,7 @@ mod tests {
             s.run(cx, false, |_| panic!("write submitted after close must be cancelled"))
         });
         cx.run_until_parked();
-        let reopened = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let reopened = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &reopened);
         cx.update(|cx| reopened.read(cx).close_blocking());
     }
@@ -1244,18 +1262,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "before\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &service);
         std::fs::write(dir.path().join("b.md"), "background scan\n").unwrap();
         std::fs::write(dir.path().join("a.md"), "savedlatest\n").unwrap();
-        let a = VaultPath::new("a.md").unwrap();
-        let (_, stamp) = vault.read(&a).unwrap();
+        let a = WorkspacePath::new("a.md").unwrap();
+        let (_, stamp) = workspace.read(&a).unwrap();
         let checked = Arc::new(Mutex::new(None));
         service.update(cx, |s, cx| {
             for _ in 0..20 {
                 s.resync(cx);
-                s.notes_touched(vec![VaultPath::new("b.md").unwrap()], cx);
+                s.notes_touched(vec![WorkspacePath::new("b.md").unwrap()], cx);
             }
             s.note_saved(a, "savedlatest\n".into(), stamp, cx);
             let checked = checked.clone();
@@ -1270,7 +1288,7 @@ mod tests {
         let close = cx.update(|cx| service.read(cx).close_async(cx));
         cx.foreground_executor().block_on(close);
         assert_eq!(*checked.lock().unwrap(), Some((true, 1)), "skip rescans while draining saved edits");
-        let reopened = cx.new(|cx| SearchService::new(vault, data.path().into(), cx));
+        let reopened = cx.new(|cx| SearchService::new(workspace, data.path().into(), cx));
         idle(cx, &reopened);
         cx.update(|cx| {
             let s = reopened.read(cx);
@@ -1283,8 +1301,8 @@ mod tests {
     fn async_close_releases_writes_waiting_for_startup(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault, data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace, data.path().into(), cx));
         idle(cx, &service);
         set_phase(&service, super::PHASE_SYNCING, cx);
         let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1312,8 +1330,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "body\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &service);
         let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
         service.update(cx, |s, cx| {
@@ -1332,7 +1350,7 @@ mod tests {
             assert!(s.indexer.lock().unwrap().is_none());
             assert!(s.sync_thread.lock().unwrap().is_none());
         });
-        let reopened = cx.new(|cx| SearchService::new(vault, data.path().into(), cx));
+        let reopened = cx.new(|cx| SearchService::new(workspace, data.path().into(), cx));
         idle(cx, &reopened);
         cx.update(|cx| reopened.read(cx).close_blocking());
     }
@@ -1341,8 +1359,8 @@ mod tests {
     fn shutdown_timeout_guard_destroys_native_handle_even_with_unpolled_cleanup(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault, data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace, data.path().into(), cx));
         idle(cx, &service);
         let (guard, cleanup) = cx.update(|cx| {
             let s = service.read(cx);
@@ -1371,14 +1389,14 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(file), source).unwrap();
         }
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         idle(cx, &service);
         let query = |cx: &mut TestAppContext| {
             let task = cx.update(|cx| {
                 service.read(cx).completion_tags(
-                    vault.clone(),
-                    VaultPath::new("a.md").unwrap(),
+                    workspace.clone(),
+                    WorkspacePath::new("a.md").unwrap(),
                     "body #fresh #fresh #rust\n".into(),
                     cx,
                 )
@@ -1403,8 +1421,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "hello world\n").unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let first = cx.new(|cx| SearchService::new(vault.clone(), data.path().to_path_buf(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let first = cx.new(|cx| SearchService::new(workspace.clone(), data.path().to_path_buf(), cx));
         idle(cx, &first);
         let hits = cx.update(|cx| first.read(cx).search("hello".into(), 10, cx));
         assert_eq!(cx.foreground_executor().block_on(hits).unwrap().len(), 1);
@@ -1416,13 +1434,13 @@ mod tests {
             "closed service answers nothing"
         );
         // 关掉后的写操作也不能 panic
-        let a = VaultPath::new("a.md").unwrap();
-        let (_, stamp) = vault.read(&a).unwrap();
+        let a = WorkspacePath::new("a.md").unwrap();
+        let (_, stamp) = workspace.read(&a).unwrap();
         first.update(cx, |s, cx| s.note_saved(a.clone(), "changed\n".into(), stamp, cx));
         cx.run_until_parked();
 
         // 旧句柄还没 drop（实体仍活着），第二个服务照样能打开同一目录并沿用已有索引
-        let second = cx.new(|cx| SearchService::new(vault.clone(), data.path().to_path_buf(), cx));
+        let second = cx.new(|cx| SearchService::new(workspace.clone(), data.path().to_path_buf(), cx));
         idle(cx, &second);
         let report = cx.update(|cx| second.read(cx).last_report()).unwrap();
         assert_eq!((report.indexed, report.unchanged), (0, 1), "index reused, not rebuilt: {report:?}");
@@ -1440,10 +1458,10 @@ mod tests {
             std::fs::write(dir.path().join(format!("n{i}.md")), format!("# note {i}\n\nbody {i}\n")).unwrap();
         }
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
         for _ in 0..3 {
             // 还在打开 / 对齐途中就关：返回时同步线程已经 join、句柄已释放
-            let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().to_path_buf(), cx));
+            let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().to_path_buf(), cx));
             cx.update(|cx| {
                 let s = service.read(cx);
                 s.close_blocking();
@@ -1452,10 +1470,10 @@ mod tests {
             });
         }
         // 不等 Idle 直接丢实体：Drop 走同一条路（实体在下一次 update 冲刷效果时释放）
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().to_path_buf(), cx));
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().to_path_buf(), cx));
         drop(service);
         cx.update(|_| {});
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().to_path_buf(), cx));
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().to_path_buf(), cx));
         idle(cx, &service);
         let report = cx.update(|cx| service.read(cx).last_report()).unwrap();
         assert_eq!(report.indexed + report.unchanged, 400, "{report:?}");
@@ -1471,16 +1489,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "one\n").unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().to_path_buf(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().to_path_buf(), cx));
         idle(cx, &service);
 
-        let a = VaultPath::new("a.md").unwrap();
-        let (_, stamp) = vault.read(&a).unwrap();
+        let a = WorkspacePath::new("a.md").unwrap();
+        let (_, stamp) = workspace.read(&a).unwrap();
         service.update(cx, |s, cx| s.note_saved(a.clone(), "one two\n".into(), stamp, cx));
         service.update(cx, |s, cx| s.note_saved(a.clone(), "one two three\n".into(), stamp, cx));
         // 没变的路径：对齐指纹，不算写入
-        service.update(cx, |s, cx| s.notes_touched(vec![VaultPath::new("missing.md").unwrap()], cx));
+        service.update(cx, |s, cx| s.notes_touched(vec![WorkspacePath::new("missing.md").unwrap()], cx));
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| service.read(cx).writes_since_optimize()), 2);
 

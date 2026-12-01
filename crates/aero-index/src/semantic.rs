@@ -1,14 +1,14 @@
 //! Worker-owned, vector-only semantic cache; no model execution or FTS locks.
-//! `note_id` in a semantic query means the exact vault-relative path, NOT the FTS ULID.
+//! `note_id` in a semantic query means the exact workspace-relative path, NOT the FTS ULID.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aero_core::{Document, FtsQuery, Vault, VaultPath, hash_bytes};
-use rusqlite::{Connection, OptionalExtension, params};
+use aero_core::{Document, FtsQuery, Workspace, WorkspacePath, hash_bytes};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use zvec_rust::{
     Collection, CollectionOptions, CollectionSchema, DataType, Doc, FieldSchema, IndexParams, MetricType,
     SearchQuery,
@@ -21,10 +21,12 @@ pub const MAX_NOTE_BYTES: usize = 2 * 1024 * 1024;
 const SCHEMA_VERSION: i64 = 1;
 const MAX_CHUNKS: usize = 8192;
 const WRITE_BATCH: usize = 64;
-// Bounded ANN overfetch, never a vault or metadata-table scan during search.
+// Bounded ANN overfetch, never a workspace or metadata-table scan during search.
 const MAX_CANDIDATES: usize = 4096;
 const MAX_SEARCH_BYTES: usize = 32 * 1024 * 1024;
 const READ_BATCH_BYTES: usize = 64 * 1024;
+const SNAPSHOT_LOCK: &str = "snapshot.lock";
+const WRITER_LEASE: &str = "snapshot-writer.lock";
 
 #[derive(Debug)]
 enum NoteRead {
@@ -46,7 +48,7 @@ pub struct SemanticChunk {
 
 #[derive(Clone, Debug)]
 pub struct SemanticPlan {
-    pub path: VaultPath,
+    pub path: WorkspacePath,
     pub fingerprint: u64,
     pub chunks: Vec<SemanticChunk>,
 }
@@ -54,26 +56,169 @@ pub struct SemanticPlan {
 /// Own on one dedicated worker. SQLite deliberately makes this Send, not Sync.
 /// Drop closes only this collection/connection; global zvec initialization stays alive.
 pub struct SemanticIndex {
-    vault: Arc<Vault>,
-    col: Collection,
+    workspace: Arc<Workspace>,
+    col: Option<Collection>,
     db: Connection,
     committed: (usize, usize),
-    live_paths: Option<HashSet<VaultPath>>,
+    live_paths: Option<HashSet<WorkspacePath>>,
+    writer: Option<WriterLocks>,
+}
+
+struct WriterLocks {
+    snapshot_gate: PathBuf,
+    _lease: fs::File,
 }
 
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+fn config(db: &Connection) -> rusqlite::Result<Option<(i64, String)>> {
+    db.query_row("SELECT version, model FROM cache_config WHERE singleton=1", [], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })
+    .optional()
+}
+
+fn committed_stats(db: &Connection) -> rusqlite::Result<(usize, usize)> {
+    db.query_row("SELECT count(*), coalesce(sum(chunks),0) FROM notes", [], |r| Ok((r.get(0)?, r.get(1)?)))
+}
+
+fn collection_options() -> Result<CollectionOptions, String> {
+    let mut options = CollectionOptions::new().map_err(error)?;
+    options.set_enable_mmap(true).map_err(error)?;
+    options.set_max_buffer_size(8 * 1024 * 1024).map_err(error)?;
+    Ok(options)
+}
+
+fn lock_writer(path: &Path) -> std::io::Result<fs::File> {
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn has_snapshot_writer(dir: &Path) -> std::io::Result<bool> {
+    let lease = match fs::File::open(dir.join(WRITER_LEASE)) {
+        Ok(lease) => lease,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match lease.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn lock_idle_metadata(path: &Path) -> Result<Connection, String> {
+    // A SQLite read transaction excludes older writers that do not use the copy gate.
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
+    db.busy_timeout(std::time::Duration::ZERO).map_err(error)?;
+    db.execute_batch("BEGIN").map_err(error)?;
+    config(&db)
+        .map_err(|e| format!("无法读取语义索引，请用当前版本的 Aero 重新打开此 Workspace 并等待索引：{e}"))?;
+    Ok(db)
+}
+
+/// An immutable query view over one captured semantic cache and its note scope.
+pub struct SemanticSnapshot(SemanticIndex);
+
+impl SemanticSnapshot {
+    /// Capture the existing index into a private scratch directory. The scratch directory
+    /// must outlive this view. The live writer is blocked only while files are copied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cache is missing, incompatible, or could not be copied and opened.
+    pub fn open(
+        workspace: Arc<Workspace>,
+        data_dir: &Path,
+        model_id: &str,
+        scratch: &Path,
+    ) -> Result<Self, String> {
+        let dir = data_dir.join(workspace.id()).join("semantic");
+        let metadata = dir.join("metadata.sqlite");
+        if !metadata.is_file() {
+            return Err("语义索引尚未建立，请在 Aero 中打开此 Workspace 并等待索引。".into());
+        }
+        {
+            let gate = match fs::File::open(dir.join(SNAPSHOT_LOCK)) {
+                Ok(gate) => {
+                    gate.lock_shared().map_err(error)?;
+                    Some(gate)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            let _idle = if gate.is_some() && has_snapshot_writer(&dir).map_err(error)? {
+                None
+            } else {
+                Some(lock_idle_metadata(&metadata)?)
+            };
+            fs::copy(&metadata, scratch.join("metadata.sqlite")).map_err(error)?;
+            // SQLite can leave rollback state after a crashed writer. Recover only the copy.
+            match fs::copy(dir.join("metadata.sqlite-journal"), scratch.join("metadata.sqlite-journal")) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            copy_vector_files(&dir.join("vectors"), &scratch.join("vectors")).map_err(error)?;
+        }
+        let db = Connection::open(scratch.join("metadata.sqlite")).map_err(error)?;
+        if config(&db)
+            .map_err(error)?
+            .is_none_or(|(schema, model)| schema != SCHEMA_VERSION || model != model_id)
+        {
+            return Err("语义索引与本地模型不匹配，请在 Aero 中重新打开此 Workspace 并等待索引。".into());
+        }
+        crate::ensure_initialized().map_err(error)?;
+        let mut options = collection_options()?;
+        options.set_read_only(true).map_err(error)?;
+        let col =
+            Collection::open(&scratch.join("vectors").to_string_lossy(), Some(&options)).map_err(error)?;
+        let committed = committed_stats(&db).map_err(error)?;
+        let live_paths = Some(workspace.notes().map_err(error)?.into_iter().collect());
+        Ok(Self(SemanticIndex { workspace, col: Some(col), db, committed, live_paths, writer: None }))
+    }
+
+    /// Counts notes and chunks published by the index writer.
+    pub fn stats(&self) -> (usize, usize) {
+        self.0.stats()
+    }
+
+    /// Search the captured index; candidates are also checked against current note bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the embedding or the index cannot be queried.
+    pub fn search(&self, vector: &[f32], query: &FtsQuery) -> Result<Vec<SearchHit>, String> {
+        self.0.search(vector, query)
+    }
+}
+
+fn copy_vector_files(source: &Path, target: &Path) -> std::io::Result<()> {
+    fs::create_dir(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let dest = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_vector_files(&entry.path(), &dest)?;
+        } else {
+            fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
+}
+
 impl SemanticIndex {
-    pub fn open(vault: Arc<Vault>, data_dir: &Path, model_id: &str) -> Result<Self, String> {
-        Self::open_interruptible(vault, data_dir, model_id, true, || false)?
+    pub fn open(workspace: Arc<Workspace>, data_dir: &Path, model_id: &str) -> Result<Self, String> {
+        Self::open_interruptible(workspace, data_dir, model_id, true, || false)?
             .ok_or_else(|| "semantic open unexpectedly cancelled".into())
     }
 
     /// Disable recovery for query-only opens; flush_interruptible cleans the journal when idle.
     pub fn open_interruptible(
-        vault: Arc<Vault>,
+        workspace: Arc<Workspace>,
         data_dir: &Path,
         model_id: &str,
         recover: bool,
@@ -83,32 +228,30 @@ impl SemanticIndex {
             return Ok(None);
         }
         crate::ensure_initialized().map_err(error)?;
-        let dir = data_dir.join(vault.id()).join("semantic");
+        let dir = data_dir.join(workspace.id()).join("semantic");
         fs::create_dir_all(&dir).map_err(error)?;
         let mut db = Connection::open(dir.join("metadata.sqlite")).map_err(error)?;
         db.busy_timeout(std::time::Duration::ZERO).map_err(error)?;
         // Retain an exclusive lock for this connection's lifetime, including between commits.
         // Acquire BEFORE inspecting versions: a second worker/model must never reset live files.
-        db.execute_batch("PRAGMA locking_mode=EXCLUSIVE;
+        db.execute_batch(
+            "PRAGMA locking_mode=EXCLUSIVE;
             PRAGMA synchronous=FULL;
             BEGIN EXCLUSIVE;
-            CREATE TABLE IF NOT EXISTS cache_config (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL, model TEXT NOT NULL);
-            COMMIT;").map_err(|e| format!("semantic metadata unavailable (possibly open elsewhere): {e}"))?;
-        let config: Option<(i64, String)> = db
-            .query_row("SELECT version, model FROM cache_config WHERE singleton=1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()
-            .map_err(error)?;
-        let reset = config.as_ref().is_none_or(|(v, m)| *v != SCHEMA_VERSION || m != model_id);
+            COMMIT;",
+        )
+        .map_err(|e| format!("semantic metadata unavailable (possibly open elsewhere): {e}"))?;
+        let gate = dir.join(SNAPSHOT_LOCK);
+        let _write = lock_writer(&gate).map_err(error)?;
+        let lease = lock_writer(&dir.join(WRITER_LEASE)).map_err(error)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS cache_config (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL, model TEXT NOT NULL);").map_err(error)?;
+        let reset = config(&db).map_err(error)?.is_none_or(|(v, m)| v != SCHEMA_VERSION || m != model_id);
         if cancel() {
             return Ok(None);
         }
         let vector_dir = dir.join("vectors");
-        let mut options = CollectionOptions::new().map_err(error)?;
-        options.set_enable_mmap(true).map_err(error)?;
-        options.set_max_buffer_size(8 * 1024 * 1024).map_err(error)?;
+        let options = collection_options()?;
         // Open errors (including engine locks/corruption) are propagated, NEVER treated as reset permission.
         let existing = if vector_dir.exists() {
             Some(Collection::open(&vector_dir.to_string_lossy(), Some(&options)).map_err(error)?)
@@ -149,34 +292,39 @@ impl SemanticIndex {
             .map_err(error)?;
             tx.commit().map_err(error)?;
         }
-        let committed = db
-            .query_row("SELECT count(*), coalesce(sum(chunks),0) FROM notes", [], |r| {
-                Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?))
-            })
-            .map_err(error)?;
-        let mut index = Self { vault, col, db, committed, live_paths: None };
+        let committed = committed_stats(&db).map_err(error)?;
+        let mut index = Self { workspace, col: Some(col), db, committed, live_paths: None, writer: None };
         if cancel() || (recover && !index.clean_obsolete_interruptible(None, &cancel)?) {
             return Ok(None);
         }
+        index.writer = Some(WriterLocks { snapshot_gate: gate, _lease: lease });
         Ok(Some(index))
     }
 
-    /// Install the latest successful `Vault::notes()` rescan, including ignore rules.
+    fn collection(&self) -> &Collection {
+        self.col.as_ref().expect("semantic collection is available until drop")
+    }
+
+    fn lock_snapshot_gate(&self) -> Result<fs::File, String> {
+        lock_writer(&self.writer.as_ref().expect("a writer has a snapshot gate").snapshot_gate).map_err(error)
+    }
+
+    /// Install the latest successful `Workspace::notes()` rescan, including ignore rules.
     /// Workers MUST set this before serving queries/preparing notes, and replace it
     /// on every rescan (including ignore changes). Excluded paths are immediately
     /// rejected; prepare/remove unpublishes their metadata with cancellable cleanup.
-    /// Core has no per-path ignore matcher: no implicit vault walk occurs here or
+    /// Core has no per-path ignore matcher: no implicit workspace walk occurs here or
     /// in search. Without a snapshot, legacy direct callers only get path safety checks.
-    pub fn set_live_paths(&mut self, paths: HashSet<VaultPath>) {
+    pub fn set_live_paths(&mut self, paths: HashSet<WorkspacePath>) {
         self.live_paths = Some(paths);
     }
 
-    pub fn known_paths(&self) -> Result<Vec<VaultPath>, String> {
+    pub fn known_paths(&self) -> Result<Vec<WorkspacePath>, String> {
         let mut statement = self.db.prepare("SELECT path FROM notes ORDER BY path").map_err(error)?;
         statement
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(error)?
-            .map(|p| VaultPath::new(&p.map_err(error)?).map_err(error))
+            .map(|p| WorkspacePath::new(&p.map_err(error)?).map_err(error))
             .collect()
     }
 
@@ -185,7 +333,7 @@ impl SemanticIndex {
         self.committed
     }
 
-    pub fn prepare_note(&mut self, path: &VaultPath) -> Result<Option<SemanticPlan>, String> {
+    pub fn prepare_note(&mut self, path: &WorkspacePath) -> Result<Option<SemanticPlan>, String> {
         self.prepare_note_interruptible(path, || false)
     }
 
@@ -194,7 +342,7 @@ impl SemanticIndex {
     /// a missing/excluded note may already be unpublished, with cleanup deferred.
     pub fn prepare_note_interruptible(
         &mut self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         cancel: impl Fn() -> bool,
     ) -> Result<Option<SemanticPlan>, String> {
         if cancel() {
@@ -276,6 +424,7 @@ impl SemanticIndex {
         vectors: &[Vec<f32>],
         cancel: impl Fn() -> bool,
     ) -> Result<bool, String> {
+        let _write = self.lock_snapshot_gate()?;
         if cancel() {
             return Ok(false);
         }
@@ -374,7 +523,7 @@ impl SemanticIndex {
                     Ok(d)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            let result = self.col.upsert(&docs.iter().collect::<Vec<_>>()).map_err(error)?;
+            let result = self.collection().upsert(&docs.iter().collect::<Vec<_>>()).map_err(error)?;
             if result.error_count > 0 {
                 return Err(format!(
                     "semantic upsert: {}",
@@ -390,7 +539,7 @@ impl SemanticIndex {
         if cancel() {
             return Ok(false);
         }
-        self.col.flush().map_err(error)?;
+        self.collection().flush().map_err(error)?;
         // Also detect edits occurring during the batched write, not just during inference.
         if cancel() || !self.read_note(&plan.path)?.is_some_and(|b| hash_bytes(&b) == plan.fingerprint) {
             return Ok(false);
@@ -410,7 +559,7 @@ impl SemanticIndex {
         Ok(true)
     }
 
-    pub fn remove_note(&mut self, path: &VaultPath) -> Result<(), String> {
+    pub fn remove_note(&mut self, path: &WorkspacePath) -> Result<(), String> {
         self.remove_note_interruptible(path, || false).map(|_| ())
     }
 
@@ -418,9 +567,10 @@ impl SemanticIndex {
     /// remains, even if cancellation deferred physical cleanup. Retry is idempotent.
     pub fn remove_note_interruptible(
         &mut self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         cancel: impl Fn() -> bool,
     ) -> Result<bool, String> {
+        let _write = self.lock_snapshot_gate()?;
         if cancel() {
             return Ok(false);
         }
@@ -441,10 +591,11 @@ impl SemanticIndex {
 
     /// False means cancelled; remaining cleanup stays journaled for retry/reopen.
     pub fn flush_interruptible(&mut self, cancel: impl Fn() -> bool) -> Result<bool, String> {
+        let _write = self.lock_snapshot_gate()?;
         if !self.clean_obsolete_interruptible(None, &cancel)? || cancel() {
             return Ok(false);
         }
-        self.col.flush().map_err(error)?;
+        self.collection().flush().map_err(error)?;
         Ok(true)
     }
 
@@ -492,7 +643,7 @@ impl SemanticIndex {
             filters.push(format!("path = {}", crate::zvec_fts::sql_literal(path).map_err(error)?));
         }
         let mut topk = (limit * 4 + 32).min(MAX_CANDIDATES);
-        let mut versions: HashMap<VaultPath, Option<String>> = HashMap::new();
+        let mut versions: HashMap<WorkspacePath, Option<String>> = HashMap::new();
         let mut remaining_bytes = MAX_SEARCH_BYTES;
         loop {
             if cancel() {
@@ -503,7 +654,7 @@ impl SemanticIndex {
                 q.set_filter(&filters.join(" AND ")).map_err(error)?;
             }
             q.set_output_fields(&["path", "version", "title", "body", "block_ord"]).map_err(error)?;
-            let docs = self.col.query(&q).map_err(error)?;
+            let docs = self.collection().query(&q).map_err(error)?;
             if cancel() {
                 return Ok(Vec::new());
             }
@@ -513,7 +664,7 @@ impl SemanticIndex {
                 if cancel() {
                     return Ok(Vec::new());
                 }
-                let path = VaultPath::new(&doc.get_string("path").map_err(error)?.unwrap_or_default())
+                let path = WorkspacePath::new(&doc.get_string("path").map_err(error)?.unwrap_or_default())
                     .map_err(error)?;
                 if !versions.contains_key(&path) {
                     let committed = self.note_state(&path)?.map(|(v, _)| v);
@@ -569,7 +720,7 @@ impl SemanticIndex {
         }
     }
 
-    fn note_state(&self, path: &VaultPath) -> Result<Option<(String, usize)>, String> {
+    fn note_state(&self, path: &WorkspacePath) -> Result<Option<(String, usize)>, String> {
         self.db
             .query_row("SELECT fingerprint,chunks FROM notes WHERE path=?1", [path.as_str()], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -587,7 +738,7 @@ impl SemanticIndex {
 
     fn clean_obsolete_interruptible(
         &mut self,
-        path: Option<&VaultPath>,
+        path: Option<&WorkspacePath>,
         cancel: &impl Fn() -> bool,
     ) -> Result<bool, String> {
         loop {
@@ -597,10 +748,12 @@ impl SemanticIndex {
             let keys = {
                 let mut stmt = self.db.prepare("SELECT k.pk FROM vector_keys k LEFT JOIN notes n ON n.path=k.path
                     WHERE (n.path IS NULL OR n.fingerprint != k.version) AND (?1 IS NULL OR k.path=?1) LIMIT ?2").map_err(error)?;
-                stmt.query_map(params![path.map(VaultPath::as_str), WRITE_BATCH], |r| r.get::<_, String>(0))
-                    .map_err(error)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(error)?
+                stmt.query_map(params![path.map(WorkspacePath::as_str), WRITE_BATCH], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(error)?
             };
             if keys.is_empty() {
                 return Ok(true);
@@ -608,7 +761,7 @@ impl SemanticIndex {
             if cancel() {
                 return Ok(false);
             }
-            match self.col.delete(&keys.iter().map(String::as_str).collect::<Vec<_>>()) {
+            match self.collection().delete(&keys.iter().map(String::as_str).collect::<Vec<_>>()) {
                 Ok(result) => {
                     if let Some(bad) =
                         result.results.iter().find(|r| !r.success && r.code != zvec_rust::ErrorCode::NotFound)
@@ -624,7 +777,7 @@ impl SemanticIndex {
             if cancel() {
                 return Ok(false);
             }
-            self.col.flush().map_err(error)?;
+            self.collection().flush().map_err(error)?;
             if cancel() {
                 return Ok(false);
             }
@@ -636,7 +789,7 @@ impl SemanticIndex {
         }
     }
 
-    fn read_note(&self, path: &VaultPath) -> Result<Option<Vec<u8>>, String> {
+    fn read_note(&self, path: &WorkspacePath) -> Result<Option<Vec<u8>>, String> {
         match self.read_note_bounded(path, &mut (MAX_NOTE_BYTES + 1), &|| false)? {
             NoteRead::Bytes(bytes) => Ok(Some(bytes)),
             NoteRead::Missing => Ok(None),
@@ -646,7 +799,7 @@ impl SemanticIndex {
 
     fn read_note_bounded(
         &self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         remaining: &mut usize,
         cancel: &impl Fn() -> bool,
     ) -> Result<NoteRead, String> {
@@ -660,7 +813,7 @@ impl SemanticIndex {
             return Ok(NoteRead::Missing);
         }
         let check = || -> Result<Option<fs::Metadata>, String> {
-            let mut disk = self.vault.root().to_owned();
+            let mut disk = self.workspace.root().to_owned();
             let mut last = None;
             for part in path.as_str().split('/') {
                 disk.push(part);
@@ -688,7 +841,7 @@ impl SemanticIndex {
         if before.len() > *remaining as u64 {
             return Ok(NoteRead::BudgetExhausted);
         }
-        let mut file = match fs::File::open(path.to_fs(self.vault.root())) {
+        let mut file = match fs::File::open(path.to_fs(self.workspace.root())) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NoteRead::Missing),
             Err(e) => return Err(format!("{path}: {e}")),
@@ -721,6 +874,16 @@ impl SemanticIndex {
             return Err(format!("{path}: changed while reading; retry later"));
         }
         Ok(NoteRead::Bytes(bytes))
+    }
+}
+
+impl Drop for SemanticIndex {
+    fn drop(&mut self) {
+        // A writable collection may flush as it closes. Keep the copy gate until it is closed.
+        if let Some(writer) = &self.writer {
+            let _write = lock_writer(&writer.snapshot_gate).ok();
+            drop(self.col.take());
+        }
     }
 }
 
@@ -791,7 +954,7 @@ fn budget_end(text: &str, max_chars: usize, max_units: usize) -> usize {
 /// first FTS occurrence, whose display body/title also win over semantic snippets.
 pub fn fuse_results(fts: &[SearchHit], semantic: &[SearchHit], limit: usize) -> Vec<SearchHit> {
     let mut merged: Vec<SearchHit> = Vec::new();
-    let mut positions: HashMap<(VaultPath, u32), usize> = HashMap::new();
+    let mut positions: HashMap<(WorkspacePath, u32), usize> = HashMap::new();
     for route in [fts, semantic] {
         let mut seen = HashSet::new();
         for (rank, hit) in route.iter().enumerate() {
@@ -818,7 +981,7 @@ pub fn fuse_results(fts: &[SearchHit], semantic: &[SearchHit], limit: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aero_core::{FtsQuery, Vault, VaultPath};
+    use aero_core::{FtsQuery, Workspace, WorkspacePath};
     use std::{fs, sync::Arc};
 
     // Count only allocations on the measured test thread, not zvec/background work.
@@ -860,10 +1023,10 @@ mod tests {
 
     #[test]
     fn oversized_metadata_is_skipped_before_vector_storage_amplifies_it() {
-        let (_dir, vault, mut index) = setup();
-        let path = VaultPath::new("oversized-title.md").unwrap();
+        let (_dir, workspace, mut index) = setup();
+        let path = WorkspacePath::new("oversized-title.md").unwrap();
         fs::write(
-            path.to_fs(vault.root()),
+            path.to_fs(workspace.root()),
             format!("---\ntitle: {}\n---\n\nbody\n", "T".repeat(1024 * 1024)),
         )
         .unwrap();
@@ -873,13 +1036,13 @@ mod tests {
 
     #[test]
     fn preparation_streams_bodies_without_multiplying_large_metadata() {
-        let (_dir, vault, mut index) = setup();
-        let path = VaultPath::new("large-title.md").unwrap();
+        let (_dir, workspace, mut index) = setup();
+        let path = WorkspacePath::new("large-title.md").unwrap();
         let title = "T".repeat(8 * 1024);
         let metadata = format!("---\ntitle: {title}\ntags: [rust, '{}']\n---\n\n", "tag".repeat(1024));
-        fs::write(path.to_fs(vault.root()), format!("{metadata}body\n\n")).unwrap();
+        fs::write(path.to_fs(workspace.root()), format!("{metadata}body\n\n")).unwrap();
         let (_, one) = measured(|| index.prepare_note(&path).unwrap().unwrap());
-        fs::write(path.to_fs(vault.root()), format!("{metadata}{}", "body\n\n".repeat(64))).unwrap();
+        fs::write(path.to_fs(workspace.root()), format!("{metadata}{}", "body\n\n".repeat(64))).unwrap();
         let (plan, many) = measured(|| index.prepare_note(&path).unwrap().unwrap());
         assert_eq!(plan.chunks.len(), 64);
         assert!(many.saturating_sub(one) < 4 * 1024 * 1024, "one={one}, many={many}");
@@ -893,13 +1056,13 @@ mod tests {
 
     #[test]
     fn preparation_keeps_alias_only_behavior_and_core_ord_alignment() {
-        let (_dir, vault, mut index) = setup();
-        let path = VaultPath::new("alias.md").unwrap();
+        let (_dir, workspace, mut index) = setup();
+        let path = WorkspacePath::new("alias.md").unwrap();
         let metadata = "---\naliases: [Alias]\ntitle: Display\n---\n\n";
-        fs::write(path.to_fs(vault.root()), metadata).unwrap();
+        fs::write(path.to_fs(workspace.root()), metadata).unwrap();
         assert!(index.prepare_note(&path).unwrap().unwrap().chunks.is_empty());
         let text = format!("{metadata}<!-- hidden -->\n\nfirst<script>\n\nhidden\n\n</script>\n\nlast\n");
-        fs::write(path.to_fs(vault.root()), &text).unwrap();
+        fs::write(path.to_fs(workspace.root()), &text).unwrap();
         let plan = index.prepare_note(&path).unwrap().unwrap();
         let doc = Document::from_text(&text);
         let blocks = aero_core::index::blocks_for_note(&doc, "alias", "alias.md", "Display");
@@ -910,17 +1073,17 @@ mod tests {
         }
     }
 
-    fn setup() -> (tempfile::TempDir, Arc<Vault>, SemanticIndex) {
+    fn setup() -> (tempfile::TempDir, Arc<Workspace>, SemanticIndex) {
         let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("vault")).unwrap();
-        let vault = Arc::new(Vault::open(dir.path().join("vault")).unwrap());
-        let index = SemanticIndex::open(vault.clone(), &dir.path().join("data"), "test-model").unwrap();
-        (dir, vault, index)
+        fs::create_dir(dir.path().join("workspace")).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path().join("workspace")).unwrap());
+        let index = SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "test-model").unwrap();
+        (dir, workspace, index)
     }
 
     fn put(index: &mut SemanticIndex, path: &str, text: &str, axis: usize) -> SemanticPlan {
-        let path = VaultPath::new(path).unwrap();
-        fs::write(path.to_fs(index.vault.root()), text).unwrap();
+        let path = WorkspacePath::new(path).unwrap();
+        fs::write(path.to_fs(index.workspace.root()), text).unwrap();
         let plan = index.prepare_note(&path).unwrap().unwrap();
         assert!(index.commit_note(&plan, &vec![unit(axis); plan.chunks.len()]).unwrap());
         plan
@@ -930,7 +1093,7 @@ mod tests {
     fn prepare_commit_reopen_update_remove() {
         fn assert_send<T: Send>() {}
         assert_send::<SemanticIndex>();
-        let (dir, vault, mut index) = setup();
+        let (dir, workspace, mut index) = setup();
         let plan = put(&mut index, "a.md", "---\ntitle: Real title\n---\n\nfirst body\n\nsecond body\n", 0);
         assert_eq!(index.stats(), (1, 2));
         assert!(index.prepare_note(&plan.path).unwrap().is_none());
@@ -941,50 +1104,50 @@ mod tests {
         assert!(hits.iter().all(|h| h.score > 0.99));
         index.flush().unwrap();
         drop(index);
-        let mut index = SemanticIndex::open(vault, &dir.path().join("data"), "test-model").unwrap();
+        let mut index = SemanticIndex::open(workspace, &dir.path().join("data"), "test-model").unwrap();
         assert_eq!(index.stats(), (1, 2));
         assert!(index.prepare_note(&plan.path).unwrap().is_none());
         put(&mut index, "a.md", "replacement\n", 1);
         assert_eq!(index.stats(), (1, 1));
         assert_eq!(index.search(&unit(1), &FtsQuery::new("x")).unwrap()[0].body, "replacement");
-        assert_eq!(index.col.stats().unwrap().doc_count, 1);
-        fs::remove_file(plan.path.to_fs(index.vault.root())).unwrap();
+        assert_eq!(index.collection().stats().unwrap().doc_count, 1);
+        fs::remove_file(plan.path.to_fs(index.workspace.root())).unwrap();
         assert!(index.search(&unit(1), &FtsQuery::new("x")).unwrap().is_empty());
         assert!(index.prepare_note(&plan.path).unwrap().is_none());
         index.remove_note(&plan.path).unwrap();
         assert_eq!(index.stats(), (0, 0));
-        assert_eq!(index.col.stats().unwrap().doc_count, 0);
+        assert_eq!(index.collection().stats().unwrap().doc_count, 0);
     }
 
     #[test]
     fn rejects_stale_and_invalid_embeddings_without_publishing() {
-        let (_dir, _vault, mut index) = setup();
-        let path = VaultPath::new("a.md").unwrap();
-        fs::write(path.to_fs(index.vault.root()), "original").unwrap();
+        let (_dir, _workspace, mut index) = setup();
+        let path = WorkspacePath::new("a.md").unwrap();
+        fs::write(path.to_fs(index.workspace.root()), "original").unwrap();
         let plan = index.prepare_note(&path).unwrap().unwrap();
         assert!(index.commit_note(&plan, &[]).is_err());
         assert!(index.commit_note(&plan, &[vec![1.0; 3]]).is_err());
         assert!(index.commit_note(&plan, &[vec![f32::NAN; SEMANTIC_DIMENSION]]).is_err());
         assert!(index.commit_note(&plan, &[vec![f32::INFINITY; SEMANTIC_DIMENSION]]).is_err());
-        fs::write(path.to_fs(index.vault.root()), "changed!").unwrap();
+        fs::write(path.to_fs(index.workspace.root()), "changed!").unwrap();
         assert!(!index.commit_note(&plan, &[unit(0)]).unwrap());
         assert_eq!(index.stats(), (0, 0));
         put(&mut index, "a.md", "committed", 0);
-        fs::write(path.to_fs(index.vault.root()), "new disk!").unwrap();
+        fs::write(path.to_fs(index.workspace.root()), "new disk!").unwrap();
         assert!(index.search(&unit(0), &FtsQuery::new("x")).unwrap().is_empty());
         assert!(index.prepare_note(&path).unwrap().is_some());
     }
 
     #[test]
     fn chunks_preserve_tail_utf8_plain_text_and_block_ord() {
-        let (_dir, _vault, mut index) = setup();
+        let (_dir, _workspace, mut index) = setup();
         let text = format!(
             "---\ntitle: {}\n---\n\n# Heading\n\n> **bold** [label](https://example.com)\n\n{}TAIL中文\n",
             "题".repeat(300),
             "中文🌲 English words ".repeat(500)
         );
-        let path = VaultPath::new("a.md").unwrap();
-        fs::write(path.to_fs(index.vault.root()), &text).unwrap();
+        let path = WorkspacePath::new("a.md").unwrap();
+        fs::write(path.to_fs(index.workspace.root()), &text).unwrap();
         let plan = index.prepare_note(&path).unwrap().unwrap();
         assert!(plan.chunks.len() > 10);
         assert!(plan.chunks.len() < 100);
@@ -1006,8 +1169,8 @@ mod tests {
 
     #[test]
     fn tags_and_path_filter_before_limit_with_cosine_order() {
-        let (_dir, _vault, mut index) = setup();
-        assert!(index.col.schema().unwrap().has_index("path"));
+        let (_dir, _workspace, mut index) = setup();
+        assert!(index.collection().schema().unwrap().has_index("path"));
         for i in 0..70 {
             put(&mut index, &format!("d{i}.md"), "---\ntags: [rust/cli, hidden/child]\n---\ndistractor", 0);
         }
@@ -1040,8 +1203,8 @@ mod tests {
     // I/O without allocating/parsing thousands of large documents in the regression.
     fn put_large(index: &mut SemanticIndex, name: &str, chunks: usize, axis: usize) {
         let bytes = vec![b' '; MAX_NOTE_BYTES];
-        let path = VaultPath::new(name).unwrap();
-        fs::write(path.to_fs(index.vault.root()), &bytes).unwrap();
+        let path = WorkspacePath::new(name).unwrap();
+        fs::write(path.to_fs(index.workspace.root()), &bytes).unwrap();
         let chunk = SemanticChunk {
             text: "body".into(),
             body: "body".into(),
@@ -1055,9 +1218,9 @@ mod tests {
 
     #[test]
     fn bounded_reads_stop_mid_file_and_charge_invalid_reads() {
-        let (_dir, vault, index) = setup();
-        let path = VaultPath::new("large.md").unwrap();
-        let disk = path.to_fs(vault.root());
+        let (_dir, workspace, index) = setup();
+        let path = WorkspacePath::new("large.md").unwrap();
+        let disk = path.to_fs(workspace.root());
         fs::write(&disk, vec![b'a'; MAX_NOTE_BYTES]).unwrap();
         let mut remaining = MAX_SEARCH_BYTES;
         let calls = std::cell::Cell::new(0);
@@ -1091,7 +1254,7 @@ mod tests {
 
     #[test]
     fn search_caps_total_file_validation_bytes() {
-        let (_dir, _vault, mut index) = setup();
+        let (_dir, _workspace, mut index) = setup();
         for i in 0..20 {
             put_large(&mut index, &format!("large-{i}.md"), 1, 0);
         }
@@ -1104,7 +1267,7 @@ mod tests {
 
     #[test]
     fn search_reuses_validation_across_chunks_and_overfetch_and_can_cancel() {
-        let (_dir, _vault, mut index) = setup();
+        let (_dir, _workspace, mut index) = setup();
         put_large(&mut index, "many-windows.md", 200, 0);
         put_large(&mut index, "other.md", 1, 1);
         let mut query = FtsQuery::new("meaning");
@@ -1122,21 +1285,21 @@ mod tests {
 
     #[test]
     fn live_snapshot_rejects_and_evicts_dynamically_ignored_notes() {
-        let (_dir, vault, mut index) = setup();
-        fs::create_dir(vault.root().join("drafts")).unwrap();
+        let (_dir, workspace, mut index) = setup();
+        fs::create_dir(workspace.root().join("drafts")).unwrap();
         let old = put(&mut index, "drafts/secret.md", &paragraphs("secret"), 0);
         put(&mut index, "public.md", "public", 1);
-        index.set_live_paths(vault.notes().unwrap().into_iter().collect());
+        index.set_live_paths(workspace.notes().unwrap().into_iter().collect());
         let mut query = FtsQuery::new("meaning");
         query.note_id = Some(old.path.to_string());
         assert!(!index.search(&unit(0), &query).unwrap().is_empty());
-        fs::write(old.path.to_fs(vault.root()), "updated secret").unwrap();
+        fs::write(old.path.to_fs(workspace.root()), "updated secret").unwrap();
         let pending = index.prepare_note(&old.path).unwrap().unwrap();
-        fs::write(vault.root().join(".aero/ignore"), "drafts/\n").unwrap();
+        fs::write(workspace.root().join(".aero/ignore"), "drafts/\n").unwrap();
         // The worker already rescans via this ignore-aware core API. Pass its result
-        // once, never enumerate the vault from a candidate validation/query.
-        let live = vault.notes().unwrap();
-        assert_eq!(live, [VaultPath::new("public.md").unwrap()]);
+        // once, never enumerate the workspace from a candidate validation/query.
+        let live = workspace.notes().unwrap();
+        assert_eq!(live, [WorkspacePath::new("public.md").unwrap()]);
         index.set_live_paths(live.into_iter().collect());
         assert!(index.read_note(&old.path).unwrap().is_none());
         assert!(index.search(&unit(0), &query).unwrap().is_empty());
@@ -1144,8 +1307,8 @@ mod tests {
         assert!(index.prepare_note_interruptible(&old.path, || false).unwrap().is_none());
         assert_eq!(index.stats(), (1, 1));
         assert_eq!(journal_count(&index), 1);
-        fs::write(vault.root().join(".aero/ignore"), "").unwrap();
-        index.set_live_paths(vault.notes().unwrap().into_iter().collect());
+        fs::write(workspace.root().join(".aero/ignore"), "").unwrap();
+        index.set_live_paths(workspace.notes().unwrap().into_iter().collect());
         let plan = index.prepare_note(&old.path).unwrap().unwrap();
         assert!(index.commit_note(&plan, &[unit(0)]).unwrap());
         assert_eq!(index.search(&unit(0), &query).unwrap().len(), 1);
@@ -1153,36 +1316,75 @@ mod tests {
 
     #[test]
     fn refuses_unsafe_paths_and_oversized_files() {
-        let (_dir, vault, mut index) = setup();
+        let (_dir, workspace, mut index) = setup();
         for name in [".hidden.md", "file.txt", "a.assets/n.md", ".dir/n.md"] {
-            assert!(index.prepare_note(&VaultPath::new(name).unwrap()).is_err());
+            assert!(index.prepare_note(&WorkspacePath::new(name).unwrap()).is_err());
         }
-        let path = VaultPath::new("large.md").unwrap();
-        fs::write(path.to_fs(vault.root()), vec![b'a'; MAX_NOTE_BYTES + 1]).unwrap();
+        let path = WorkspacePath::new("large.md").unwrap();
+        fs::write(path.to_fs(workspace.root()), vec![b'a'; MAX_NOTE_BYTES + 1]).unwrap();
         assert!(index.prepare_note(&path).unwrap_err().contains("2 MiB"));
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(vault.root().join("large.md"), vault.root().join("link.md")).unwrap();
-            assert!(index.prepare_note(&VaultPath::new("link.md").unwrap()).is_err());
-            std::os::unix::fs::symlink(vault.root(), vault.root().join("linked")).unwrap();
-            assert!(index.prepare_note(&VaultPath::new("linked/large.md").unwrap()).is_err());
+            std::os::unix::fs::symlink(workspace.root().join("large.md"), workspace.root().join("link.md"))
+                .unwrap();
+            assert!(index.prepare_note(&WorkspacePath::new("link.md").unwrap()).is_err());
+            std::os::unix::fs::symlink(workspace.root(), workspace.root().join("linked")).unwrap();
+            assert!(index.prepare_note(&WorkspacePath::new("linked/large.md").unwrap()).is_err());
         }
     }
 
     #[test]
     fn model_reset_and_locked_open_leave_other_caches_alone() {
-        let (dir, vault, mut index) = setup();
+        let (dir, workspace, mut index) = setup();
         put(&mut index, "a.md", "keep source", 0);
-        let sentinel = dir.path().join("data").join(vault.id()).join("fts-sentinel");
+        let sentinel = dir.path().join("data").join(workspace.id()).join("fts-sentinel");
         fs::write(&sentinel, "untouched").unwrap();
-        assert!(SemanticIndex::open(vault.clone(), &dir.path().join("data"), "different").is_err());
+        assert!(SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "different").is_err());
         assert_eq!(index.stats(), (1, 1));
         assert_eq!(index.search(&unit(0), &FtsQuery::new("x")).unwrap().len(), 1);
         drop(index);
-        let index = SemanticIndex::open(vault.clone(), &dir.path().join("data"), "different").unwrap();
+        let index = SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "different").unwrap();
         assert_eq!(index.stats(), (0, 0));
         assert_eq!(fs::read_to_string(sentinel).unwrap(), "untouched");
-        assert_eq!(fs::read_to_string(vault.root().join("a.md")).unwrap(), "keep source");
+        assert_eq!(fs::read_to_string(workspace.root().join("a.md")).unwrap(), "keep source");
+    }
+
+    #[test]
+    fn semantic_snapshot_queries_published_chunks_while_writer_is_open() {
+        let (dir, workspace, mut writer) = setup();
+        let data = dir.path().join("data");
+        let note = put(&mut writer, "note.md", "Saved passage #topic/child", 0);
+        let scratch = tempfile::tempdir().unwrap();
+        let reader = SemanticSnapshot::open(workspace.clone(), &data, "test-model", scratch.path()).unwrap();
+        assert_eq!(reader.stats(), (1, 1));
+        let mut query = FtsQuery::parse("meaning #topic");
+        query.note_id = Some(note.path.to_string());
+        let hits = reader.search(&unit(0), &query).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, note.path);
+        assert!(hits[0].body.contains("Saved passage"));
+
+        let updated = put(&mut writer, "note.md", "Updated passage #topic/child", 0);
+        assert!(reader.search(&unit(0), &query).unwrap().is_empty(), "reject stale disk fingerprints");
+        drop(reader);
+        drop(writer);
+
+        let cache = data.join(workspace.id()).join("semantic");
+        let legacy_writer = Connection::open(cache.join("metadata.sqlite")).unwrap();
+        legacy_writer.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
+        let busy_scratch = tempfile::tempdir().unwrap();
+        let busy = SemanticSnapshot::open(workspace.clone(), &data, "test-model", busy_scratch.path());
+        assert!(busy.is_err(), "the leftover gate does not authorize copying an older live writer");
+        drop(legacy_writer);
+
+        // Older caches have no snapshot lock and can still be opened when quiescent.
+        fs::remove_file(cache.join(SNAPSHOT_LOCK)).unwrap();
+        let legacy_scratch = tempfile::tempdir().unwrap();
+        let latest =
+            SemanticSnapshot::open(workspace.clone(), &data, "test-model", legacy_scratch.path()).unwrap();
+        assert_eq!(latest.search(&unit(0), &query).unwrap()[0].path, updated.path);
+        let bad_scratch = tempfile::tempdir().unwrap();
+        assert!(SemanticSnapshot::open(workspace, &data, "wrong-model", bad_scratch.path()).is_err());
     }
 
     fn paragraphs(prefix: &str) -> String {
@@ -1202,16 +1404,16 @@ mod tests {
 
     #[test]
     fn interruptible_commit_checks_pause_before_writes_and_validates_vectors() {
-        let (_dir, vault, mut index) = setup();
-        let path = VaultPath::new("a.md").unwrap();
-        fs::write(path.to_fs(vault.root()), paragraphs("new")).unwrap();
+        let (_dir, workspace, mut index) = setup();
+        let path = WorkspacePath::new("a.md").unwrap();
+        fs::write(path.to_fs(workspace.root()), paragraphs("new")).unwrap();
         let plan = index.prepare_note(&path).unwrap().unwrap();
         assert_eq!(plan.chunks.len(), 200);
         let vectors = vec![unit(0); plan.chunks.len()];
         let calls = std::cell::Cell::new(0);
         assert!(!index.commit_note_interruptible(&plan, &vectors, cancel_on(&calls, 1)).unwrap());
         assert_eq!(calls.get(), 1);
-        assert_eq!(index.col.stats().unwrap().doc_count, 0);
+        assert_eq!(index.collection().stats().unwrap().doc_count, 0);
         assert_eq!(journal_count(&index), 0);
         assert_eq!(index.stats(), (0, 0));
         assert!(index.prepare_note(&path).unwrap().is_some());
@@ -1225,7 +1427,7 @@ mod tests {
             invalid_vectors[199] = invalid;
             assert!(index.commit_note_interruptible(&plan, &invalid_vectors, || false).is_err());
         }
-        assert_eq!(index.col.stats().unwrap().doc_count, 0);
+        assert_eq!(index.collection().stats().unwrap().doc_count, 0);
         assert_eq!(journal_count(&index), 0);
     }
 
@@ -1243,11 +1445,11 @@ mod tests {
             (14, 200, 200),
             (15, 200, 200),
         ] {
-            let (_dir, vault, mut index) = setup();
+            let (_dir, workspace, mut index) = setup();
             let old_text = paragraphs("old");
             let old = put(&mut index, "a.md", &old_text, 0);
             let new_text = paragraphs("new");
-            fs::write(old.path.to_fs(vault.root()), &new_text).unwrap();
+            fs::write(old.path.to_fs(workspace.root()), &new_text).unwrap();
             let plan = index.prepare_note(&old.path).unwrap().unwrap();
             assert_eq!(plan.chunks.len(), 200);
             let vectors = vec![unit(1); plan.chunks.len()];
@@ -1258,7 +1460,7 @@ mod tests {
             );
             assert_eq!(calls.get(), at);
             assert_eq!(journal_count(&index), 200 + pending_keys, "{at}");
-            assert_eq!(index.col.stats().unwrap().doc_count, 200 + pending_vectors, "{at}");
+            assert_eq!(index.collection().stats().unwrap().doc_count, 200 + pending_vectors, "{at}");
             assert_eq!(index.stats(), (1, 200));
             assert_eq!(index.note_state(&plan.path).unwrap(), Some((version(old.fingerprint), 200)));
             assert!(index.prepare_note(&plan.path).unwrap().is_some());
@@ -1267,14 +1469,14 @@ mod tests {
             assert!(index.search(&unit(1), &query).unwrap().is_empty());
             // A changed disk file is intentionally suppressed; restoring it proves the
             // original committed vectors are intact, and pending vectors cannot leak.
-            fs::write(old.path.to_fs(vault.root()), &old_text).unwrap();
+            fs::write(old.path.to_fs(workspace.root()), &old_text).unwrap();
             let hits = index.search(&unit(0), &query).unwrap();
             assert_eq!(hits.len(), 200, "{at}");
             assert!(hits.iter().all(|h| h.body.starts_with("old paragraph")));
-            fs::write(old.path.to_fs(vault.root()), &new_text).unwrap();
+            fs::write(old.path.to_fs(workspace.root()), &new_text).unwrap();
             assert!(index.commit_note_interruptible(&plan, &vectors, || false).unwrap());
             assert_eq!(index.stats(), (1, 200));
-            assert_eq!(index.col.stats().unwrap().doc_count, 200);
+            assert_eq!(index.collection().stats().unwrap().doc_count, 200);
             assert_eq!(journal_count(&index), 200);
             let hits = index.search(&unit(1), &query).unwrap();
             assert_eq!(hits.len(), 200, "{at}");
@@ -1284,35 +1486,36 @@ mod tests {
 
     #[test]
     fn interruptible_commit_recovers_journal_on_reopen_and_rejects_stale_retry() {
-        let (dir, vault, mut index) = setup();
+        let (dir, workspace, mut index) = setup();
         let old = put(&mut index, "a.md", "old body", 0);
-        fs::write(old.path.to_fs(vault.root()), paragraphs("new")).unwrap();
+        fs::write(old.path.to_fs(workspace.root()), paragraphs("new")).unwrap();
         let plan = index.prepare_note(&old.path).unwrap().unwrap();
         let vectors = vec![unit(1); plan.chunks.len()];
         let calls = std::cell::Cell::new(0);
         assert!(!index.commit_note_interruptible(&plan, &vectors, cancel_on(&calls, 11)).unwrap());
-        assert_eq!(index.col.stats().unwrap().doc_count, 65);
+        assert_eq!(index.collection().stats().unwrap().doc_count, 65);
         drop(index);
-        let mut index = SemanticIndex::open(vault.clone(), &dir.path().join("data"), "test-model").unwrap();
-        assert_eq!(index.col.stats().unwrap().doc_count, 1);
+        let mut index =
+            SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "test-model").unwrap();
+        assert_eq!(index.collection().stats().unwrap().doc_count, 1);
         assert_eq!(journal_count(&index), 1);
         assert!(index.prepare_note(&plan.path).unwrap().is_some());
         assert!(index.commit_note_interruptible(&plan, &vectors, || false).unwrap());
-        assert_eq!(index.col.stats().unwrap().doc_count, 200);
+        assert_eq!(index.collection().stats().unwrap().doc_count, 200);
         let winner = put(&mut index, "a.md", "externally changed body", 2);
         assert!(!index.commit_note_interruptible(&plan, &vectors, || false).unwrap());
         assert_eq!(index.note_state(&plan.path).unwrap(), Some((version(winner.fingerprint), 1)));
         assert_eq!(index.stats(), (1, 1));
-        assert_eq!(index.col.stats().unwrap().doc_count, 1);
+        assert_eq!(index.collection().stats().unwrap().doc_count, 1);
         assert_eq!(index.search(&unit(2), &FtsQuery::new("x")).unwrap()[0].body, "externally changed body");
     }
 
     #[test]
     fn interruptible_commit_rechecks_external_edits_before_publication() {
         for edit_at in [11, 15] {
-            let (_dir, vault, mut index) = setup();
+            let (_dir, workspace, mut index) = setup();
             let old = put(&mut index, "a.md", "old body", 0);
-            let disk = old.path.to_fs(vault.root());
+            let disk = old.path.to_fs(workspace.root());
             fs::write(&disk, paragraphs("new")).unwrap();
             let plan = index.prepare_note(&old.path).unwrap().unwrap();
             let vectors = vec![unit(1); plan.chunks.len()];
@@ -1343,9 +1546,9 @@ mod tests {
         // Cleanup checks before selecting/deleting a batch, flushing deletes, and
         // deleting journal entries; interruption must never undo publication.
         for (at, obsolete_keys) in [(16, 200), (17, 200), (18, 200), (19, 200), (20, 136)] {
-            let (_dir, vault, mut index) = setup();
+            let (_dir, workspace, mut index) = setup();
             let old = put(&mut index, "a.md", &paragraphs("old"), 0);
-            fs::write(old.path.to_fs(vault.root()), paragraphs("new")).unwrap();
+            fs::write(old.path.to_fs(workspace.root()), paragraphs("new")).unwrap();
             let plan = index.prepare_note(&old.path).unwrap().unwrap();
             let vectors = vec![unit(1); plan.chunks.len()];
             let calls = std::cell::Cell::new(0);
@@ -1360,15 +1563,15 @@ mod tests {
             assert!(hits.iter().all(|h| h.body.starts_with("new paragraph")));
             assert!(index.commit_note_interruptible(&plan, &vectors, || false).unwrap());
             assert_eq!(journal_count(&index), 200);
-            assert_eq!(index.col.stats().unwrap().doc_count, 200);
+            assert_eq!(index.collection().stats().unwrap().doc_count, 200);
         }
     }
 
     #[test]
     fn recovery_can_pause_without_losing_durable_journal_and_retry() {
-        let (dir, vault, mut index) = setup();
+        let (dir, workspace, mut index) = setup();
         let old = put(&mut index, "a.md", "old", 0);
-        fs::write(old.path.to_fs(vault.root()), paragraphs("new")).unwrap();
+        fs::write(old.path.to_fs(workspace.root()), paragraphs("new")).unwrap();
         let plan = index.prepare_note(&old.path).unwrap().unwrap();
         let calls = std::cell::Cell::new(0);
         assert!(!index.commit_note_interruptible(&plan, &vec![unit(1); 200], cancel_on(&calls, 11)).unwrap());
@@ -1376,9 +1579,9 @@ mod tests {
         drop(index);
         // Cancel once recovery reaches its first batch. Opening/closing must not
         // silently finish the remaining journal with a never-cancel callback.
-        let db_path = dir.path().join("data").join(vault.id()).join("semantic/metadata.sqlite");
+        let db_path = dir.path().join("data").join(workspace.id()).join("semantic/metadata.sqlite");
         let deferred = SemanticIndex::open_interruptible(
-            vault.clone(),
+            workspace.clone(),
             &dir.path().join("data"),
             "test-model",
             false,
@@ -1390,7 +1593,7 @@ mod tests {
         drop(deferred);
         let calls = std::cell::Cell::new(0);
         let paused = SemanticIndex::open_interruptible(
-            vault.clone(),
+            workspace.clone(),
             &dir.path().join("data"),
             "test-model",
             true,
@@ -1405,10 +1608,15 @@ mod tests {
         let pending: usize = db.query_row("SELECT count(*) FROM vector_keys", [], |r| r.get(0)).unwrap();
         assert!(pending > 1);
         drop(db);
-        let mut index =
-            SemanticIndex::open_interruptible(vault, &dir.path().join("data"), "test-model", true, || false)
-                .unwrap()
-                .unwrap();
+        let mut index = SemanticIndex::open_interruptible(
+            workspace,
+            &dir.path().join("data"),
+            "test-model",
+            true,
+            || false,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(journal_count(&index), 1);
         assert_eq!(index.stats(), (1, 1));
         assert!(index.commit_note(&plan, &vec![unit(1); 200]).unwrap());
@@ -1418,7 +1626,7 @@ mod tests {
     #[test]
     fn remove_and_flush_can_pause_at_every_cleanup_boundary() {
         for at in 1..=6 {
-            let (_dir, _vault, mut index) = setup();
+            let (_dir, _workspace, mut index) = setup();
             let plan = put(&mut index, "a.md", &paragraphs("body"), 0);
             let calls = std::cell::Cell::new(0);
             let removed = index.remove_note_interruptible(&plan.path, cancel_on(&calls, at)).unwrap();
@@ -1430,14 +1638,14 @@ mod tests {
             assert!(index.remove_note_interruptible(&plan.path, || false).unwrap());
             assert!(index.flush_interruptible(|| false).unwrap());
             assert_eq!(journal_count(&index), 0);
-            assert_eq!(index.col.stats().unwrap().doc_count, 0);
+            assert_eq!(index.collection().stats().unwrap().doc_count, 0);
         }
     }
 
     #[test]
     fn flush_can_defer_each_cleanup_boundary_then_reopen() {
         for at in 1..=6 {
-            let (dir, vault, mut index) = setup();
+            let (dir, workspace, mut index) = setup();
             let plan = put(&mut index, "a.md", &paragraphs("body"), 0);
             let calls = std::cell::Cell::new(0);
             assert!(index.remove_note_interruptible(&plan.path, cancel_on(&calls, 2)).unwrap());
@@ -1447,17 +1655,17 @@ mod tests {
             assert_eq!(journal_count(&index), if at <= 4 { 200 } else { 136 });
             assert_eq!(index.stats(), (0, 0));
             drop(index);
-            let index = SemanticIndex::open(vault, &dir.path().join("data"), "test-model").unwrap();
+            let index = SemanticIndex::open(workspace, &dir.path().join("data"), "test-model").unwrap();
             assert_eq!(journal_count(&index), 0);
-            assert_eq!(index.col.stats().unwrap().doc_count, 0);
+            assert_eq!(index.collection().stats().unwrap().doc_count, 0);
         }
     }
 
     #[test]
     fn prepare_removal_and_streaming_respect_cancellation() {
-        let (_dir, vault, mut index) = setup();
+        let (_dir, workspace, mut index) = setup();
         let plan = put(&mut index, "a.md", &paragraphs("body"), 0);
-        fs::remove_file(plan.path.to_fs(vault.root())).unwrap();
+        fs::remove_file(plan.path.to_fs(workspace.root())).unwrap();
         assert!(index.prepare_note_interruptible(&plan.path, || true).unwrap().is_none());
         assert_eq!(index.stats(), (1, 200));
         // Cancel the cleanup after unpublishing the missing file.
@@ -1466,7 +1674,7 @@ mod tests {
         assert!(journal_count(&index) > 0);
         assert!(index.flush_interruptible(|| false).unwrap());
         assert_eq!(journal_count(&index), 0);
-        fs::write(plan.path.to_fs(vault.root()), paragraphs("new")).unwrap();
+        fs::write(plan.path.to_fs(workspace.root()), paragraphs("new")).unwrap();
         let calls = std::cell::Cell::new(0);
         assert!(index.prepare_note_interruptible(&plan.path, cancel_on(&calls, 12)).unwrap().is_none());
         assert_eq!(calls.get(), 12);
@@ -1478,9 +1686,9 @@ mod tests {
 
     #[test]
     fn failed_metadata_publication_hides_vectors_and_can_retry_after_reopen() {
-        let (dir, vault, mut index) = setup();
+        let (dir, workspace, mut index) = setup();
         let old = put(&mut index, "a.md", "old body", 0);
-        fs::write(old.path.to_fs(vault.root()), "new body").unwrap();
+        fs::write(old.path.to_fs(workspace.root()), "new body").unwrap();
         let plan = index.prepare_note(&old.path).unwrap().unwrap();
         index
             .db
@@ -1491,31 +1699,31 @@ mod tests {
             .unwrap();
         assert!(index.commit_note(&plan, &[unit(1)]).unwrap_err().contains("test publication failure"));
         assert_eq!(index.stats(), (1, 1));
-        assert_eq!(index.col.stats().unwrap().doc_count, 2);
+        assert_eq!(index.collection().stats().unwrap().doc_count, 2);
         assert!(index.search(&unit(1), &FtsQuery::new("x")).unwrap().is_empty());
         assert!(index.prepare_note(&old.path).unwrap().is_some());
         index.db.execute_batch("DROP TRIGGER fail_publish;").unwrap();
         drop(index);
-        let mut index = SemanticIndex::open(vault, &dir.path().join("data"), "test-model").unwrap();
-        assert_eq!(index.col.stats().unwrap().doc_count, 1);
+        let mut index = SemanticIndex::open(workspace, &dir.path().join("data"), "test-model").unwrap();
+        assert_eq!(index.collection().stats().unwrap().doc_count, 1);
         assert!(index.commit_note(&plan, &[unit(1)]).unwrap());
-        assert_eq!(index.col.stats().unwrap().doc_count, 1);
+        assert_eq!(index.collection().stats().unwrap().doc_count, 1);
         assert_eq!(index.search(&unit(1), &FtsQuery::new("x")).unwrap()[0].body, "new body");
     }
 
     #[test]
     fn batched_upsert_failure_is_unpublished_and_retry_cleans_all_keys() {
-        let (_dir, vault, mut index) = setup();
-        let path = VaultPath::new("雪 '引用'.md").unwrap();
+        let (_dir, workspace, mut index) = setup();
+        let path = WorkspacePath::new("雪 '引用'.md").unwrap();
         let text = "paragraph body\n\n".repeat(130);
-        fs::write(path.to_fs(vault.root()), &text).unwrap();
+        fs::write(path.to_fs(workspace.root()), &text).unwrap();
         let mut plan = index.prepare_note(&path).unwrap().unwrap();
         assert_eq!(plan.chunks.len(), 130);
         let vectors = vec![unit(0); plan.chunks.len()];
         let body = plan.chunks[64].body.clone();
         plan.chunks[64].body = "invalid\0C string".into();
         assert!(index.commit_note(&plan, &vectors).is_err());
-        assert_eq!(index.col.stats().unwrap().doc_count, 64);
+        assert_eq!(index.collection().stats().unwrap().doc_count, 64);
         assert_eq!(index.stats(), (0, 0));
         assert!(index.search(&unit(0), &FtsQuery::new("x")).unwrap().is_empty());
         plan.chunks[64].body = body;
@@ -1525,16 +1733,16 @@ mod tests {
         q.note_id = Some(path.to_string());
         assert!(!index.search(&unit(0), &q).unwrap().is_empty());
         index.remove_note(&path).unwrap();
-        assert_eq!(index.col.stats().unwrap().doc_count, 0);
-        assert_eq!(fs::read_to_string(path.to_fs(vault.root())).unwrap(), text);
+        assert_eq!(index.collection().stats().unwrap().doc_count, 0);
+        assert_eq!(fs::read_to_string(path.to_fs(workspace.root())).unwrap(), text);
     }
 
     #[test]
     fn maximum_size_note_has_bounded_windows_and_reaches_the_tail() {
-        let (_dir, vault, mut index) = setup();
-        let path = VaultPath::new("large.md").unwrap();
+        let (_dir, workspace, mut index) = setup();
+        let path = WorkspacePath::new("large.md").unwrap();
         let text = format!("{}TAIL", "word ".repeat((MAX_NOTE_BYTES - 4) / 5));
-        fs::write(path.to_fs(vault.root()), text).unwrap();
+        fs::write(path.to_fs(workspace.root()), text).unwrap();
         let plan = index.prepare_note(&path).unwrap().unwrap();
         assert!((1000..=MAX_CHUNKS).contains(&plan.chunks.len()));
         assert!(plan.chunks.last().unwrap().body.ends_with("TAIL"));
@@ -1544,23 +1752,23 @@ mod tests {
 
     #[test]
     fn empty_notes_commit_and_engine_errors_never_delete_cache_files() {
-        let (dir, vault, mut index) = setup();
+        let (dir, workspace, mut index) = setup();
         put(&mut index, "empty.md", "", 0);
         assert_eq!(index.stats(), (1, 0));
-        assert!(index.prepare_note(&VaultPath::new("empty.md").unwrap()).unwrap().is_none());
+        assert!(index.prepare_note(&WorkspacePath::new("empty.md").unwrap()).unwrap().is_none());
         drop(index);
-        let vectors = dir.path().join("data").join(vault.id()).join("semantic/vectors");
+        let vectors = dir.path().join("data").join(workspace.id()).join("semantic/vectors");
         let col = Collection::open(&vectors.to_string_lossy(), None).unwrap();
-        assert!(SemanticIndex::open(vault.clone(), &dir.path().join("data"), "changed").is_err());
+        assert!(SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "changed").is_err());
         assert!(vectors.exists());
         col.close().unwrap();
-        let index = SemanticIndex::open(vault, &dir.path().join("data"), "test-model").unwrap();
+        let index = SemanticIndex::open(workspace, &dir.path().join("data"), "test-model").unwrap();
         assert_eq!(index.stats(), (1, 0));
     }
 
     fn hit(path: &str, ord: u32, body: &str) -> crate::SearchHit {
         crate::SearchHit {
-            path: VaultPath::new(path).unwrap(),
+            path: WorkspacePath::new(path).unwrap(),
             title: path.into(),
             block_ord: ord,
             body: body.into(),

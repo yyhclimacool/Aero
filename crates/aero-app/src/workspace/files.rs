@@ -1,7 +1,7 @@
 //! Ordered file operations share the editor save barrier. Native termination
 //! retains a join guard so accepted disk work cannot outlive the process.
 use super::*;
-use aero_core::VaultError;
+use aero_core::WorkspaceError;
 use aero_core::transaction::{FileChange, Transaction};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -9,18 +9,18 @@ use std::sync::mpsc;
 #[derive(Default)]
 struct Busy(std::collections::HashSet<String>);
 impl Global for Busy {}
-pub(super) fn busy(vault: &str, cx: &App) -> bool {
-    cx.try_global::<Busy>().is_some_and(|b| b.0.contains(vault))
+pub(super) fn busy(workspace: &str, cx: &App) -> bool {
+    cx.try_global::<Busy>().is_some_and(|b| b.0.contains(workspace))
 }
-fn set_busy(vault: &str, value: bool, cx: &mut App) {
+fn set_busy(workspace: &str, value: bool, cx: &mut App) {
     if !cx.has_global::<Busy>() {
         cx.set_global(Busy::default());
     }
     cx.update_global::<Busy, _>(|b, _| {
         if value {
-            b.0.insert(vault.into());
+            b.0.insert(workspace.into());
         } else {
-            b.0.remove(vault);
+            b.0.remove(workspace);
         }
     });
 }
@@ -45,36 +45,36 @@ impl Control {
 }
 
 fn commit(
-    vault: &Vault,
+    workspace: &Workspace,
     journal: &Path,
     changes: Vec<FileChange>,
     control: Option<&Control>,
 ) -> Result<(), String> {
-    commit_restoring(vault, journal, changes, control, Default::default())
+    commit_restoring(workspace, journal, changes, control, Default::default())
 }
 
 fn commit_restoring(
-    vault: &Vault,
+    workspace: &Workspace,
     journal: &Path,
     changes: Vec<FileChange>,
     control: Option<&Control>,
-    restorations: std::collections::HashMap<VaultPath, Vec<u8>>,
+    restorations: std::collections::HashMap<WorkspacePath, Vec<u8>>,
 ) -> Result<(), String> {
-    prepare_transaction(vault, journal, changes, control, restorations)?.commit(vault).map(|_| ())
+    prepare_transaction(workspace, journal, changes, control, restorations)?.commit(workspace).map(|_| ())
 }
 
 fn prepare_transaction(
-    vault: &Vault,
+    workspace: &Workspace,
     journal: &Path,
     changes: Vec<FileChange>,
     control: Option<&Control>,
-    restorations: std::collections::HashMap<VaultPath, Vec<u8>>,
+    restorations: std::collections::HashMap<WorkspacePath, Vec<u8>>,
 ) -> Result<Transaction, String> {
-    let transaction = Transaction::prepare_restoring(vault, journal, changes, restorations)?;
+    let transaction = Transaction::prepare_restoring(workspace, journal, changes, restorations)?;
     if let Some(control) = control
         && let Err(error) = control.begin_commit()
     {
-        transaction.cancel(vault)?;
+        transaction.cancel(workspace)?;
         return Err(error);
     }
     Ok(transaction)
@@ -133,10 +133,10 @@ pub(crate) enum SyncEdit {
 
 #[derive(Clone)]
 pub(crate) struct SyncReference {
-    pub source: VaultPath,
+    pub source: WorkspacePath,
     pub source_before: Vec<u8>,
     pub block: usize,
-    pub destination: VaultPath,
+    pub destination: WorkspacePath,
     pub destination_before: Vec<u8>,
     pub edit: SyncEdit,
 }
@@ -148,22 +148,22 @@ pub(crate) enum Operation {
         // Keep clipboard metadata off the stack for unrelated file operation events.
         payload: Box<aero_core::clipboard::Payload>,
         source: String,
-        destination: VaultPath,
+        destination: WorkspacePath,
         before: Vec<u8>,
         position: PastePosition,
         cut: Option<FileChange>,
         journal: PathBuf,
     },
     CreateChild {
-        parent: VaultPath,
+        parent: WorkspacePath,
         before: Vec<u8>,
         range: std::ops::Range<usize>,
         journal: PathBuf,
     },
     Reparent {
-        path: VaultPath,
-        parent: Option<VaultPath>,
-        before: Option<VaultPath>,
+        path: WorkspacePath,
+        parent: Option<WorkspacePath>,
+        before: Option<WorkspacePath>,
         journal: PathBuf,
     },
     SyncReference {
@@ -175,7 +175,12 @@ pub(crate) enum Operation {
         changes: Vec<FileChange>,
         history_changes: Option<Vec<FileChange>>,
         direction: Option<bool>,
-        open: Option<VaultPath>,
+        open: Option<WorkspacePath>,
+        journal: PathBuf,
+    },
+    ApplyMcpReview {
+        ids: Vec<String>,
+        data: PathBuf,
         journal: PathBuf,
     },
     Create {
@@ -187,18 +192,18 @@ pub(crate) enum Operation {
     Import {
         paths: Vec<PathBuf>,
         directory: String,
-        note: Option<VaultPath>,
+        note: Option<WorkspacePath>,
     },
     ImportNoteCopy {
         source: PathBuf,
         directory: String,
     },
     AttachmentRename {
-        from: VaultPath,
-        to: VaultPath,
+        from: WorkspacePath,
+        to: WorkspacePath,
     },
     Trash {
-        path: VaultPath,
+        path: WorkspacePath,
         note: bool,
     },
 }
@@ -218,6 +223,7 @@ impl Operation {
             Self::Paste { journal, .. }
             | Self::SyncReference { journal, .. }
             | Self::Transaction { journal, .. }
+            | Self::ApplyMcpReview { journal, .. }
             | Self::CreateChild { journal, .. }
             | Self::Reparent { journal, .. } => *journal = path,
             _ => {}
@@ -230,6 +236,7 @@ impl Operation {
             Self::Reparent { .. } => "document_reparent",
             Self::SyncReference { .. } => "sync_reference",
             Self::Transaction { .. } => "workspace_transaction",
+            Self::ApplyMcpReview { .. } => "mcp_review_apply",
             Self::Create { .. } => "file_create",
             Self::Import { .. } => "file_import",
             Self::ImportNoteCopy { .. } => "note_copy_import",
@@ -242,23 +249,23 @@ impl Operation {
 #[derive(Default)]
 struct Outcome {
     history: Vec<(String, Vec<FileChange>, Option<bool>)>,
-    open: Option<(VaultPath, bool)>,
+    open: Option<(WorkspacePath, bool)>,
     show_documents: bool,
-    trashed: Option<VaultPath>,
-    removed: Vec<(VaultPath, Option<VaultPath>)>,
-    touched: Vec<VaultPath>,
+    trashed: Option<WorkspacePath>,
+    removed: Vec<(WorkspacePath, Option<WorkspacePath>)>,
+    touched: Vec<WorkspacePath>,
     error: Option<String>,
 }
 
 fn insert_sync(
-    vault: &Vault,
+    workspace: &Workspace,
     request: SyncReference,
     journal: &Path,
     control: Option<&Control>,
 ) -> Result<Outcome, String> {
     use aero_core::{Document, Edit, block_refs, identity};
 
-    let (mut resolver, mut changes) = block_refs::vault_snapshot(vault)?;
+    let (mut resolver, mut changes) = block_refs::workspace_snapshot(workspace)?;
     let participant = |path, before: &[u8]| {
         changes
             .iter()
@@ -314,11 +321,11 @@ fn insert_sync(
         }
     }
     let paths: Vec<_> = changes.iter().map(|change| change.path.clone()).collect();
-    prepare_transaction(vault, journal, changes, control, Default::default())?.commit_checked(
-        vault,
+    prepare_transaction(workspace, journal, changes, control, Default::default())?.commit_checked(
+        workspace,
         || {
-            if vault.notes().map_err(|e| e.to_string())? != paths {
-                return Err("笔记库文件列表已变化，请重新选择同步来源".into());
+            if workspace.notes().map_err(|e| e.to_string())? != paths {
+                return Err("Workspace 文件列表已变化，请重新选择同步来源".into());
             }
             Ok(())
         },
@@ -338,7 +345,7 @@ impl Drop for Guard {
 pub(super) fn finish_on_shutdown(
     current: Option<Guard>,
     queued: Vec<(Operation, crate::diagnostics::Operation)>,
-    vault: Arc<Vault>,
+    workspace: Arc<Workspace>,
 ) -> Option<Guard> {
     if queued.is_empty() {
         return current;
@@ -346,7 +353,7 @@ pub(super) fn finish_on_shutdown(
     Some(Guard(Some(std::thread::spawn(move || {
         drop(current);
         for (operation, diagnostic) in queued {
-            if let Err(error) = diagnostic.scope(|| execute(&vault, operation)) {
+            if let Err(error) = diagnostic.scope(|| execute(&workspace, operation)) {
                 diagnostic.finish(crate::diagnostics::Outcome::Failed);
                 log::error!("file operation during shutdown: {error}");
             } else {
@@ -356,30 +363,31 @@ pub(super) fn finish_on_shutdown(
     }))))
 }
 
-fn collision(error: &VaultError) -> bool {
-    matches!(error, VaultError::AlreadyExists(_))
-        || matches!(error, VaultError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists)
+fn collision(error: &WorkspaceError) -> bool {
+    matches!(error, WorkspaceError::AlreadyExists(_))
+        || matches!(error, WorkspaceError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists)
 }
 
 fn create(
-    vault: &Vault,
+    workspace: &Workspace,
     directory: &str,
     base: &str,
     text: &[u8],
     unique: bool,
-) -> Result<(VaultPath, bool), String> {
+) -> Result<(WorkspacePath, bool), String> {
     for suffix in 0.. {
         let name = if suffix == 0 { format!("{base}.md") } else { format!("{base} {suffix}.md") };
-        let path = VaultPath::new(&if directory.is_empty() { name } else { format!("{directory}/{name}") })
-            .map_err(|e| e.to_string())?;
-        if vault.exists(&path) {
+        let path =
+            WorkspacePath::new(&if directory.is_empty() { name } else { format!("{directory}/{name}") })
+                .map_err(|e| e.to_string())?;
+        if workspace.exists(&path) {
             if unique {
                 continue;
             } else {
                 return Ok((path, false));
             }
         }
-        match vault.create_bytes(&path, text) {
+        match workspace.create_bytes(&path, text) {
             Ok(_) => return Ok((path, true)),
             Err(error) if collision(&error) && unique => continue,
             Err(error) if collision(&error) => return Ok((path, false)),
@@ -389,30 +397,30 @@ fn create(
     unreachable!()
 }
 
-fn execute(vault: &Vault, operation: Operation) -> Result<Outcome, String> {
-    execute_controlled(vault, operation, None)
+fn execute(workspace: &Workspace, operation: Operation) -> Result<Outcome, String> {
+    execute_controlled(workspace, operation, None)
 }
 
 fn execute_controlled(
-    vault: &Vault,
+    workspace: &Workspace,
     operation: Operation,
     control: Option<&Control>,
 ) -> Result<Outcome, String> {
-    execute_with_paste_snapshot(vault, operation, control, &HashMap::new(), || {})
+    execute_with_paste_snapshot(workspace, operation, control, &HashMap::new(), || {})
 }
 
 fn execute_with_paste_snapshot(
-    vault: &Vault,
+    workspace: &Workspace,
     operation: Operation,
     control: Option<&Control>,
-    editors: &HashMap<VaultPath, NoteSnapshot>,
+    editors: &HashMap<WorkspacePath, NoteSnapshot>,
     on_paste_snapshot: impl FnOnce(),
 ) -> Result<Outcome, String> {
     let mut outcome = Outcome::default();
     match operation {
         Operation::Paste { token, payload, source, destination, before, position, cut, journal } => {
             let moving = cut.as_ref().map(|_| token.as_str());
-            let (disk, stamp) = vault.read_bytes(&destination).map_err(|e| e.to_string())?;
+            let (disk, stamp) = workspace.read_bytes(&destination).map_err(|e| e.to_string())?;
             let expected = editors
                 .get(&destination)
                 .map_or_else(|| (disk == before).then_some(stamp.hash), |editor| Some(editor.known.hash));
@@ -422,7 +430,7 @@ fn execute_with_paste_snapshot(
             let mut doc = aero_core::Document::from_bytes(&before).map_err(|e| e.to_string())?;
             let (document, metadata) = aero_core::identity::ensure(&doc)?;
             on_paste_snapshot();
-            let (mut resolver, mut notes) = aero_core::block_refs::vault_snapshot(vault)?;
+            let (mut resolver, mut notes) = aero_core::block_refs::workspace_snapshot(workspace)?;
             let mut disk_versions = HashMap::new();
             for note in &mut notes {
                 let Some(editor) = editors.get(&note.path) else { continue };
@@ -443,7 +451,7 @@ fn execute_with_paste_snapshot(
                 note.after = Some(live);
             }
             let plan = aero_core::clipboard::Relocation::prepare_from_snapshot(
-                vault,
+                workspace,
                 &source,
                 &payload,
                 &destination,
@@ -465,7 +473,8 @@ fn execute_with_paste_snapshot(
                 doc.edit(aero_core::Edit::replace(0..doc.len(), text)).map_err(|e| e.to_string())?;
             }
             let mut changes = plan.notes;
-            let target = changes.iter_mut().find(|c| c.path == destination).ok_or("目标文档不在笔记库中")?;
+            let target =
+                changes.iter_mut().find(|c| c.path == destination).ok_or("目标文档不在 Workspace 中")?;
             // The inserted document came from the editor's earlier snapshot.
             // A newer destination read by the all-note scan cannot authorize
             // overwriting that new content with the old insertion result.
@@ -477,7 +486,8 @@ fn execute_with_paste_snapshot(
             let mut history: Vec<_> = changes.iter().filter(|c| c.before != c.after).cloned().collect();
             let mut restorations = HashMap::new();
             if let Some(cut) = cut {
-                let source = changes.iter().find(|c| c.path == cut.path).ok_or("剪切来源不在笔记库中")?;
+                let source =
+                    changes.iter().find(|c| c.path == cut.path).ok_or("剪切来源不在 Workspace 中")?;
                 if source.before != cut.after {
                     return Err("剪切来源已变化，请先撤销源文档中的后续编辑".into());
                 }
@@ -511,33 +521,33 @@ fn execute_with_paste_snapshot(
                     }
                 }
             }
-            commit_restoring(vault, &journal, changes, control, restorations)?;
+            commit_restoring(workspace, &journal, changes, control, restorations)?;
             outcome.touched = history.iter().map(|c| c.path.clone()).collect();
             outcome.history.push((token, history, None));
         }
         Operation::CreateChild { parent, before, range, journal } => {
-            let (doc, _) = vault.read(&parent).map_err(|e| e.to_string())?;
+            let (doc, _) = workspace.read(&parent).map_err(|e| e.to_string())?;
             if doc.to_bytes() != before {
                 return Err("创建位置已变化，请重新执行子文档命令".into());
             }
-            let (child, changes) = aero_core::relations::child_at(vault, &parent, &doc, range)?;
+            let (child, changes) = aero_core::relations::child_at(workspace, &parent, &doc, range)?;
             let mut observed: Vec<_> = changes
                 .iter()
                 .filter(|change| change.before.is_some())
                 .map(|change| change.path.clone())
                 .collect();
             observed.sort();
-            let changes = prepare_transaction(vault, &journal, changes, control, Default::default())?
-                .commit_checked(vault, || {
-                    let mut notes = vault.notes().map_err(|e| e.to_string())?;
+            let changes = prepare_transaction(workspace, &journal, changes, control, Default::default())?
+                .commit_checked(workspace, || {
+                    let mut notes = workspace.notes().map_err(|e| e.to_string())?;
                     let included = notes.binary_search(&child);
                     if let Ok(index) = included {
                         notes.remove(index);
-                    } else if vault.exists(&child) {
-                        return Err("新建子文档被笔记库忽略规则排除".into());
+                    } else if workspace.exists(&child) {
+                        return Err("新建子文档被 Workspace 忽略规则排除".into());
                     }
                     if notes != observed {
-                        return Err("笔记库文件列表已变化，请重新创建子文档".into());
+                        return Err("Workspace 文件列表已变化，请重新创建子文档".into());
                     }
                     Ok(())
                 })?;
@@ -547,9 +557,9 @@ fn execute_with_paste_snapshot(
             outcome.show_documents = true;
         }
         Operation::Reparent { path, parent, before, journal } => {
-            let changes = aero_core::relations::reparent(vault, &path, parent.as_ref(), before.as_ref())?;
+            let changes = aero_core::relations::reparent(workspace, &path, parent.as_ref(), before.as_ref())?;
             return execute_controlled(
-                vault,
+                workspace,
                 Operation::Transaction {
                     token: aero_core::identity::new_block_id(),
                     changes,
@@ -562,7 +572,7 @@ fn execute_with_paste_snapshot(
             );
         }
         Operation::SyncReference { request, journal } => {
-            return insert_sync(vault, *request, &journal, control);
+            return insert_sync(workspace, *request, &journal, control);
         }
         Operation::Transaction { token, changes, history_changes, direction, open, journal } => {
             if changes.is_empty() {
@@ -577,14 +587,14 @@ fn execute_with_paste_snapshot(
                     {
                         return Err(format!("{} 的编辑内容已变化，请重试关联操作", change.path));
                     }
-                    let (bytes, stamp) = vault.read_bytes(&change.path).map_err(|e| e.to_string())?;
+                    let (bytes, stamp) = workspace.read_bytes(&change.path).map_err(|e| e.to_string())?;
                     if stamp.hash != editor.known.hash {
                         return Err(format!("文件版本冲突：{}", change.path));
                     }
                     change.before = Some(bytes);
                 }
             }
-            commit(vault, &journal, disk_changes, control)?;
+            commit(workspace, &journal, disk_changes, control)?;
             outcome.touched =
                 changes.iter().filter(|c| c.before != c.after).map(|c| c.path.clone()).collect();
             // Resolve the related parent on the disk worker, before history
@@ -620,11 +630,39 @@ fn execute_with_paste_snapshot(
                 direction,
             ));
         }
+        Operation::ApplyMcpReview { ids, data, journal } => {
+            let mut errors = Vec::new();
+            if let Some(control) = control {
+                control.begin_commit()?;
+            }
+            for id in ids {
+                let result = crate::mcp::review::apply(&data, workspace, &id, |change| {
+                    crate::mcp::review::with_write_lock(&data, workspace, || {
+                        if workspace.read_bytes(&change.path).ok().map(|(bytes, _)| bytes) == change.after {
+                            return Ok(None);
+                        }
+                        commit(workspace, &journal, vec![change.clone()], None)?;
+                        Ok(Some(change))
+                    })
+                });
+                match result {
+                    Ok(Some(change)) => {
+                        outcome.touched.push(change.path.clone());
+                        outcome.history.push((id, vec![change], None));
+                    }
+                    Ok(None) => {}
+                    Err(error) => errors.push(error),
+                }
+            }
+            if !errors.is_empty() {
+                outcome.error = Some(errors.join("\n"));
+            }
+        }
         Operation::Create { directory, base, unique, text } => {
             let mut document = aero_core::Document::from_text(&text);
             let (_, edits) = aero_core::identity::ensure(&document)?;
             document.edit_group(edits).map_err(|e| e.to_string())?;
-            outcome.open = Some(create(vault, &directory, &base, &document.to_bytes(), unique)?);
+            outcome.open = Some(create(workspace, &directory, &base, &document.to_bytes(), unique)?);
         }
         Operation::Import { paths, directory, note } => {
             for source in paths {
@@ -637,12 +675,13 @@ fn execute_with_paste_snapshot(
                     if name.to_ascii_lowercase().ends_with(".md") {
                         outcome
                             .touched
-                            .push(create(vault, &directory, &name[..name.len() - 3], &bytes, true)?.0);
+                            .push(create(workspace, &directory, &name[..name.len() - 3], &bytes, true)?.0);
                     } else if let Some(note) = &note {
                         let extension = source.extension().map(|e| e.to_string_lossy()).unwrap_or_default();
-                        let path = aero_core::attachments::import_path(vault, note, Some(&name), &extension)
-                            .ok_or_else(|| format!("无法导入 {name}"))?;
-                        vault.create_bytes(&path, &bytes).map_err(|e| e.to_string())?;
+                        let path =
+                            aero_core::attachments::import_path(workspace, note, Some(&name), &extension)
+                                .ok_or_else(|| format!("无法导入 {name}"))?;
+                        workspace.create_bytes(&path, &bytes).map_err(|e| e.to_string())?;
                     } else {
                         return Err(format!("{name} 不是笔记。请拖到某一篇笔记上。"));
                     }
@@ -662,12 +701,12 @@ fn execute_with_paste_snapshot(
             let bytes = std::fs::read(&source).map_err(|error| format!("{name}：{error}"))?;
             let doc = aero_core::Document::from_bytes(&bytes).map_err(|error| format!("{name}：{error}"))?;
             let canonical = source.canonicalize().map_err(|error| format!("{name}：{error}"))?;
-            let origin = VaultPath::from_fs(vault.root(), &canonical)
-                .or_else(|_| VaultPath::new(name))
+            let origin = WorkspacePath::from_fs(workspace.root(), &canonical)
+                .or_else(|_| WorkspacePath::new(name))
                 .map_err(|error| error.to_string())?;
             let mut resolver = aero_core::links::Resolver::new();
-            for path in vault.notes().map_err(|error| error.to_string())? {
-                let (note, _) = vault.read(&path).map_err(|error| error.to_string())?;
+            for path in workspace.notes().map_err(|error| error.to_string())? {
+                let (note, _) = workspace.read(&path).map_err(|error| error.to_string())?;
                 resolver.insert(
                     path.clone(),
                     Some(&note.title_or(path.stem())),
@@ -679,18 +718,18 @@ fn execute_with_paste_snapshot(
             if let Some(control) = control {
                 control.begin_commit()?;
             }
-            let (path, _) = create(vault, &directory, &name[..name.len() - 3], &copy.to_bytes(), true)?;
+            let (path, _) = create(workspace, &directory, &name[..name.len() - 3], &copy.to_bytes(), true)?;
             outcome.touched.push(path.clone());
             outcome.open = Some((path, false));
         }
         Operation::AttachmentRename { from, to } => {
-            let report = aero_core::rename::RenamePlan::prepare_attachment(vault, from, to)
+            let report = aero_core::rename::RenamePlan::prepare_attachment(workspace, from, to)
                 .and_then(|plan| plan.execute())
                 .map_err(|e| e.to_string())?;
             outcome.touched = report.updated;
         }
         Operation::Trash { path, note } => {
-            crate::trash::move_to_trash(&vault.fs_path(&path))?;
+            crate::trash::move_to_trash(&workspace.fs_path(&path))?;
             if note {
                 outcome.trashed = Some(path);
             }
@@ -700,11 +739,11 @@ fn execute_with_paste_snapshot(
 }
 
 #[cfg(test)]
-pub(crate) fn execute_test(vault: &Vault, operation: Operation) -> Result<Option<String>, String> {
-    execute(vault, operation).map(|outcome| outcome.error)
+pub(crate) fn execute_test(workspace: &Workspace, operation: Operation) -> Result<Option<String>, String> {
+    execute(workspace, operation).map(|outcome| outcome.error)
 }
 
-impl Workspace {
+impl WorkspaceView {
     pub(super) fn execute_file_operation(
         &mut self,
         operation: Operation,
@@ -713,13 +752,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let Some(open) = &self.open else { return };
-        let vault = open.vault.clone();
+        let workspace = open.workspace.clone();
         let cut_token = match &operation {
             Operation::Paste { token, cut: Some(_), .. } => Some(token.clone()),
             _ => None,
         };
         let protected = operation.uses_editor_snapshots();
-        let editors = Editor::live_editors(vault.id(), cx);
+        let editors = Editor::live_editors(workspace.id(), cx);
         if let Operation::Transaction { token, direction: Some(redo), changes, .. } = &operation
             && editors.iter().any(|editor| {
                 let e = editor.read(cx);
@@ -733,7 +772,7 @@ impl Workspace {
             window.push_notification(Notification::warning("请先撤销参与文档中的后续编辑。"), cx);
             return;
         }
-        set_busy(vault.id(), true, cx);
+        set_busy(workspace.id(), true, cx);
         for editor in &editors {
             if !editor.update(cx, |editor, cx| {
                 if protected { editor.suspend_for_transaction(cx) } else { editor.suspend_io(cx) }
@@ -742,13 +781,13 @@ impl Workspace {
                     editor.update(cx, |e, cx| e.resume_io(cx));
                 }
                 window.push_notification(Notification::warning("笔记仍在保存，请重试文件操作。"), cx);
-                set_busy(vault.id(), false, cx);
+                set_busy(workspace.id(), false, cx);
                 operation.cancel(cx);
                 return;
             }
         }
         let snapshots = if protected {
-            let mut snapshots: HashMap<VaultPath, NoteSnapshot> = HashMap::new();
+            let mut snapshots: HashMap<WorkspacePath, NoteSnapshot> = HashMap::new();
             for editor in &editors {
                 let editor = editor.read(cx);
                 let path = editor.path();
@@ -763,7 +802,7 @@ impl Workspace {
                             e.resume_io(cx);
                         });
                     }
-                    set_busy(vault.id(), false, cx);
+                    set_busy(workspace.id(), false, cx);
                     operation.cancel(cx);
                     window.push_notification(Notification::warning(error), cx);
                     self.continue_operation(window, cx);
@@ -789,8 +828,9 @@ impl Workspace {
         let worker_diagnostic = diagnostic.clone();
         let thread = std::thread::spawn(move || {
             worker_diagnostic.stage("disk_work", Default::default());
-            let result = worker_diagnostic
-                .scope(|| execute_with_paste_snapshot(&vault, operation, Some(&control), &snapshots, || {}));
+            let result = worker_diagnostic.scope(|| {
+                execute_with_paste_snapshot(&workspace, operation, Some(&control), &snapshots, || {})
+            });
             worker_diagnostic.stage("disk_finished", Default::default());
             let loaded = paths
                 .into_iter()
@@ -800,7 +840,7 @@ impl Workspace {
                     })
                 })
                 .map(|path| {
-                    let document = vault.read(&path);
+                    let document = workspace.read(&path);
                     (path, document)
                 })
                 .collect::<Vec<_>>();
@@ -818,14 +858,14 @@ impl Workspace {
                     this.file_guard = None;
                     return;
                 };
-                let vault_id = open.vault.id().to_owned();
+                let workspace_id = open.workspace.id().to_owned();
                 let (outcome, loaded) = match result {
                     Ok((result, loaded)) => (result, loaded),
                     Err(error) => (Err(error.to_string()), Vec::new()),
                 };
                 if let Ok(outcome) = &outcome {
                     for (token, changes, direction) in &outcome.history {
-                        super::history::record(open.vault.id(), token, changes, *direction, cx);
+                        super::history::record(open.workspace.id(), token, changes, *direction, cx);
                     }
                 }
                 for editor in &editors {
@@ -929,14 +969,14 @@ impl Workspace {
                 this.refresh_attachment_references(cx);
                 let changes = std::mem::take(&mut this.rename_changes);
                 if !changes.is_empty() {
-                    this.on_vault_changed(&changes, window, cx);
+                    this.on_workspace_changed(&changes, window, cx);
                 }
                 // Editor events close removed tabs at the end of this effect
-                // cycle. Keep the file guard and vault barrier until those
+                // cycle. Keep the file guard and workspace barrier until those
                 // events finish, before accepting the next queued operation.
                 cx.defer_in(window, move |this, window, cx| {
                     this.file_guard = None;
-                    set_busy(&vault_id, false, cx);
+                    set_busy(&workspace_id, false, cx);
                     this.continue_operation(window, cx);
                     cx.notify();
                 });
@@ -950,30 +990,30 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{Operation, PastePosition, execute, finish_on_shutdown};
-    use aero_core::{Vault, VaultPath};
+    use aero_core::{Workspace, WorkspacePath};
     use std::sync::Arc;
 
     #[test]
     fn paste_preparation_keeps_the_source_on_cancellation_and_version_conflict() {
-        use aero_core::{VaultPath, clipboard::Payload, transaction::FileChange};
+        use aero_core::{WorkspacePath, clipboard::Payload, transaction::FileChange};
         let dir = tempfile::tempdir().unwrap();
         let journal = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
-        let source = VaultPath::new("a-source.md").unwrap();
-        let target = VaultPath::new("z-target.md").unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let source = WorkspacePath::new("a-source.md").unwrap();
+        let target = WorkspacePath::new("z-target.md").unwrap();
         let id = aero_core::identity::new_document_id();
         let block = aero_core::identity::new_block_id();
         let moved = format!("move ^{block}\n");
         let source_before = format!("---\naero:\n  id: {id}\n---\n\n{moved}\nkept\n").into_bytes();
         let source_cut = format!("---\naero:\n  id: {id}\n---\n\nkept\n").into_bytes();
-        let source_stamp = vault.create_bytes(&source, &source_before).unwrap();
-        vault.create_bytes(&target, b"destination\n").unwrap();
+        let source_stamp = workspace.create_bytes(&source, &source_before).unwrap();
+        workspace.create_bytes(&target, b"destination\n").unwrap();
         let token = aero_core::identity::new_block_id();
         let operation = Operation::Paste {
             token: token.clone(),
             payload: Box::new(Payload {
                 version: 1,
-                vault: vault.id().into(),
+                workspace: workspace.id().into(),
                 path: source.to_string(),
                 document: Some(id),
                 cut: Some(token),
@@ -1001,24 +1041,27 @@ mod tests {
             },
         )]);
         let control = super::Control::default();
-        let cancelled =
-            super::execute_with_paste_snapshot(&vault, operation.clone(), Some(&control), &editors, || {
-                control.cancel()
-            });
+        let cancelled = super::execute_with_paste_snapshot(
+            &workspace,
+            operation.clone(),
+            Some(&control),
+            &editors,
+            || control.cancel(),
+        );
         assert!(matches!(cancelled, Err(message) if message.contains("操作已取消")));
-        assert_eq!(vault.read_bytes(&target).unwrap().0, b"destination\n");
-        assert_eq!(vault.read_bytes(&source).unwrap().0, source_before);
+        assert_eq!(workspace.read_bytes(&target).unwrap().0, b"destination\n");
+        assert_eq!(workspace.read_bytes(&source).unwrap().0, source_before);
 
-        let result = super::execute_with_paste_snapshot(&vault, operation, None, &editors, || {
-            vault.write_bytes(&target, b"external newer text\n").unwrap();
+        let result = super::execute_with_paste_snapshot(&workspace, operation, None, &editors, || {
+            workspace.write_bytes(&target, b"external newer text\n").unwrap();
         });
         assert!(
             result.is_err(),
             "a later scan must not legitimize overwriting a newer destination with the initial editor snapshot"
         );
-        assert_eq!(vault.read_bytes(&target).unwrap().0, b"external newer text\n");
+        assert_eq!(workspace.read_bytes(&target).unwrap().0, b"external newer text\n");
         assert_eq!(
-            vault.read_bytes(&source).unwrap().0,
+            workspace.read_bytes(&source).unwrap().0,
             source_before,
             "the move must leave its uncut source on disk throughout planning"
         );
@@ -1028,18 +1071,18 @@ mod tests {
     #[test]
     fn child_excluded_from_the_tree_rolls_back_parent_and_sibling_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         std::fs::write(dir.path().join(".aero/ignore"), "未命名.md\n").unwrap();
-        let parent = VaultPath::new("parent.md").unwrap();
-        let sibling = VaultPath::new("sibling.md").unwrap();
+        let parent = WorkspacePath::new("parent.md").unwrap();
+        let sibling = WorkspacePath::new("sibling.md").unwrap();
         let document = aero_core::identity::new_document_id();
         let parent_bytes = format!("---\naero: {{id: {document}}}\n---\n\n/child\n").into_bytes();
         let sibling_bytes = format!("---\naero: {{parent: {document}}}\n---\n\nold sibling\n");
-        vault.create_bytes(&parent, &parent_bytes).unwrap();
-        vault.create_bytes(&sibling, sibling_bytes.as_bytes()).unwrap();
+        workspace.create_bytes(&parent, &parent_bytes).unwrap();
+        workspace.create_bytes(&sibling, sibling_bytes.as_bytes()).unwrap();
         let start = parent_bytes.len() - "/child\n".len();
         let result = execute(
-            &vault,
+            &workspace,
             Operation::CreateChild {
                 parent: parent.clone(),
                 before: parent_bytes.clone(),
@@ -1048,9 +1091,9 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(error) if error.contains("忽略规则")));
-        assert_eq!(vault.read_bytes(&parent).unwrap().0, parent_bytes);
-        assert_eq!(vault.read_bytes(&sibling).unwrap().0, sibling_bytes.as_bytes());
-        assert!(!vault.exists(&VaultPath::new("未命名.md").unwrap()));
+        assert_eq!(workspace.read_bytes(&parent).unwrap().0, parent_bytes);
+        assert_eq!(workspace.read_bytes(&sibling).unwrap().0, sibling_bytes.as_bytes());
+        assert!(!workspace.exists(&WorkspacePath::new("未命名.md").unwrap()));
     }
 
     #[test]
@@ -1061,9 +1104,9 @@ mod tests {
         std::fs::write(first.path().join("same.md"), b"first").unwrap();
         std::fs::write(second.path().join("same.md"), b"second").unwrap();
         std::fs::write(root.path().join("same.md"), b"existing").unwrap();
-        let vault = Vault::open(root.path()).unwrap();
+        let workspace = Workspace::open(root.path()).unwrap();
         let outcome = execute(
-            &vault,
+            &workspace,
             Operation::Import {
                 paths: vec![
                     first.path().join("same.md"),
@@ -1084,7 +1127,7 @@ mod tests {
     #[test]
     fn native_shutdown_guard_finishes_accepted_queue_without_polling_a_future() {
         let root = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(root.path()).unwrap());
+        let workspace = Arc::new(Workspace::open(root.path()).unwrap());
         let operation = || Operation::Create {
             directory: String::new(),
             base: "queued".into(),
@@ -1096,7 +1139,7 @@ mod tests {
             (0..2)
                 .map(|_| (operation(), crate::diagnostics::Operation::new("file_create", Default::default())))
                 .collect(),
-            vault,
+            workspace,
         ));
         let mut ids = std::collections::HashSet::new();
         for path in ["queued.md", "queued 1.md"] {
@@ -1119,14 +1162,14 @@ mod tests {
     }
 
     #[test]
-    fn sync_rechecks_the_vault_before_claiming_an_identity() {
-        use aero_core::{Vault, VaultPath, identity};
+    fn sync_rechecks_the_workspace_before_claiming_an_identity() {
+        use aero_core::{Workspace, WorkspacePath, identity};
         let dir = tempfile::tempdir().unwrap();
         let journal = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
-        let source = VaultPath::new("source.md").unwrap();
-        let destination = VaultPath::new("destination.md").unwrap();
-        let collision = VaultPath::new("collision.md").unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let source = WorkspacePath::new("source.md").unwrap();
+        let destination = WorkspacePath::new("destination.md").unwrap();
+        let collision = WorkspacePath::new("collision.md").unwrap();
         let document = identity::new_document_id();
         let other_document = identity::new_document_id();
         let primary = identity::new_block_id();
@@ -1136,7 +1179,7 @@ mod tests {
             format!("---\naero: {{id: {document}}}\n---\n\nsource {{aero-aliases=\"{alias}\"}} ^{primary}\n");
         let legacy = format!("---\naero: {{id: {document}}}\n---\n\nsource ^old\n");
         let target = b"before /sync after\n";
-        vault.create_bytes(&destination, target).unwrap();
+        workspace.create_bytes(&destination, target).unwrap();
         for (body, conflicting, expected) in [
             (&existing, format!("---\naero: {{id: {document}}}\n---\n\nother\n"), "文档身份重复"),
             (&existing, format!("other ^{primary}\n"), "块身份或别名重复"),
@@ -1144,8 +1187,8 @@ mod tests {
             (&existing, format!("other {{aero-aliases=\"{primary}\"}} ^{other}\n"), "块身份或别名重复"),
             (&legacy, format!("other {{aero-aliases=\"{document}#old\"}} ^{other}\n"), "块身份或别名重复"),
         ] {
-            vault.write_bytes(&source, body.as_bytes()).unwrap();
-            vault.write_bytes(&collision, conflicting.as_bytes()).unwrap();
+            workspace.write_bytes(&source, body.as_bytes()).unwrap();
+            workspace.write_bytes(&collision, conflicting.as_bytes()).unwrap();
             let request = super::SyncReference {
                 source: source.clone(),
                 source_before: body.as_bytes().to_vec(),
@@ -1154,13 +1197,13 @@ mod tests {
                 destination_before: target.to_vec(),
                 edit: super::SyncEdit::Insert(7..12),
             };
-            let result = super::insert_sync(&vault, request, journal.path(), None);
+            let result = super::insert_sync(&workspace, request, journal.path(), None);
             assert!(matches!(result, Err(error) if error.contains(expected)), "{conflicting}");
-            assert_eq!(vault.read_bytes(&source).unwrap().0, body.as_bytes());
-            assert_eq!(vault.read_bytes(&destination).unwrap().0, target);
+            assert_eq!(workspace.read_bytes(&source).unwrap().0, body.as_bytes());
+            assert_eq!(workspace.read_bytes(&destination).unwrap().0, target);
         }
 
-        vault
+        workspace
             .write_bytes(
                 &collision,
                 format!("---\naero: {{id: {other_document}}}\n---\n\nother ^old\n").as_bytes(),
@@ -1174,8 +1217,8 @@ mod tests {
             destination_before: target.to_vec(),
             edit: super::SyncEdit::Insert(7..12),
         };
-        let outcome = super::insert_sync(&vault, request, journal.path(), None).unwrap();
+        let outcome = super::insert_sync(&workspace, request, journal.path(), None).unwrap();
         assert_eq!(outcome.history.len(), 2);
-        assert!(vault.read(&source).unwrap().0.to_string().contains(&format!("{document}#old")));
+        assert!(workspace.read(&source).unwrap().0.to_string().contains(&format!("{document}#old")));
     }
 }

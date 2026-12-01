@@ -10,7 +10,7 @@ Aero 的 headless 核心。当前 GUI 与 CLI 共用它，MCP 客户端接入仍
 | `parse` | comrak + 后处理 → 带字节区间的块树，附 `ParseReport` | 8.2，ADR 0002 |
 | `document` | `Document`：编辑、undo / redo、快照与版本校验、段落局部解析及整篇回退、BlockId 身份匹配 | 7.3、7.4、8.1 |
 | `index` | `FullTextIndex` / `VectorIndex` trait、内存实现、块正文抽取与标签查询 | 10.3、10.4，ADR 0003 |
-| `vault` | `VaultPath`、`Vault`：枚举笔记、读取、原子写、`.aero/vault.toml` | 第 5 节 |
+| `workspace` | `WorkspacePath`、`Workspace`：枚举笔记、读取、原子写、`.aero/workspace.toml` | 第 5 节 |
 | `links`、`headings`、`block_refs` | 笔记 / 标题 / 块链接解析、别名、片段定位与持久块 ID | 6.3、11 |
 | `attachments`、`rename` | 附件发现、导入与引用计数；移动 / 改名的引用改写、校验、备份与回滚 | 5.4、11 |
 | `inline_format`、`inline_links`、`colors` | 行内格式、链接和颜色的源码编辑计划 | 6.3、9.1 |

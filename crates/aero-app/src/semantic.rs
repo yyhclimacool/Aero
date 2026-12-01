@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use aero_core::{FtsQuery, Vault, VaultPath};
+use aero_core::{FtsQuery, Workspace, WorkspacePath};
 use aero_index::SearchHit;
 use gpui_kit::{App, AppContext as _, Context, Task};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,15 @@ pub struct SearchPreferences {
     pub semantic_enabled: bool,
     pub allow_model_downloads: bool,
     pub indexing_paused: bool,
+}
+
+impl SearchPreferences {
+    pub(crate) fn load(data_dir: &Path) -> Self {
+        std::fs::read_to_string(data_dir.join("search.toml"))
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,7 +76,7 @@ struct Control {
     save_preferences: bool,
     download: bool,
     rescan: bool,
-    changed: BTreeSet<VaultPath>,
+    changed: BTreeSet<WorkspacePath>,
     query: Option<Query>,
 }
 
@@ -93,7 +102,7 @@ impl Shared {
         self.status.lock().unwrap().model = model;
     }
 
-    fn index_interrupted(&self, path: Option<&VaultPath>) -> bool {
+    fn index_interrupted(&self, path: Option<&WorkspacePath>) -> bool {
         let control = self.control.lock().unwrap();
         let idle = Duration::from_millis(now_millis().saturating_sub(self.activity.load(Ordering::Acquire)));
         self.stopped.load(Ordering::Acquire)
@@ -143,11 +152,8 @@ impl Drop for SemanticShutdown {
 }
 
 impl SemanticService {
-    pub fn new(vault: Arc<Vault>, data_dir: PathBuf, cx: &mut Context<Self>) -> Self {
-        let preferences: SearchPreferences = std::fs::read_to_string(data_dir.join("search.toml"))
-            .ok()
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default();
+    pub fn new(workspace: Arc<Workspace>, data_dir: PathBuf, cx: &mut Context<Self>) -> Self {
+        let preferences = SearchPreferences::load(&data_dir);
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 preferences: preferences.clone(),
@@ -166,7 +172,7 @@ impl SemanticService {
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name("aero-semantic".into())
-            .spawn(move || worker_loop(vault, data_dir, worker));
+            .spawn(move || worker_loop(workspace, data_dir, worker));
         let thread = match thread {
             Ok(thread) => Some(thread),
             Err(error) => {
@@ -266,7 +272,7 @@ impl SemanticService {
         self.shared.activity.store(now_millis(), Ordering::Release);
     }
 
-    pub fn note_changed(&mut self, paths: Vec<VaultPath>, cx: &mut Context<Self>) {
+    pub fn note_changed(&mut self, paths: Vec<WorkspacePath>, cx: &mut Context<Self>) {
         self.shared.control.lock().unwrap().changed.extend(paths.into_iter().filter(|p| {
             p.is_note()
                 && !p.parent().split('/').any(|part| part.starts_with('.') || part.ends_with(".assets"))
@@ -312,7 +318,7 @@ impl SemanticService {
                     return result;
                 }
                 if shared.stopped.load(Ordering::Acquire) {
-                    return Err("知识库已关闭".into());
+                    return Err("Workspace 已关闭".into());
                 }
                 // A native worker cannot wake GPUI's deterministic test executor directly.
                 executor.timer(Duration::from_millis(20)).await;
@@ -392,7 +398,7 @@ fn load_model(
     Ok(())
 }
 
-fn worker_loop(vault: Arc<Vault>, data_dir: PathBuf, shared: Arc<Shared>) {
+fn worker_loop(workspace: Arc<Workspace>, data_dir: PathBuf, shared: Arc<Shared>) {
     let models = data_dir.join("models");
     let mut available = aero_embedding::model_available(&models);
     shared.model(if available { ModelStatus::Ready } else { ModelStatus::Missing });
@@ -408,7 +414,7 @@ fn worker_loop(vault: Arc<Vault>, data_dir: PathBuf, shared: Arc<Shared>) {
     let mut total = 0;
     let mut last_model_use = Instant::now();
     let mut rest_until = Instant::now();
-    let mut failures = BTreeMap::<VaultPath, String>::new();
+    let mut failures = BTreeMap::<WorkspacePath, String>::new();
     let mut writes = 0usize;
     loop {
         if shared.stopped.load(Ordering::Acquire) {
@@ -510,7 +516,7 @@ fn worker_loop(vault: Arc<Vault>, data_dir: PathBuf, shared: Arc<Shared>) {
                 continue;
             }
             match aero_index::semantic::SemanticIndex::open_interruptible(
-                vault.clone(),
+                workspace.clone(),
                 &data_dir.join("index"),
                 aero_embedding::MODEL_ID,
                 false,
@@ -542,7 +548,7 @@ fn worker_loop(vault: Arc<Vault>, data_dir: PathBuf, shared: Arc<Shared>) {
         }
         if needs_rescan {
             let started = Instant::now();
-            let scan = vault
+            let scan = workspace
                 .notes()
                 .map_err(|e| e.to_string())
                 .and_then(|paths| Ok((paths, index.as_ref().unwrap().known_paths()?)));
@@ -776,8 +782,8 @@ mod tests {
     fn async_close_joins_worker_and_persists_pending_preferences(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SemanticService::new(vault, data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SemanticService::new(workspace, data.path().into(), cx));
         service.update(cx, |s, _| {
             let mut control = s.shared.control.lock().unwrap();
             control.preferences = SearchPreferences::default();
@@ -800,9 +806,9 @@ mod tests {
 
     #[test]
     fn shutdown_persists_pending_privacy_revocation() {
-        let vault_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(vault_dir.path()).unwrap());
+        let workspace = Arc::new(Workspace::open(workspace_dir.path()).unwrap());
         save_preferences(
             data.path(),
             &SearchPreferences { allow_model_downloads: true, ..Default::default() },
@@ -823,7 +829,7 @@ mod tests {
             download_cancelled: AtomicBool::new(true),
             activity: AtomicU64::new(0),
         });
-        worker_loop(vault, data.path().to_path_buf(), shared);
+        worker_loop(workspace, data.path().to_path_buf(), shared);
         let stored: SearchPreferences =
             toml::from_str(&std::fs::read_to_string(data.path().join("search.toml")).unwrap()).unwrap();
         assert!(!stored.allow_model_downloads, "closing must not lose a pending privacy revocation");
@@ -831,7 +837,7 @@ mod tests {
 
     #[test]
     fn indexing_yields_to_activity_control_and_source_changes() {
-        let path = VaultPath::new("a.md").unwrap();
+        let path = WorkspacePath::new("a.md").unwrap();
         let shared = Shared {
             control: Mutex::new(Control {
                 preferences: SearchPreferences { semantic_enabled: true, ..Default::default() },
@@ -930,7 +936,7 @@ mod tests {
         let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target").canonicalize().unwrap();
         assert!(source.starts_with(target));
         assert!(aero_embedding::model_available(&source));
-        let vault_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let data_path = data.path().canonicalize().unwrap();
         let model = aero_embedding::model_dir(&data_path.join("models"));
@@ -939,8 +945,8 @@ mod tests {
             let file = file.unwrap();
             std::fs::hard_link(file.path(), model.join(file.file_name())).unwrap();
         }
-        std::fs::write(vault_dir.path().join("empty.md"), "---\ntags: [空白]\n---\n").unwrap();
-        let vault = Arc::new(Vault::open(vault_dir.path()).unwrap());
+        std::fs::write(workspace_dir.path().join("empty.md"), "---\ntags: [空白]\n---\n").unwrap();
+        let workspace = Arc::new(Workspace::open(workspace_dir.path()).unwrap());
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 preferences: SearchPreferences {
@@ -962,7 +968,7 @@ mod tests {
         });
         let worker_shared = shared.clone();
         let worker_path = data_path.clone();
-        let thread = std::thread::spawn(move || worker_loop(vault, worker_path, worker_shared));
+        let thread = std::thread::spawn(move || worker_loop(workspace, worker_path, worker_shared));
         let worker = WorkerTest { shared: shared.clone(), thread: Some(thread) };
         wait_for(&shared, |s| s.phase == SemanticPhase::Paused);
         assert!(test_query(&shared, "喵星人").is_empty());
@@ -978,7 +984,7 @@ mod tests {
             ("travel.md", "乘坐高速铁路去旅行，提前购买车票，记得带身份证进站。\n"),
             ("backup.md", "定期把电脑中的重要文件复制到移动硬盘，避免数据意外丢失。\n"),
         ] {
-            std::fs::write(vault_dir.path().join(name), text).unwrap();
+            std::fs::write(workspace_dir.path().join(name), text).unwrap();
         }
         shared.control.lock().unwrap().rescan = true;
         shared.wake.notify_all();
@@ -995,8 +1001,8 @@ mod tests {
         shared.wake.notify_all();
         wait_for(&shared, |s| s.phase == SemanticPhase::Paused);
         let before_revision = shared.status.lock().unwrap().revision;
-        std::fs::write(vault_dir.path().join("cats.md"), "猫咪需要定期体检，更新记录。\n").unwrap();
-        shared.control.lock().unwrap().changed.insert(VaultPath::new("cats.md").unwrap());
+        std::fs::write(workspace_dir.path().join("cats.md"), "猫咪需要定期体检，更新记录。\n").unwrap();
+        shared.control.lock().unwrap().changed.insert(WorkspacePath::new("cats.md").unwrap());
         assert!(
             test_query(&shared, "喵星人").iter().all(|h| h.path.as_str() != "cats.md"),
             "stale source must not be returned"
@@ -1012,7 +1018,7 @@ mod tests {
         shared.control.lock().unwrap().preferences.indexing_paused = true;
         shared.wake.notify_all();
         wait_for(&shared, |s| s.phase == SemanticPhase::Paused);
-        std::fs::write(vault_dir.path().join(".aero/ignore"), "cats.md\n").unwrap();
+        std::fs::write(workspace_dir.path().join(".aero/ignore"), "cats.md\n").unwrap();
         shared.control.lock().unwrap().rescan = true;
         assert!(
             test_query(&shared, "喵星人").iter().all(|h| h.path.as_str() != "cats.md"),
@@ -1021,21 +1027,21 @@ mod tests {
         shared.control.lock().unwrap().preferences.indexing_paused = false;
         shared.wake.notify_all();
         wait_for(&shared, |s| matches!(s.phase, SemanticPhase::Ready { notes: 4, chunks: 3 }));
-        std::fs::write(vault_dir.path().join(".aero/ignore"), "").unwrap();
+        std::fs::write(workspace_dir.path().join(".aero/ignore"), "").unwrap();
         shared.control.lock().unwrap().rescan = true;
         shared.wake.notify_all();
         wait_for(&shared, |s| matches!(s.phase, SemanticPhase::Ready { notes: 5, chunks: 4 }));
-        std::fs::remove_file(vault_dir.path().join("cats.md")).unwrap();
-        shared.control.lock().unwrap().changed.insert(VaultPath::new("cats.md").unwrap());
+        std::fs::remove_file(workspace_dir.path().join("cats.md")).unwrap();
+        shared.control.lock().unwrap().changed.insert(WorkspacePath::new("cats.md").unwrap());
         shared.wake.notify_all();
         wait_for(&shared, |s| matches!(s.phase, SemanticPhase::Ready { notes: 4, chunks: 3 }));
         assert!(test_query(&shared, "喵星人").iter().all(|h| h.path.as_str() != "cats.md"));
         std::fs::write(
-            vault_dir.path().join("long.md"),
+            workspace_dir.path().join("long.md"),
             "很长的笔记会拆分成小批次，输入和查询应该优先。\n\n".repeat(400),
         )
         .unwrap();
-        shared.control.lock().unwrap().changed.insert(VaultPath::new("long.md").unwrap());
+        shared.control.lock().unwrap().changed.insert(WorkspacePath::new("long.md").unwrap());
         shared.wake.notify_all();
         wait_for(&shared, |s| matches!(s.phase, SemanticPhase::Indexing { .. }));
         let start = Instant::now();
@@ -1056,9 +1062,9 @@ mod tests {
 
     #[test]
     fn worker_reports_missing_model_without_downloading() {
-        let vault_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(vault_dir.path()).unwrap());
+        let workspace = Arc::new(Workspace::open(workspace_dir.path()).unwrap());
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 preferences: SearchPreferences { semantic_enabled: true, ..Default::default() },
@@ -1076,7 +1082,7 @@ mod tests {
         });
         let thread_shared = shared.clone();
         let path = data.path().to_path_buf();
-        let thread = std::thread::spawn(move || worker_loop(vault, path, thread_shared));
+        let thread = std::thread::spawn(move || worker_loop(workspace, path, thread_shared));
         let deadline = Instant::now() + Duration::from_secs(2);
         while shared.status.lock().unwrap().phase == SemanticPhase::Disabled && Instant::now() < deadline {
             std::thread::yield_now();

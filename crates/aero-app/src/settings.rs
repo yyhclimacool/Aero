@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use crate::paths::LinkPreviewMode;
 use crate::search_settings::{self, SearchSettings};
-use crate::workspace::Workspace;
+use crate::workspace::WorkspaceView;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -20,7 +20,7 @@ enum Section {
     About,
 }
 
-pub fn open(workspace: Entity<Workspace>, window: &mut Window, cx: &mut App) {
+pub fn open(workspace: Entity<WorkspaceView>, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| Settings::new(workspace, cx));
     window.open_dialog(cx, move |dialog, window, _| {
         dialog
@@ -74,7 +74,7 @@ fn info_panel(id: &'static str, lines: Vec<String>) -> impl IntoElement {
 }
 
 struct Settings {
-    workspace: Entity<Workspace>,
+    workspace: Entity<WorkspaceView>,
     section: Section,
     search: Option<(EntityId, Entity<SearchSettings>)>,
     _subscription: Subscription,
@@ -84,7 +84,7 @@ struct Settings {
 }
 
 impl Settings {
-    fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+    fn new(workspace: Entity<WorkspaceView>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&workspace, |_, _, cx| cx.notify());
         let tick = cx.spawn(async move |this, cx| {
             loop {
@@ -300,7 +300,7 @@ fn editor_section(
     muted: Hsla,
     border: Hsla,
     accent: Hsla,
-    workspace: Entity<Workspace>,
+    workspace: Entity<WorkspaceView>,
 ) -> AnyElement {
     let preview_button = |id: &'static str, label: &'static str, mode: LinkPreviewMode| {
         let workspace = workspace.clone();
@@ -365,7 +365,7 @@ fn search_section(search: Option<Entity<SearchSettings>>, muted: Hsla) -> AnyEle
         .child(div().font_weight(FontWeight::MEDIUM).child("搜索与隐私"))
         .children(search)
         .when(missing, |el| {
-            el.child(div().text_sm().text_color(muted).child("请先打开一个知识库，再设置搜索与隐私。"))
+            el.child(div().text_sm().text_color(muted).child("请先打开一个 Workspace，再设置搜索与隐私。"))
         })
         .into_any_element()
 }

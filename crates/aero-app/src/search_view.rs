@@ -7,7 +7,7 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use aero_core::{FtsQuery, VaultPath};
+use aero_core::{FtsQuery, WorkspacePath};
 use aero_index::SearchHit;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{InputEvent, InputState};
@@ -30,17 +30,17 @@ const SNIPPET_MAX: usize = 110;
 
 pub enum SearchViewEvent {
     /// 定位到某篇笔记的第 `block_ord` 个可索引块；`preview` 是 ↑↓ 预览（放进预览标签页），不是 ⏎ / 点击
-    Open { path: VaultPath, block_ord: u32, preview: bool },
+    Open { path: WorkspacePath, block_ord: u32, preview: bool },
     /// Esc：把焦点交还给编辑器
     Dismiss,
-    /// 由 Workspace 打开搜索与隐私设置。
+    /// 由 WorkspaceView 打开搜索与隐私设置。
     Settings,
 }
 
 impl EventEmitter<SearchViewEvent> for SearchView {}
 
 struct Group {
-    path: VaultPath,
+    path: WorkspacePath,
     title: String,
     /// `hits` 里的下标
     hits: Vec<usize>,
@@ -776,7 +776,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use aero_core::Vault;
+    use aero_core::Workspace;
     use gpui_kit::{AppContext as _, TestAppContext};
 
     // 不能 `use super::*`：它会把 GPUI 的 `test` 属性宏带进作用域，遮住标准 `#[test]`
@@ -816,7 +816,7 @@ mod tests {
 
     fn hit(path: &str) -> aero_index::SearchHit {
         aero_index::SearchHit {
-            path: aero_core::VaultPath::new(path).unwrap(),
+            path: aero_core::WorkspacePath::new(path).unwrap(),
             title: path.into(),
             block_ord: 0,
             body: "normal body".into(),
@@ -949,8 +949,8 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault, data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace, data.path().into(), cx));
         let (view, cx) = cx.add_window_view(|window, cx| SearchView::new(service.clone(), window, cx));
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sentinel = CancelSentinel(cancelled.clone());
@@ -1058,8 +1058,8 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault, data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace, data.path().into(), cx));
         let (view, cx) = cx.add_window_view(|window, cx| SearchView::new(service.clone(), window, cx));
         let prefs = SearchPreferences { semantic_enabled: true, ..Default::default() };
         view.update_in(cx, |v, window, cx| {
@@ -1108,8 +1108,8 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault, data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace, data.path().into(), cx));
         let (view, cx) = cx.add_window_view(|window, cx| SearchView::new(service.clone(), window, cx));
         view.update_in(cx, |v, _, cx| {
             v.generation = 10;
@@ -1158,8 +1158,8 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault, data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace, data.path().into(), cx));
         let (view, cx) = cx.add_window_view(|window, cx| SearchView::new(service.clone(), window, cx));
         let settings = Rc::new(RefCell::new(0));
         let sink = settings.clone();
@@ -1192,8 +1192,8 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault, data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace, data.path().into(), cx));
         let (view, cx) = cx.add_window_view(|window, cx| SearchView::new(service.clone(), window, cx));
         view.update_in(cx, |v, window, cx| {
             v.input.update(cx, |s, cx| s.set_value("old", window, cx));
@@ -1247,8 +1247,9 @@ mod tests {
         )
         .unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.update(|cx| cx.new(|cx| SearchService::new(vault, data.path().to_path_buf(), cx)));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service =
+            cx.update(|cx| cx.new(|cx| SearchService::new(workspace, data.path().to_path_buf(), cx)));
         let (view, cx) = cx.add_window_view(|window, cx| SearchView::new(service.clone(), window, cx));
         let events: Rc<RefCell<Vec<String>>> = Rc::default();
         let sink = events.clone();

@@ -19,7 +19,7 @@ pub struct IndexBlock {
     pub pk: String,
     pub note_id: String,
     pub block_ord: u32,
-    /// vault 内相对路径
+    /// workspace 内相对路径
     pub path: String,
     /// 所属笔记标题
     pub title: String,
@@ -463,7 +463,7 @@ pub fn plain_text(src: &str, kind: &BlockKind) -> String {
 // ---------------------------------------------------------------------------
 
 /// 子串匹配的内存全文索引：查询按空白切词，全部词都出现（不区分大小写）才命中，
-/// 分数 = 命中次数。够测试与小 vault 的 CLI 用。
+/// 分数 = 命中次数。够测试与小 workspace 的 CLI 用。
 #[derive(Debug, Default)]
 pub struct MemoryFullTextIndex {
     docs: HashMap<String, IndexBlock>,

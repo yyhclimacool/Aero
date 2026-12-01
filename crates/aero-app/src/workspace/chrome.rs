@@ -40,7 +40,7 @@ pub(super) struct SplitDrag {
     start_width: Pixels,
 }
 
-impl Workspace {
+impl WorkspaceView {
     /// 实际画出来的两侧宽度（收起为 0）。
     pub(super) fn column_widths(&self, window: &Window) -> (Pixels, Pixels) {
         let total = window.viewport_size().width;
@@ -193,7 +193,7 @@ impl Workspace {
 
     pub(super) fn render_columns(
         &self,
-        open: &VaultSession,
+        open: &WorkspaceSession,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -351,10 +351,10 @@ impl Workspace {
 
     // ---- 编辑区 ----
 
-    /// 当前笔记的路径（`vault › 文件夹 › 笔记.md`）：点文件夹在文件树里定位到它，点笔记定位到笔记；右边是收藏开关。
+    /// 当前笔记的路径（`workspace › 文件夹 › 笔记.md`）：点文件夹在文件树里定位到它，点笔记定位到笔记；右边是收藏开关。
     pub(super) fn render_breadcrumb(
         &self,
-        open: &VaultSession,
+        open: &WorkspaceSession,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let path = open.editor()?.read(cx).path().clone();
@@ -378,7 +378,7 @@ impl Workspace {
         };
         let separator = || Icon::new(IconName::ChevronRight).size(px(12.)).text_color(muted);
         let name =
-            open.vault.root().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            open.workspace.root().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut row = h_flex()
             .id("breadcrumb")
             .debug_selector(|| "breadcrumb".into())
@@ -390,7 +390,7 @@ impl Workspace {
             .items_center()
             .text_xs()
             .text_color(muted)
-            .child(crumb("crumb-vault".into(), name, false).on_click(cx.listener(|this, _, _, cx| {
+            .child(crumb("crumb-workspace".into(), name, false).on_click(cx.listener(|this, _, _, cx| {
                 this.show_sidebar(SidebarTab::Files, cx);
             })));
         let mut prefix = String::new();
@@ -424,6 +424,7 @@ impl Workspace {
                     },
                 )))
                 .child(div().flex_1())
+                .children(self.render_mcp_note_badge(&path, cx))
                 .child(
                     Button::new("crumb-favorite")
                         .ghost()
@@ -444,7 +445,11 @@ impl Workspace {
     }
 
     /// 空白的「新标签页」：新建、打开、关闭三条入口（与 Obsidian 的新标签页一致）。
-    pub(super) fn render_empty_tab(&self, open: &VaultSession, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_empty_tab(
+        &self,
+        open: &WorkspaceSession,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let (link, hover, muted) = (theme.link, theme.link_hover, theme.muted_foreground);
         let entry = |id: &'static str, label: &'static str, action: Box<dyn Action>| {
@@ -531,26 +536,26 @@ impl Workspace {
 
     // ---- 收藏 ----
 
-    /// 当前 vault 的收藏（`state.toml` 里按 vault_id 记着）。
-    pub(super) fn favorites(&self) -> Vec<VaultPath> {
+    /// 当前 workspace 的收藏（`state.toml` 里按 workspace_id 记着）。
+    pub(super) fn favorites(&self) -> Vec<WorkspacePath> {
         let Some(open) = self.open.as_ref() else { return Vec::new() };
         self.state
-            .vaults
-            .get(open.vault.id())
-            .map(|ui| ui.favorites.iter().filter_map(|p| VaultPath::new(p).ok()).collect())
+            .workspaces
+            .get(open.workspace.id())
+            .map(|ui| ui.favorites.iter().filter_map(|p| WorkspacePath::new(p).ok()).collect())
             .unwrap_or_default()
     }
 
-    pub(super) fn set_favorites(&mut self, favorites: Vec<VaultPath>, cx: &mut Context<Self>) {
+    pub(super) fn set_favorites(&mut self, favorites: Vec<WorkspacePath>, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_ref() else { return };
-        let ui = self.state.vaults.entry(open.vault.id().to_owned()).or_default();
+        let ui = self.state.workspaces.entry(open.workspace.id().to_owned()).or_default();
         ui.favorites = favorites.iter().map(|p| p.as_str().to_owned()).collect();
         self.state.save(&self.data_dir);
         open.tree.update(cx, |t, cx| t.set_favorites(favorites, cx));
         cx.notify();
     }
 
-    pub(super) fn toggle_favorite(&mut self, path: VaultPath, cx: &mut Context<Self>) {
+    pub(super) fn toggle_favorite(&mut self, path: WorkspacePath, cx: &mut Context<Self>) {
         let mut favorites = self.favorites();
         match favorites.iter().position(|p| p == &path) {
             Some(ix) => {
@@ -573,7 +578,7 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(path) = VaultPath::new(&action.0) {
+        if let Ok(path) = WorkspacePath::new(&action.0) {
             self.toggle_favorite(path, cx);
         }
     }
@@ -584,7 +589,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(path) = VaultPath::new(&action.0) {
+        if let Ok(path) = WorkspacePath::new(&action.0) {
             self.open_note_in(path, OpenIn::NewTab, window, cx);
         }
     }

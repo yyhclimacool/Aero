@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, atomic::AtomicBool};
 
-use aero_core::VaultPath;
+use aero_core::WorkspacePath;
 use aero_core::links::{self, NoteSummary, Resolution, Resolver};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,22 +64,22 @@ pub(super) struct Catalog {
     pub notes: Vec<NoteSummary>,
     pub resolver: Resolver,
     pub attachments: aero_core::attachments::Catalog,
-    pub embed_source: Option<VaultPath>,
-    recent: HashMap<VaultPath, usize>,
+    pub embed_source: Option<WorkspacePath>,
+    recent: HashMap<WorkspacePath, usize>,
     prepared: crate::matching::Notes,
     attachment_targets: Vec<(Vec<char>, Vec<char>)>,
 }
 
 impl Catalog {
     #[cfg(test)]
-    pub fn new(notes: Vec<NoteSummary>, recent: Vec<VaultPath>) -> Self {
+    pub fn new(notes: Vec<NoteSummary>, recent: Vec<WorkspacePath>) -> Self {
         let prepared = crate::matching::Notes::new(&notes);
         Self::with_prepared(notes, recent, prepared)
     }
 
     pub fn with_prepared(
         notes: Vec<NoteSummary>,
-        recent: Vec<VaultPath>,
+        recent: Vec<WorkspacePath>,
         prepared: crate::matching::Notes,
     ) -> Self {
         let mut resolver = Resolver::new();
@@ -122,7 +122,7 @@ impl Catalog {
 
     pub fn filter_cancelled(&self, query: &str, cancelled: &AtomicBool) -> Vec<usize> {
         let query = crate::matching::prepare(query.trim());
-        let assets = self.embed_source.as_ref().and_then(VaultPath::assets_dir);
+        let assets = self.embed_source.as_ref().and_then(WorkspacePath::assets_dir);
         let count =
             self.notes.len() + if self.embed_source.is_some() { self.attachments.entries.len() } else { 0 };
         crate::matching::top_k(count, 8, cancelled, |index| {
@@ -276,14 +276,14 @@ impl FilterSource {
 }
 
 pub(super) struct BlockCatalog {
-    pub path: VaultPath,
+    pub path: WorkspacePath,
     pub entries: Vec<aero_core::block_refs::Candidate>,
     pub hash: Option<u64>,
     targets: Vec<(Vec<char>, Vec<char>)>,
 }
 
 impl BlockCatalog {
-    pub fn new(path: VaultPath, doc: &aero_core::Document, hash: Option<u64>) -> Self {
+    pub fn new(path: WorkspacePath, doc: &aero_core::Document, hash: Option<u64>) -> Self {
         let entries = aero_core::block_refs::candidates(doc);
         let targets = entries
             .iter()
@@ -324,13 +324,13 @@ impl BlockCatalog {
 }
 
 pub(super) struct HeadingCatalog {
-    pub path: VaultPath,
+    pub path: WorkspacePath,
     pub entries: Vec<aero_core::headings::Heading>,
     targets: Vec<Vec<char>>,
 }
 
 impl HeadingCatalog {
-    pub fn new(path: VaultPath, doc: &aero_core::Document) -> Self {
+    pub fn new(path: WorkspacePath, doc: &aero_core::Document) -> Self {
         let mut seen = std::collections::HashSet::new();
         let entries: Vec<_> = aero_core::headings::list(doc)
             .into_iter()
@@ -374,7 +374,7 @@ mod tests {
     use super::*;
 
     fn n(path: &str, title: &str) -> NoteSummary {
-        NoteSummary { path: VaultPath::new(path).unwrap(), title: title.into(), aliases: vec![] }
+        NoteSummary { path: WorkspacePath::new(path).unwrap(), title: title.into(), aliases: vec![] }
     }
 
     #[test]
@@ -409,11 +409,11 @@ mod tests {
     #[test]
     fn front_matter_alias_matches_keep_titles_and_insert_safe_targets() {
         let a = NoteSummary::from_document(
-            VaultPath::new("a/n.md").unwrap(),
+            WorkspacePath::new("a/n.md").unwrap(),
             &aero_core::Document::from_text("---\ntitle: Display A\naliases: [quicksilver, '雪 山']\n---\n"),
         );
         let b = NoteSummary::from_document(
-            VaultPath::new("b/n.md").unwrap(),
+            WorkspacePath::new("b/n.md").unwrap(),
             &aero_core::Document::from_text("---\ntitle: Display B\naliases: [quicksilver]\n---\n"),
         );
         let c = Catalog::new(vec![a, b], vec![]);
@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn wiki_candidates_rank_recent_and_match_title_or_path() {
-        let p = |s| VaultPath::new(s).unwrap();
+        let p = |s| WorkspacePath::new(s).unwrap();
         let c = Catalog::new(
             vec![n("a.md", "Alpha"), n("中文/目标.md", "知识库"), n("z.md", "Zulu")],
             vec![p("z.md")],
@@ -503,7 +503,7 @@ mod tests {
     #[test]
     fn heading_catalog_orders_filters_deduplicates_and_validates_fragments() {
         let doc = aero_core::Document::from_text("# Start\n\n## 中文 C#\n\n## Start\n\n### A | B\n");
-        let c = HeadingCatalog::new(VaultPath::new("note.md").unwrap(), &doc);
+        let c = HeadingCatalog::new(WorkspacePath::new("note.md").unwrap(), &doc);
         assert_eq!(c.entries.len(), 3);
         assert_eq!(c.filter(""), vec![0, 1, 2]);
         assert_eq!(c.filter("文c"), vec![1]);
@@ -528,7 +528,7 @@ mod tests {
             assert!(trigger(source, source.find('x').unwrap() + 1).is_none());
         }
         let doc = aero_core::Document::from_text("正文一 ^first\n\n正文二 ^second\n");
-        let c = BlockCatalog::new(VaultPath::new("note.md").unwrap(), &doc, None);
+        let c = BlockCatalog::new(WorkspacePath::new("note.md").unwrap(), &doc, None);
         assert_eq!(c.filter("二"), vec![1]);
         assert_eq!(c.filter("FIR"), vec![0]);
         assert_eq!(c.filter(""), vec![0, 1]);
@@ -559,7 +559,7 @@ mod tests {
 
     #[test]
     fn embed_catalog_mixes_notes_and_attachments_without_target_collisions() {
-        let p = |s| VaultPath::new(s).unwrap();
+        let p = |s| WorkspacePath::new(s).unwrap();
         let mut c = Catalog::new(vec![n("photo.png.md", "照片说明"), n("z.md", "Z")], vec![p("z.md")]);
         c.embed_source = Some(p("a.md"));
         c.attachments =

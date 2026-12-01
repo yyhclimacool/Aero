@@ -201,16 +201,16 @@ impl Editor {
         }
         self.ensure_current_parse();
         let path = self.path.clone();
-        let vault = self.vault.clone();
+        let workspace = self.workspace.clone();
         let revision = self.doc.version();
-        let generation = super::live_sources::generation(vault.id(), cx);
+        let generation = super::live_sources::generation(workspace.id(), cx);
         let overlays = self.identity_overlays(cx);
         cx.spawn_in(window, async move |this, cx| {
             let source_path = path.clone();
             let assignment = cx
                 .background_spawn(async move {
                     let (mut resolver, source) =
-                        super::live_sources::identity_source(&vault, &source_path, overlays)?;
+                        super::live_sources::identity_source(&workspace, &source_path, overlays)?;
                     aero_core::block_refs::permanent_in(&mut resolver, &source_path, &source, block)
                 })
                 .await;
@@ -220,7 +220,7 @@ impl Editor {
                         || this.doc.version() != revision
                         || this.io.suspended
                         || this.is_deleted()
-                        || super::live_sources::generation(this.vault.id(), cx) != generation
+                        || super::live_sources::generation(this.workspace.id(), cx) != generation
                     {
                         return Err("笔记已变化，请重试".into());
                     }

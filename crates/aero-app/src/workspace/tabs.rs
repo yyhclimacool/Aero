@@ -25,7 +25,7 @@ use super::*;
 pub(super) struct Tab {
     pub(super) id: u64,
     /// 编辑器还没加载时（恢复会话）的路径；加载后以编辑器的路径为准
-    path: Option<VaultPath>,
+    path: Option<WorkspacePath>,
     pub(super) editor: Option<Entity<Editor>>,
     _subscription: Option<Subscription>,
     pub(super) preview: bool,
@@ -58,7 +58,7 @@ impl Tab {
         }
     }
 
-    pub(super) fn path<'a>(&'a self, cx: &'a App) -> Option<&'a VaultPath> {
+    pub(super) fn path<'a>(&'a self, cx: &'a App) -> Option<&'a WorkspacePath> {
         match &self.editor {
             Some(editor) => Some(editor.read(cx).path()),
             None => self.path.as_ref(),
@@ -66,7 +66,7 @@ impl Tab {
     }
 
     /// 重命名 / 移动之后：还没加载的标签页也跟着换路径。
-    pub(super) fn retarget(&mut self, map: &impl Fn(&VaultPath) -> VaultPath) {
+    pub(super) fn retarget(&mut self, map: &impl Fn(&WorkspacePath) -> WorkspacePath) {
         if let Some(path) = &self.path {
             self.path = Some(map(path));
         }
@@ -128,7 +128,7 @@ impl Render for TabDrag {
     }
 }
 
-impl VaultSession {
+impl WorkspaceSession {
     /// 当前标签页的编辑器。
     pub(super) fn editor(&self) -> Option<&Entity<Editor>> {
         self.tabs.get(self.active).and_then(|tab| tab.editor.as_ref())
@@ -139,7 +139,7 @@ impl VaultSession {
         self.tabs.iter().filter_map(|tab| tab.editor.as_ref())
     }
 
-    pub(super) fn tab_of(&self, path: &VaultPath, cx: &App) -> Option<usize> {
+    pub(super) fn tab_of(&self, path: &WorkspacePath, cx: &App) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.path(cx) == Some(path))
     }
 
@@ -148,18 +148,18 @@ impl VaultSession {
     }
 
     /// 标签页里打开着的笔记。
-    pub(super) fn opened(&self, cx: &App) -> std::collections::HashSet<VaultPath> {
+    pub(super) fn opened(&self, cx: &App) -> std::collections::HashSet<WorkspacePath> {
         self.tabs.iter().filter_map(|tab| tab.path(cx).cloned()).collect()
     }
 }
 
-impl Workspace {
+impl WorkspaceView {
     fn next_tab_id(&mut self) -> u64 {
         self.next_tab_id += 1;
         self.next_tab_id
     }
 
-    /// 新 vault 会话的第一页：空白页，随后由恢复会话或「最近修改的一篇」填上。
+    /// 新 workspace 会话的第一页：空白页，随后由恢复会话或「最近修改的一篇」填上。
     pub(super) fn first_tabs(&mut self) -> Vec<Tab> {
         vec![Tab::empty(self.next_tab_id())]
     }
@@ -167,7 +167,7 @@ impl Workspace {
     /// 打开笔记（默认规则见模块注释）。打开失败时标签页保持原样。
     pub(super) fn open_note_in(
         &mut self,
-        path: VaultPath,
+        path: WorkspacePath,
         mode: OpenIn,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -228,13 +228,13 @@ impl Workspace {
         tab.load_generation += 1;
         let generation = tab.load_generation;
         let id = tab.id;
-        let vault = open.vault.clone();
-        let source = vault.clone();
+        let workspace = open.workspace.clone();
+        let source = workspace.clone();
         let load_path = path.clone();
         let operation = crate::diagnostics::Operation::new(
             "note_open",
             crate::diagnostics::Facts {
-                doc_id: crate::diagnostics::document_id(&vault, &path),
+                doc_id: crate::diagnostics::document_id(&workspace, &path),
                 epoch: generation,
                 ..Default::default()
             },
@@ -256,7 +256,7 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = load.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let Some(open) = this.open.as_ref().filter(|o| Arc::ptr_eq(&o.vault, &vault)) else {
+                let Some(open) = this.open.as_ref().filter(|o| Arc::ptr_eq(&o.workspace, &workspace)) else {
                     operation.finish(crate::diagnostics::Outcome::Stale);
                     return;
                 };
@@ -286,7 +286,7 @@ impl Workspace {
                     "ui_build",
                     crate::diagnostics::Facts { bytes: doc.len() as u64, ..Default::default() },
                 );
-                let editor = operation.scope(|| cx.new(|cx| Editor::new(vault, path, doc, stamp, cx)));
+                let editor = operation.scope(|| cx.new(|cx| Editor::new(workspace, path, doc, stamp, cx)));
                 editor.update(cx, |e, cx| {
                     e.connect_link_preview(search, cx);
                     e.connect_images(images, cx);
@@ -320,7 +320,7 @@ impl Workspace {
 
     pub(super) fn navigate_note(
         &mut self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         navigation: Navigation,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -419,7 +419,7 @@ impl Workspace {
             .map(|tab| tab.path(cx).map(|p| p.as_str().to_owned()).unwrap_or_default())
             .collect();
         let active = open.active;
-        let ui = self.state.vaults.entry(open.vault.id().to_owned()).or_default();
+        let ui = self.state.workspaces.entry(open.workspace.id().to_owned()).or_default();
         if ui.tabs != tabs || ui.active_tab != active {
             ui.tabs = tabs;
             ui.active_tab = active;
@@ -427,18 +427,18 @@ impl Workspace {
         }
     }
 
-    /// 打开 vault 时恢复上次的标签页（只记路径，切到才加载）；没有记录就打开最近修改的一篇。
+    /// 打开 workspace 时恢复上次的标签页（只记路径，切到才加载）；没有记录就打开最近修改的一篇。
     pub(super) fn restore_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_ref() else { return };
-        let saved = self.state.vaults.get(open.vault.id()).cloned().unwrap_or_default();
-        let vault = open.vault.clone();
+        let saved = self.state.workspaces.get(open.workspace.id()).cloned().unwrap_or_default();
+        let workspace = open.workspace.clone();
         let mut tabs = Vec::new();
         let mut active = 0;
         for (ix, rel) in saved.tabs.iter().enumerate() {
             let path = match rel.as_str() {
                 "" => None,
-                rel => match VaultPath::new(rel) {
-                    Ok(path) if vault.exists(&path) => Some(path),
+                rel => match WorkspacePath::new(rel) {
+                    Ok(path) if workspace.exists(&path) => Some(path),
                     _ => continue,
                 },
             };
@@ -450,16 +450,16 @@ impl Workspace {
             tabs.push(tab);
         }
         if tabs.is_empty() {
-            // Finding the newest note walks the whole vault. Let the window paint
+            // Finding the newest note walks the whole workspace. Let the window paint
             // first, and never let a late result replace a tab the user chose.
             let placeholder = self.open.as_ref().unwrap().tabs[0].id;
             cx.spawn_in(window, async move |this, cx| {
-                let scan = vault.clone();
+                let scan = workspace.clone();
                 let path = cx.background_spawn(async move { most_recent_note(&scan) }).await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     let Some(open) = this.open.as_ref() else { return };
                     if this.session_busy()
-                        || !Arc::ptr_eq(&open.vault, &vault)
+                        || !Arc::ptr_eq(&open.workspace, &workspace)
                         || open.tabs.len() != 1
                         || open.tabs[0].id != placeholder
                         || open.tabs[0].path(cx).is_some()
@@ -568,7 +568,7 @@ impl Workspace {
     /// 某篇笔记不能再显示了（移进废纸篓、撤销新建）：拿掉显示它的标签页。返回拿掉的是第几页。
     pub(super) fn drop_tab_showing(
         &mut self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
@@ -737,7 +737,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         while let Some(path) = self.open.as_mut().and_then(|open| open.closed.pop()) {
-            if self.open.as_ref().is_some_and(|open| open.vault.exists(&path)) {
+            if self.open.as_ref().is_some_and(|open| open.workspace.exists(&path)) {
                 self.open_note_in(path, OpenIn::NewTab, window, cx);
                 return;
             }
@@ -776,7 +776,11 @@ impl Workspace {
 
     // ---- 标签条 ----
 
-    pub(super) fn render_tab_strip(&self, open: &VaultSession, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_tab_strip(
+        &self,
+        open: &WorkspaceSession,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tabs: Vec<AnyElement> = open
             .tabs
             .iter()

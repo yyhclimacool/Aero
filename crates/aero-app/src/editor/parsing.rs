@@ -6,7 +6,7 @@ const LOCAL_BYTES: usize = 64 * 1024;
 impl Editor {
     pub(super) fn refresh_parse(&mut self, cx: &mut Context<Self>) {
         let facts = crate::diagnostics::Facts {
-            doc_id: crate::diagnostics::document_id(&self.vault, &self.path),
+            doc_id: crate::diagnostics::document_id(&self.workspace, &self.path),
             version: self.doc.version(),
             bytes: self.doc.len() as u64,
             ..Default::default()
@@ -51,7 +51,7 @@ impl Editor {
         let operation = crate::diagnostics::Operation::new(
             "parse_background",
             crate::diagnostics::Facts {
-                doc_id: crate::diagnostics::document_id(&self.vault, &path),
+                doc_id: crate::diagnostics::document_id(&self.workspace, &path),
                 version: snapshot.version(),
                 epoch,
                 bytes: self.doc.len() as u64,
@@ -106,7 +106,7 @@ impl Editor {
         version: u64,
         parsed: aero_core::ParseOutput,
         epoch: u64,
-        path: &VaultPath,
+        path: &WorkspacePath,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {

@@ -174,8 +174,8 @@ impl Drop for OperationInner {
 }
 
 /// The keyed fingerprint is never written. Only sequential, per-process IDs leave memory.
-pub fn document_id(vault: &aero_core::Vault, path: &aero_core::VaultPath) -> u64 {
-    RECORDER.get().map_or(0, |r| r.object_id(&(vault.root(), path.as_str())))
+pub fn document_id(workspace: &aero_core::Workspace, path: &aero_core::WorkspacePath) -> u64 {
+    RECORDER.get().map_or(0, |r| r.object_id(&(workspace.root(), path.as_str())))
 }
 
 /// Fast paths are aggregated at most once per five seconds per category.

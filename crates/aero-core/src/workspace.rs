@@ -1,6 +1,6 @@
-//! Vault：一个普通文件夹（方案第 5 节）。
+//! Workspace：一个普通文件夹（方案第 5 节）。
 //!
-//! 只负责路径、枚举笔记、读取与原子写入。索引与缓存不在 vault 内（5.3），这里不涉及。
+//! 只负责路径、枚举笔记、读取与原子写入。索引与缓存不在 workspace 内（5.3），这里不涉及。
 
 use std::fmt;
 use std::fs;
@@ -12,26 +12,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::document::Document;
 
-/// vault 内的相对路径：`/` 分隔、无前导 `/`、无 `.`/`..` 分量。
+/// workspace 内的相对路径：`/` 分隔、无前导 `/`、无 `.`/`..` 分量。
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct VaultPath(String);
+pub struct WorkspacePath(String);
 
-impl VaultPath {
+impl WorkspacePath {
     /// 将分隔符规范化为 `/`，并移除可选的前导 `./`。
     ///
     /// # Errors
     ///
     /// 拒绝空路径、带前导或尾随分隔符的路径，以及空段、`.` 或 `..` 路径段。
-    pub fn new(s: &str) -> Result<Self, VaultError> {
+    pub fn new(s: &str) -> Result<Self, WorkspaceError> {
         let s = s.replace('\\', "/");
         let s = s.strip_prefix("./").unwrap_or(&s);
         if s.is_empty() || s.starts_with('/') || s.ends_with('/') {
-            return Err(VaultError::InvalidPath(s.to_owned()));
+            return Err(WorkspaceError::InvalidPath(s.to_owned()));
         }
         if s.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
-            return Err(VaultError::InvalidPath(s.to_owned()));
+            return Err(WorkspaceError::InvalidPath(s.to_owned()));
         }
-        Ok(VaultPath(s.to_owned()))
+        Ok(WorkspacePath(s.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -44,9 +44,10 @@ impl VaultPath {
         p
     }
 
-    pub fn from_fs(root: &Path, path: &Path) -> Result<Self, VaultError> {
-        let rel = path.strip_prefix(root).map_err(|_| VaultError::InvalidPath(path.display().to_string()))?;
-        let s = rel.to_str().ok_or_else(|| VaultError::InvalidPath(path.display().to_string()))?;
+    pub fn from_fs(root: &Path, path: &Path) -> Result<Self, WorkspaceError> {
+        let rel =
+            path.strip_prefix(root).map_err(|_| WorkspaceError::InvalidPath(path.display().to_string()))?;
+        let s = rel.to_str().ok_or_else(|| WorkspaceError::InvalidPath(path.display().to_string()))?;
         Self::new(s)
     }
 
@@ -65,18 +66,18 @@ impl VaultPath {
         name.strip_suffix(".md").unwrap_or(name)
     }
 
-    /// 所在目录（vault 根为空串）
+    /// 所在目录（workspace 根为空串）
     pub fn parent(&self) -> &str {
         self.0.rsplit_once('/').map_or("", |(d, _)| d)
     }
 
     /// 该笔记的附件目录 `<note>.assets/`（5.4）
-    pub fn assets_dir(&self) -> Option<VaultPath> {
-        self.is_note().then(|| VaultPath(format!("{}.assets", self.0.strip_suffix(".md").unwrap())))
+    pub fn assets_dir(&self) -> Option<WorkspacePath> {
+        self.is_note().then(|| WorkspacePath(format!("{}.assets", self.0.strip_suffix(".md").unwrap())))
     }
 }
 
-impl fmt::Display for VaultPath {
+impl fmt::Display for WorkspacePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -92,19 +93,19 @@ pub struct FileStamp {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum VaultError {
+pub enum WorkspaceError {
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("invalid vault path {0:?}")]
+    #[error("invalid workspace path {0:?}")]
     InvalidPath(String),
     #[error("{0} is not a directory")]
     NotADirectory(PathBuf),
-    #[error(".aero/vault.toml: {0}")]
-    Config(String),
+    #[error("{path}: {message}")]
+    Config { path: PathBuf, message: String },
     #[error("{path}: not valid UTF-8")]
     Utf8 { path: PathBuf },
     #[error("walk: {0}")]
@@ -112,59 +113,88 @@ pub enum VaultError {
     #[error("{0} already exists")]
     AlreadyExists(String),
     #[error("文件版本冲突：{0}")]
-    VersionConflict(VaultPath),
+    VersionConflict(WorkspacePath),
 }
 
-fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> VaultError + '_ {
-    move |source| VaultError::Io { path: path.to_path_buf(), source }
+fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> WorkspaceError + '_ {
+    move |source| WorkspaceError::Io { path: path.to_path_buf(), source }
 }
 
-/// `.aero/vault.toml`（5.2）
+/// `.aero/workspace.toml`（5.2）
 #[derive(Debug, Serialize, Deserialize)]
-struct VaultToml {
-    vault_id: String,
+struct WorkspaceToml {
+    #[serde(alias = "vault_id")]
+    workspace_id: String,
     format: u32,
 }
 
-const VAULT_FORMAT: u32 = 1;
+const WORKSPACE_FORMAT: u32 = 1;
+
+impl WorkspaceToml {
+    fn read(path: &Path) -> Result<Option<Self>, WorkspaceError> {
+        let source = match fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_err(path)(error)),
+        };
+        let config: Self = toml::from_str(&source).map_err(|e| Self::error(path, e.to_string()))?;
+        if config.format > WORKSPACE_FORMAT {
+            return Err(Self::error(
+                path,
+                format!("format {} is newer than supported {WORKSPACE_FORMAT}", config.format),
+            ));
+        }
+        Ok(Some(config))
+    }
+
+    fn error(path: &Path, message: String) -> WorkspaceError {
+        WorkspaceError::Config { path: path.to_path_buf(), message }
+    }
+}
 
 #[derive(Debug, Clone)]
-pub struct Vault {
+pub struct Workspace {
     root: PathBuf,
     id: String,
 }
 
-impl Vault {
-    /// 打开已有文件夹。首次打开时写入 `.aero/vault.toml`，以便后续定位同一个索引。
+impl Workspace {
+    /// 打开已有文件夹。首次打开时写入 `.aero/workspace.toml`，以便后续定位同一个索引。
     ///
     /// # Errors
     ///
     /// 根目录不存在、配置格式不受支持，或读取、创建配置失败时返回错误。
-    pub fn open(root: impl AsRef<Path>) -> Result<Vault, VaultError> {
+    pub fn open(root: impl AsRef<Path>) -> Result<Workspace, WorkspaceError> {
         let root = root.as_ref();
         if !root.is_dir() {
-            return Err(VaultError::NotADirectory(root.to_path_buf()));
+            return Err(WorkspaceError::NotADirectory(root.to_path_buf()));
         }
         let root = root.canonicalize().map_err(io_err(root))?;
-        let cfg_path = root.join(".aero").join("vault.toml");
-        let id = if cfg_path.exists() {
-            let s = fs::read_to_string(&cfg_path).map_err(io_err(&cfg_path))?;
-            let cfg: VaultToml = toml::from_str(&s).map_err(|e| VaultError::Config(e.to_string()))?;
-            if cfg.format > VAULT_FORMAT {
-                return Err(VaultError::Config(format!(
-                    "format {} is newer than supported {VAULT_FORMAT}",
-                    cfg.format
-                )));
+        let config_dir = root.join(".aero");
+        let path = config_dir.join("workspace.toml");
+        if let Some(config) = WorkspaceToml::read(&path)? {
+            return Ok(Self { root, id: config.workspace_id });
+        }
+        // The existing ID still locates the index, UI state, and transaction journal.
+        if let Some(config) = WorkspaceToml::read(&config_dir.join("vault.toml"))? {
+            return Ok(Self { root, id: config.workspace_id });
+        }
+
+        let config =
+            WorkspaceToml { workspace_id: ulid::Ulid::generate().to_string(), format: WORKSPACE_FORMAT };
+        fs::create_dir_all(&config_dir).map_err(io_err(&config_dir))?;
+        let body = toml::to_string(&config).map_err(|e| WorkspaceToml::error(&path, e.to_string()))?;
+        match atomic_write(&path, body.as_bytes(), false, || Ok(())) {
+            Ok(()) => Ok(Self { root, id: config.workspace_id }),
+            Err(WorkspaceError::Io { path, source })
+                if source.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                // Another opener published the configuration first.
+                let config = WorkspaceToml::read(&path)?.ok_or(WorkspaceError::Io { path, source })?;
+                Ok(Self { root, id: config.workspace_id })
             }
-            cfg.vault_id
-        } else {
-            let cfg = VaultToml { vault_id: ulid::Ulid::generate().to_string(), format: VAULT_FORMAT };
-            fs::create_dir_all(cfg_path.parent().unwrap()).map_err(io_err(&cfg_path))?;
-            let body = toml::to_string(&cfg).map_err(|e| VaultError::Config(e.to_string()))?;
-            atomic_write(&cfg_path, body.as_bytes(), true, || Ok(()))?;
-            cfg.vault_id
-        };
-        Ok(Vault { root, id })
+            Err(error) => Err(error),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -176,7 +206,7 @@ impl Vault {
         &self.id
     }
 
-    pub fn fs_path(&self, p: &VaultPath) -> PathBuf {
+    pub fn fs_path(&self, p: &WorkspacePath) -> PathBuf {
         p.to_fs(&self.root)
     }
 
@@ -186,16 +216,16 @@ impl Vault {
     /// # Errors
     ///
     /// 目录遍历失败、忽略规则无法读取或笔记路径无法转换时返回错误。
-    pub fn notes(&self) -> Result<Vec<VaultPath>, VaultError> {
+    pub fn notes(&self) -> Result<Vec<WorkspacePath>, WorkspaceError> {
         Ok(self.notes_cancellable(|| false)?.expect("uncancellable enumeration"))
     }
 
     /// Enumerate notes with cooperative cancellation between directory entries.
-    /// `None` means cancelled, never an empty/partial snapshot of the vault.
+    /// `None` means cancelled, never an empty/partial snapshot of the workspace.
     pub fn notes_cancellable(
         &self,
         mut cancelled: impl FnMut() -> bool,
-    ) -> Result<Option<Vec<VaultPath>>, VaultError> {
+    ) -> Result<Option<Vec<WorkspacePath>>, WorkspaceError> {
         if cancelled() {
             return Ok(None);
         }
@@ -205,7 +235,7 @@ impl Vault {
         if custom.is_file()
             && let Some(e) = wb.add_ignore(&custom)
         {
-            return Err(VaultError::Walk(e.to_string()));
+            return Err(WorkspaceError::Walk(e.to_string()));
         }
         wb.filter_entry(|e| {
             let is_dir = e.file_type().is_some_and(|t| t.is_dir());
@@ -216,33 +246,33 @@ impl Vault {
             if cancelled() {
                 return Ok(None);
             }
-            let entry = entry.map_err(|e| VaultError::Walk(e.to_string()))?;
+            let entry = entry.map_err(|e| WorkspaceError::Walk(e.to_string()))?;
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
             if entry.path().extension().is_some_and(|x| x == "md") {
-                out.push(VaultPath::from_fs(&self.root, entry.path())?);
+                out.push(WorkspacePath::from_fs(&self.root, entry.path())?);
             }
         }
         out.sort();
         Ok(Some(out))
     }
 
-    pub fn folders(&self) -> Result<Vec<VaultPath>, VaultError> {
+    pub fn folders(&self) -> Result<Vec<WorkspacePath>, WorkspaceError> {
         let mut walk = ignore::WalkBuilder::new(&self.root);
         walk.hidden(true).git_ignore(true).require_git(false).follow_links(false);
         let custom = self.root.join(".aero/ignore");
         if custom.is_file()
             && let Some(error) = walk.add_ignore(custom)
         {
-            return Err(VaultError::Walk(error.to_string()));
+            return Err(WorkspaceError::Walk(error.to_string()));
         }
         walk.filter_entry(|e| !e.file_name().to_str().is_some_and(|name| name.ends_with(".assets")));
         let mut folders = Vec::new();
         for entry in walk.build() {
-            let entry = entry.map_err(|e| VaultError::Walk(e.to_string()))?;
+            let entry = entry.map_err(|e| WorkspaceError::Walk(e.to_string()))?;
             if entry.depth() > 0 && entry.file_type().is_some_and(|t| t.is_dir()) {
-                folders.push(VaultPath::from_fs(&self.root, entry.path())?);
+                folders.push(WorkspacePath::from_fs(&self.root, entry.path())?);
             }
         }
         folders.sort();
@@ -253,8 +283,8 @@ impl Vault {
     ///
     /// # Errors
     ///
-    /// 文件不存在或无法读取内容、文件元数据时返回 [`VaultError::Io`]。
-    pub fn read_bytes(&self, p: &VaultPath) -> Result<(Vec<u8>, FileStamp), VaultError> {
+    /// 文件不存在或无法读取内容、文件元数据时返回 [`WorkspaceError::Io`]。
+    pub fn read_bytes(&self, p: &WorkspacePath) -> Result<(Vec<u8>, FileStamp), WorkspaceError> {
         let path = self.fs_path(p);
         let bytes = fs::read(&path).map_err(io_err(&path))?;
         let meta = fs::metadata(&path).map_err(io_err(&path))?;
@@ -270,15 +300,15 @@ impl Vault {
     ///
     /// # Errors
     ///
-    /// 传播 [`Self::read_bytes`] 的错误。文件内容不是 UTF-8 时返回 [`VaultError::Utf8`]。
-    pub fn read(&self, p: &VaultPath) -> Result<(Document, FileStamp), VaultError> {
+    /// 传播 [`Self::read_bytes`] 的错误。文件内容不是 UTF-8 时返回 [`WorkspaceError::Utf8`]。
+    pub fn read(&self, p: &WorkspacePath) -> Result<(Document, FileStamp), WorkspaceError> {
         let (bytes, stamp) = self.read_bytes(p)?;
-        let doc = Document::from_bytes(&bytes).map_err(|_| VaultError::Utf8 { path: self.fs_path(p) })?;
+        let doc = Document::from_bytes(&bytes).map_err(|_| WorkspaceError::Utf8 { path: self.fs_path(p) })?;
         Ok((doc, stamp))
     }
 
     /// 只取 mtime 与大小（不读内容），用于快速判断文件是否可能变过。
-    pub fn stat(&self, p: &VaultPath) -> Result<(SystemTime, u64), VaultError> {
+    pub fn stat(&self, p: &WorkspacePath) -> Result<(SystemTime, u64), WorkspaceError> {
         let path = self.fs_path(p);
         let meta = fs::metadata(&path).map_err(io_err(&path))?;
         Ok((meta.modified().map_err(io_err(&path))?, meta.len()))
@@ -289,7 +319,7 @@ impl Vault {
     /// # Errors
     ///
     /// 创建目录、写入、替换或读取写入后的文件元数据失败时返回错误。
-    pub fn write_bytes(&self, p: &VaultPath, bytes: &[u8]) -> Result<FileStamp, VaultError> {
+    pub fn write_bytes(&self, p: &WorkspacePath, bytes: &[u8]) -> Result<FileStamp, WorkspaceError> {
         self.write_bytes_impl(p, bytes, true, || Ok(()))
     }
 
@@ -301,16 +331,16 @@ impl Vault {
     /// or staging or publishing the replacement failed.
     pub fn replace_bytes(
         &self,
-        p: &VaultPath,
+        p: &WorkspacePath,
         expected: &[u8],
         bytes: &[u8],
-    ) -> Result<FileStamp, VaultError> {
+    ) -> Result<FileStamp, WorkspaceError> {
         self.validate_local_path(p)?;
         let path = self.fs_path(p);
         self.write_bytes_impl(p, bytes, true, || {
             self.validate_local_path(p)?;
             if fs::read(&path).map_err(io_err(&path))? != expected {
-                return Err(VaultError::VersionConflict(p.clone()));
+                return Err(WorkspaceError::VersionConflict(p.clone()));
             }
             if fs::metadata(&path).map_err(io_err(&path))?.permissions().readonly() {
                 return Err(io_err(&path)(std::io::Error::new(
@@ -327,18 +357,18 @@ impl Vault {
     /// # Errors
     ///
     /// 目标已存在、路径经过符号链接，或写入和读取元数据失败时返回错误。
-    pub fn create_bytes(&self, p: &VaultPath, bytes: &[u8]) -> Result<FileStamp, VaultError> {
+    pub fn create_bytes(&self, p: &WorkspacePath, bytes: &[u8]) -> Result<FileStamp, WorkspaceError> {
         self.validate_local_path(p)?;
         self.write_bytes_impl(p, bytes, false, || Ok(()))
     }
 
     fn write_bytes_impl(
         &self,
-        p: &VaultPath,
+        p: &WorkspacePath,
         bytes: &[u8],
         overwrite: bool,
-        before_publish: impl FnOnce() -> Result<(), VaultError>,
-    ) -> Result<FileStamp, VaultError> {
+        before_publish: impl FnOnce() -> Result<(), WorkspaceError>,
+    ) -> Result<FileStamp, WorkspaceError> {
         let path = self.fs_path(p);
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(io_err(dir))?;
@@ -352,7 +382,7 @@ impl Vault {
         })
     }
 
-    pub fn write(&self, p: &VaultPath, doc: &Document) -> Result<FileStamp, VaultError> {
+    pub fn write(&self, p: &WorkspacePath, doc: &Document) -> Result<FileStamp, WorkspaceError> {
         self.write_bytes(p, &doc.to_bytes())
     }
 
@@ -362,7 +392,7 @@ impl Vault {
     /// # Errors
     ///
     /// 源或目标路径无效、目标已存在，或移动文件及其附件失败时返回错误。
-    pub fn rename(&self, from: &VaultPath, to: &VaultPath) -> Result<(), VaultError> {
+    pub fn rename(&self, from: &WorkspacePath, to: &WorkspacePath) -> Result<(), WorkspaceError> {
         if from == to {
             return Ok(());
         }
@@ -398,7 +428,11 @@ impl Vault {
         Ok(())
     }
 
-    pub(crate) fn validate_rename(&self, from: &VaultPath, to: &VaultPath) -> Result<(), VaultError> {
+    pub(crate) fn validate_rename(
+        &self,
+        from: &WorkspacePath,
+        to: &WorkspacePath,
+    ) -> Result<(), WorkspaceError> {
         self.validate_local_path(from)?;
         self.validate_local_path(to)?;
         let source = self.fs_path(from);
@@ -406,7 +440,7 @@ impl Vault {
         if (!meta.is_file() && !meta.is_dir())
             || (meta.is_dir() && to.as_str().starts_with(&format!("{from}/")))
         {
-            return Err(VaultError::InvalidPath(from.to_string()));
+            return Err(WorkspaceError::InvalidPath(from.to_string()));
         }
         let mut destinations = vec![to.clone()];
         if meta.is_file()
@@ -415,7 +449,7 @@ impl Vault {
             self.validate_local_path(&a)?;
             if let Ok(meta) = fs::symlink_metadata(self.fs_path(&a)) {
                 if !meta.is_dir() {
-                    return Err(VaultError::InvalidPath(a.to_string()));
+                    return Err(WorkspaceError::InvalidPath(a.to_string()));
                 }
                 self.validate_local_path(&b)?;
                 destinations.push(b);
@@ -424,7 +458,7 @@ impl Vault {
         for destination in destinations {
             let path = self.fs_path(&destination);
             match fs::symlink_metadata(&path) {
-                Ok(_) => return Err(VaultError::AlreadyExists(destination.to_string())),
+                Ok(_) => return Err(WorkspaceError::AlreadyExists(destination.to_string())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(io_err(&path)(e)),
             }
@@ -432,13 +466,13 @@ impl Vault {
         Ok(())
     }
 
-    pub fn validate_local_path(&self, path: &VaultPath) -> Result<(), VaultError> {
+    pub fn validate_local_path(&self, path: &WorkspacePath) -> Result<(), WorkspaceError> {
         let mut current = self.root.clone();
         for part in path.as_str().split('/') {
             current.push(part);
             match fs::symlink_metadata(&current) {
                 Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(VaultError::InvalidPath(path.to_string()));
+                    return Err(WorkspaceError::InvalidPath(path.to_string()));
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
@@ -449,7 +483,7 @@ impl Vault {
     }
 
     /// 笔记是否已存在（用于重命名前的校验与生成不冲突的名字）。
-    pub fn exists(&self, p: &VaultPath) -> bool {
+    pub fn exists(&self, p: &WorkspacePath) -> bool {
         self.fs_path(p).exists()
     }
 }
@@ -548,8 +582,8 @@ fn atomic_write(
     path: &Path,
     bytes: &[u8],
     overwrite: bool,
-    before_publish: impl FnOnce() -> Result<(), VaultError>,
-) -> Result<(), VaultError> {
+    before_publish: impl FnOnce() -> Result<(), WorkspaceError>,
+) -> Result<(), WorkspaceError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = dir.join(format!(".{name}.aero-tmp-{}-{}", std::process::id(), ulid::Ulid::generate()));
@@ -581,15 +615,15 @@ mod tests {
     #[test]
     fn create_bytes_never_overwrites_existing_file_or_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
-        let path = VaultPath::new("backup.md").unwrap();
-        vault.create_bytes(&path, b"first complete version").unwrap();
-        assert!(vault.create_bytes(&path, b"second").is_err());
-        assert_eq!(fs::read(vault.fs_path(&path)).unwrap(), b"first complete version");
-        let folder = VaultPath::new("folder.md").unwrap();
-        fs::create_dir(vault.fs_path(&folder)).unwrap();
-        assert!(vault.create_bytes(&folder, b"text").is_err());
-        assert!(vault.fs_path(&folder).is_dir());
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let path = WorkspacePath::new("backup.md").unwrap();
+        workspace.create_bytes(&path, b"first complete version").unwrap();
+        assert!(workspace.create_bytes(&path, b"second").is_err());
+        assert_eq!(fs::read(workspace.fs_path(&path)).unwrap(), b"first complete version");
+        let folder = WorkspacePath::new("folder.md").unwrap();
+        fs::create_dir(workspace.fs_path(&folder)).unwrap();
+        assert!(workspace.create_bytes(&folder, b"text").is_err());
+        assert!(workspace.fs_path(&folder).is_dir());
         assert!(
             !fs::read_dir(dir.path())
                 .unwrap()
@@ -603,9 +637,9 @@ mod tests {
         for index in 0..20 {
             fs::write(dir.path().join(format!("{index}.md")), "body\n").unwrap();
         }
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         let mut visited = 0;
-        let cancelled = vault
+        let cancelled = workspace
             .notes_cancellable(|| {
                 visited += 1;
                 visited == 5
@@ -613,25 +647,25 @@ mod tests {
             .unwrap();
         assert!(cancelled.is_none());
         assert_eq!(visited, 5, "stop during the walk instead of after enumerating everything");
-        assert_eq!(vault.notes_cancellable(|| false).unwrap().unwrap(), vault.notes().unwrap());
-        assert_eq!(vault.notes().unwrap().len(), 20);
+        assert_eq!(workspace.notes_cancellable(|| false).unwrap().unwrap(), workspace.notes().unwrap());
+        assert_eq!(workspace.notes().unwrap().len(), 20);
     }
 
     #[test]
-    fn vault_path_rules() {
-        assert_eq!(VaultPath::new("a/b.md").unwrap().as_str(), "a/b.md");
-        assert_eq!(VaultPath::new("./a\\b.md").unwrap().as_str(), "a/b.md");
-        assert!(VaultPath::new("/abs.md").is_err());
-        assert!(VaultPath::new("a/../b.md").is_err());
-        assert!(VaultPath::new("").is_err());
-        assert!(VaultPath::new("a//b.md").is_err());
+    fn workspace_path_rules() {
+        assert_eq!(WorkspacePath::new("a/b.md").unwrap().as_str(), "a/b.md");
+        assert_eq!(WorkspacePath::new("./a\\b.md").unwrap().as_str(), "a/b.md");
+        assert!(WorkspacePath::new("/abs.md").is_err());
+        assert!(WorkspacePath::new("a/../b.md").is_err());
+        assert!(WorkspacePath::new("").is_err());
+        assert!(WorkspacePath::new("a//b.md").is_err());
 
-        let p = VaultPath::new("rust/ripgrep.md").unwrap();
+        let p = WorkspacePath::new("rust/ripgrep.md").unwrap();
         assert_eq!(p.stem(), "ripgrep");
         assert_eq!(p.parent(), "rust");
         assert_eq!(p.assets_dir().unwrap().as_str(), "rust/ripgrep.assets");
-        assert_eq!(VaultPath::new("x.md").unwrap().parent(), "");
-        assert_eq!(VaultPath::new("img.png").unwrap().assets_dir(), None);
+        assert_eq!(WorkspacePath::new("x.md").unwrap().parent(), "");
+        assert_eq!(WorkspacePath::new("img.png").unwrap().assets_dir(), None);
     }
 
     #[test]
@@ -647,16 +681,16 @@ mod tests {
         fs::write(root.join(".gitignore"), "build/\n").unwrap();
         fs::write(root.join("image.png"), b"\x89PNG").unwrap();
 
-        let v = Vault::open(root).unwrap();
+        let v = Workspace::open(root).unwrap();
         assert_eq!(v.id().len(), 26);
-        assert!(root.join(".aero/vault.toml").is_file());
+        assert!(root.join(".aero/workspace.toml").is_file());
         // 再次打开读到同一个 id
-        assert_eq!(Vault::open(root).unwrap().id(), v.id());
+        assert_eq!(Workspace::open(root).unwrap().id(), v.id());
 
         let notes = v.notes().unwrap();
         assert_eq!(notes.iter().map(|p| p.as_str()).collect::<Vec<_>>(), ["daily.md", "rust/ripgrep.md"]);
 
-        let p = VaultPath::new("rust/ripgrep.md").unwrap();
+        let p = WorkspacePath::new("rust/ripgrep.md").unwrap();
         let (doc, stamp) = v.read(&p).unwrap();
         assert_eq!(doc.to_string(), "# rg\n");
         assert_eq!(stamp.size, 5);
@@ -674,9 +708,24 @@ mod tests {
         assert!(leftovers.is_empty());
 
         // 写到不存在的目录
-        let q = VaultPath::new("new/dir/note.md").unwrap();
+        let q = WorkspacePath::new("new/dir/note.md").unwrap();
         v.write_bytes(&q, b"x\n").unwrap();
         assert!(v.notes().unwrap().contains(&q));
+    }
+
+    #[test]
+    fn open_reuses_id_from_legacy_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".aero");
+        fs::create_dir(&config_dir).unwrap();
+        let legacy = config_dir.join("vault.toml");
+        let id = ulid::Ulid::generate().to_string();
+        let source = format!("vault_id = '{id}'\nformat = 1\n");
+        fs::write(&legacy, &source).unwrap();
+
+        assert_eq!(Workspace::open(dir.path()).unwrap().id(), id);
+        assert!(!config_dir.join("workspace.toml").exists());
+        assert_eq!(fs::read_to_string(legacy).unwrap(), source);
     }
 
     #[test]
@@ -687,16 +736,16 @@ mod tests {
         fs::write(root.join("a.md"), "A\n").unwrap();
         fs::write(root.join("a.assets/img.png"), b"png").unwrap();
         fs::write(root.join("taken.md"), "T\n").unwrap();
-        let v = Vault::open(root).unwrap();
-        let a = VaultPath::new("a.md").unwrap();
+        let v = Workspace::open(root).unwrap();
+        let a = WorkspacePath::new("a.md").unwrap();
 
         // 目标已存在：拒绝，且什么都没动
-        let taken = VaultPath::new("taken.md").unwrap();
-        assert!(matches!(v.rename(&a, &taken), Err(VaultError::AlreadyExists(_))));
+        let taken = WorkspacePath::new("taken.md").unwrap();
+        assert!(matches!(v.rename(&a, &taken), Err(WorkspaceError::AlreadyExists(_))));
         assert!(root.join("a.md").is_file());
 
         // 移到子目录：目录自动创建，附件目录跟着走
-        let b = VaultPath::new("sub/b.md").unwrap();
+        let b = WorkspacePath::new("sub/b.md").unwrap();
         v.rename(&a, &b).unwrap();
         assert!(!root.join("a.md").exists());
         assert!(!root.join("a.assets").exists());
@@ -714,9 +763,9 @@ mod tests {
         }
         fs::write(dir.path().join("with-note/n.md"), b"body").unwrap();
         fs::write(dir.path().join(".gitignore"), b"ignored/\n").unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         assert_eq!(
-            vault.folders().unwrap().iter().map(VaultPath::as_str).collect::<Vec<_>>(),
+            workspace.folders().unwrap().iter().map(WorkspacePath::as_str).collect::<Vec<_>>(),
             ["empty", "empty/nested", "with-note"]
         );
     }
@@ -727,11 +776,11 @@ mod tests {
         fs::create_dir_all(dir.path().join("folder/empty")).unwrap();
         fs::write(dir.path().join("folder/n.md"), b"note").unwrap();
         fs::create_dir(dir.path().join("taken")).unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
-        let from = VaultPath::new("folder").unwrap();
-        assert!(vault.rename(&from, &VaultPath::new("folder/child").unwrap()).is_err());
-        assert!(vault.rename(&from, &VaultPath::new("taken").unwrap()).is_err());
-        vault.rename(&from, &VaultPath::new("moved").unwrap()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let from = WorkspacePath::new("folder").unwrap();
+        assert!(workspace.rename(&from, &WorkspacePath::new("folder/child").unwrap()).is_err());
+        assert!(workspace.rename(&from, &WorkspacePath::new("taken").unwrap()).is_err());
+        workspace.rename(&from, &WorkspacePath::new("moved").unwrap()).unwrap();
         assert!(dir.path().join("moved/empty").is_dir());
         assert_eq!(fs::read(dir.path().join("moved/n.md")).unwrap(), b"note");
         assert!(!dir.path().join("folder").exists());
@@ -746,15 +795,15 @@ mod tests {
         fs::write(outside.path().join("n.md"), b"outside").unwrap();
         fs::write(dir.path().join("n.md"), b"inside").unwrap();
         symlink(outside.path(), dir.path().join("escape")).unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         assert!(
-            vault
-                .rename(&VaultPath::new("escape/n.md").unwrap(), &VaultPath::new("moved.md").unwrap())
+            workspace
+                .rename(&WorkspacePath::new("escape/n.md").unwrap(), &WorkspacePath::new("moved.md").unwrap())
                 .is_err()
         );
         assert!(
-            vault
-                .rename(&VaultPath::new("n.md").unwrap(), &VaultPath::new("escape/new.md").unwrap())
+            workspace
+                .rename(&WorkspacePath::new("n.md").unwrap(), &WorkspacePath::new("escape/new.md").unwrap())
                 .is_err()
         );
         assert_eq!(fs::read(outside.path().join("n.md")).unwrap(), b"outside");
@@ -767,9 +816,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("note.assets")).unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
-        let path = VaultPath::new("note.assets/diagram.svg").unwrap();
-        assert!(vault.create_bytes(&path, b"<svg/>").is_err());
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let path = WorkspacePath::new("note.assets/diagram.svg").unwrap();
+        assert!(workspace.create_bytes(&path, b"<svg/>").is_err());
         assert!(!outside.path().join("diagram.svg").exists());
     }
 
@@ -782,7 +831,7 @@ mod tests {
         fs::create_dir_all(root.join("drafts")).unwrap();
         fs::write(root.join("drafts/x.md"), "").unwrap();
         fs::write(root.join("y.md"), "").unwrap();
-        let v = Vault::open(root).unwrap();
+        let v = Workspace::open(root).unwrap();
         assert_eq!(v.notes().unwrap().iter().map(|p| p.as_str()).collect::<Vec<_>>(), ["y.md"]);
     }
 

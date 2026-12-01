@@ -2,7 +2,7 @@
 //!
 //! - [`zvec_fts::ZvecFts`]：`FullTextIndex` 的 zvec 实现（ADR 0003）
 //! - [`meta::Meta`]：SQLite 元数据（10.2 的 M1b 子集）
-//! - [`indexer::Indexer`]：vault → 块 → 索引的增量管线，含搜索入口
+//! - [`indexer::Indexer`]：workspace → 块 → 索引的增量管线，含搜索入口
 //!
 //! 全部 API 同步阻塞；UI 层放到后台线程。
 

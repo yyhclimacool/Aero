@@ -295,7 +295,7 @@ const ZH: &[&str] = &[
 ];
 const EN: &[&str] = &[
     "the", "rope", "anchor", "block", "tree", "parse", "render", "gpui", "comrak", "zvec", "markdown", "note",
-    "vault", "index", "search", "latency", "memory", "snapshot", "undo", "cursor", "selection", "line", "byte",
+    "Workspace", "index", "search", "latency", "memory", "snapshot", "undo", "cursor", "selection", "line", "byte",
     "char", "grapheme", "editor", "keystroke", "frame", "budget", "background", "thread", "diff", "id",
 ];
 

@@ -1,20 +1,20 @@
 //! Logical parent/order relationships are derived from file-owned metadata.
 use crate::identity::{self, Metadata, Patch};
 use crate::transaction::FileChange;
-use crate::{Document, Vault, VaultPath};
+use crate::{Document, Workspace, WorkspacePath};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct Note {
-    pub path: VaultPath,
+    pub path: WorkspacePath,
     pub title: String,
     pub metadata: Result<Metadata, String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Row {
-    pub path: VaultPath,
+    pub path: WorkspacePath,
     pub depth: usize,
     pub issue: Option<String>,
 }
@@ -104,8 +104,8 @@ pub fn rows(notes: &[Note]) -> Vec<Row> {
 }
 
 fn sibling_order(
-    (left_order, left_title, left_path): (Option<i64>, &str, &VaultPath),
-    (right_order, right_title, right_path): (Option<i64>, &str, &VaultPath),
+    (left_order, left_title, left_path): (Option<i64>, &str, &WorkspacePath),
+    (right_order, right_title, right_path): (Option<i64>, &str, &WorkspacePath),
 ) -> Ordering {
     left_order
         .is_none()
@@ -143,20 +143,20 @@ fn natural(value: &str) -> String {
 }
 
 pub fn child(
-    vault: &Vault,
-    parent_path: &VaultPath,
+    workspace: &Workspace,
+    parent_path: &WorkspacePath,
     parent: &Document,
-) -> Result<(VaultPath, Vec<FileChange>), String> {
-    child_at(vault, parent_path, parent, parent.len()..parent.len())
+) -> Result<(WorkspacePath, Vec<FileChange>), String> {
+    child_at(workspace, parent_path, parent, parent.len()..parent.len())
 }
 
 pub fn child_at(
-    vault: &Vault,
-    parent_path: &VaultPath,
+    workspace: &Workspace,
+    parent_path: &WorkspacePath,
     parent: &Document,
     range: std::ops::Range<usize>,
-) -> Result<(VaultPath, Vec<FileChange>), String> {
-    let before = vault.read_bytes(parent_path).map_err(|e| e.to_string())?.0;
+) -> Result<(WorkspacePath, Vec<FileChange>), String> {
+    let before = workspace.read_bytes(parent_path).map_err(|e| e.to_string())?.0;
     if before != parent.to_bytes() {
         return Err("父文档版本已变化，请重新执行".into());
     }
@@ -165,8 +165,8 @@ pub fn child_at(
     let mut observed = Vec::new();
     let mut siblings = Vec::new();
     let mut ids = HashSet::new();
-    for path in vault.notes().map_err(|e| e.to_string())? {
-        let (bytes, _) = vault.read_bytes(&path).map_err(|e| e.to_string())?;
+    for path in workspace.notes().map_err(|e| e.to_string())? {
+        let (bytes, _) = workspace.read_bytes(&path).map_err(|e| e.to_string())?;
         let doc = Document::from_bytes(&bytes).map_err(|e| e.to_string())?;
         let meta = identity::read(&doc).map_err(|e| format!("{path}：{e}"))?;
         if let Some(id) = &meta.id
@@ -207,14 +207,14 @@ pub fn child_at(
     let path = (0..)
         .map(|i| {
             let name = if i == 0 { "未命名.md".to_owned() } else { format!("未命名 {i}.md") };
-            VaultPath::new(&if parent_path.parent().is_empty() {
+            WorkspacePath::new(&if parent_path.parent().is_empty() {
                 name
             } else {
                 format!("{}/{name}", parent_path.parent())
             })
             .unwrap()
         })
-        .find(|path| !vault.exists(path))
+        .find(|path| !workspace.exists(path))
         .unwrap();
     let mut child = Document::default();
     let id = std::iter::repeat_with(identity::new_document_id)
@@ -242,17 +242,17 @@ pub fn child_at(
 /// Reparent/reorder only metadata. All managed notes are readable and checked
 /// before planning, so an unreadable sibling can never be silently skipped.
 pub fn reparent(
-    vault: &Vault,
-    path: &VaultPath,
-    parent: Option<&VaultPath>,
-    before: Option<&VaultPath>,
+    workspace: &Workspace,
+    path: &WorkspacePath,
+    parent: Option<&WorkspacePath>,
+    before: Option<&WorkspacePath>,
 ) -> Result<Vec<FileChange>, String> {
     let mut docs = std::collections::BTreeMap::new();
     let mut originals = std::collections::BTreeMap::new();
     let mut metas = std::collections::BTreeMap::new();
     let mut ids = HashMap::new();
-    for path in vault.notes().map_err(|e| e.to_string())? {
-        let (bytes, _) = vault.read_bytes(&path).map_err(|e| e.to_string())?;
+    for path in workspace.notes().map_err(|e| e.to_string())? {
+        let (bytes, _) = workspace.read_bytes(&path).map_err(|e| e.to_string())?;
         let doc = Document::from_bytes(&bytes).map_err(|e| format!("{path}：{e}"))?;
         let meta = identity::read(&doc).map_err(|e| format!("{path}：{e}"))?;
         if let Some(id) = &meta.id
@@ -349,11 +349,13 @@ mod tests {
     #[test]
     fn reorder_uses_existing_gap_without_writing_unaffected_siblings() {
         let root = tempfile::tempdir().unwrap();
-        let vault = Vault::open(root.path()).unwrap();
-        let paths: Vec<_> =
-            ["a", "b", "c"].into_iter().map(|name| VaultPath::new(&format!("{name}.md")).unwrap()).collect();
+        let workspace = Workspace::open(root.path()).unwrap();
+        let paths: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| WorkspacePath::new(&format!("{name}.md")).unwrap())
+            .collect();
         for (i, path) in paths.iter().enumerate() {
-            vault
+            workspace
                 .create_bytes(
                     path,
                     format!(
@@ -366,7 +368,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let changes = reparent(&vault, &paths[2], None, Some(&paths[1])).unwrap();
+        let changes = reparent(&workspace, &paths[2], None, Some(&paths[1])).unwrap();
         assert_eq!(changes.iter().filter(|c| c.before != c.after).count(), 1);
         let changed = changes.iter().find(|c| c.path == paths[2]).unwrap();
         assert_eq!(
@@ -377,53 +379,53 @@ mod tests {
     #[test]
     fn child_creation_captures_command_location_and_undo_restores_every_file() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
         let journal = tempfile::tempdir().unwrap();
-        let parent_path = VaultPath::new("folder/parent.md").unwrap();
+        let parent_path = WorkspacePath::new("folder/parent.md").unwrap();
         let original = "before /子文档 after\n";
-        vault.create_bytes(&parent_path, original.as_bytes()).unwrap();
+        workspace.create_bytes(&parent_path, original.as_bytes()).unwrap();
         let parent = Document::from_text(original);
         let start = original.find('/').unwrap();
         let (path, changes) =
-            child_at(&vault, &parent_path, &parent, start..start + "/子文档".len()).unwrap();
+            child_at(&workspace, &parent_path, &parent, start..start + "/子文档".len()).unwrap();
         assert_eq!(path.as_str(), "folder/未命名.md");
-        crate::transaction::Transaction::prepare(&vault, journal.path(), changes.clone())
+        crate::transaction::Transaction::prepare(&workspace, journal.path(), changes.clone())
             .unwrap()
-            .commit(&vault)
+            .commit(&workspace)
             .unwrap();
-        let (child, _) = vault.read(&path).unwrap();
+        let (child, _) = workspace.read(&path).unwrap();
         let child = identity::read(&child).unwrap();
-        let (parent, _) = vault.read(&parent_path).unwrap();
+        let (parent, _) = workspace.read(&parent_path).unwrap();
         assert_eq!(child.parent, identity::read(&parent).unwrap().id);
         assert!(parent.to_string().contains(&format!("before [[id:{}|未命名]] after", child.id.unwrap())));
         crate::transaction::Transaction::prepare(
-            &vault,
+            &workspace,
             journal.path(),
             changes.iter().map(FileChange::reverse).collect(),
         )
         .unwrap()
-        .commit(&vault)
+        .commit(&workspace)
         .unwrap();
-        assert_eq!(vault.read_bytes(&parent_path).unwrap().0, original.as_bytes());
-        assert!(!vault.exists(&path));
+        assert_eq!(workspace.read_bytes(&parent_path).unwrap().0, original.as_bytes());
+        assert!(!workspace.exists(&path));
     }
 
     #[test]
     fn child_creation_rejects_invalid_managed_metadata_before_any_write() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
-        let parent = VaultPath::new("parent.md").unwrap();
-        vault.create_bytes(&parent, b"parent").unwrap();
-        vault.create_bytes(&VaultPath::new("bad.md").unwrap(), b"---\naero: invalid\n---\n").unwrap();
-        assert!(child(&vault, &parent, &Document::from_text("parent")).is_err());
-        assert_eq!(vault.notes().unwrap().len(), 2);
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let parent = WorkspacePath::new("parent.md").unwrap();
+        workspace.create_bytes(&parent, b"parent").unwrap();
+        workspace.create_bytes(&WorkspacePath::new("bad.md").unwrap(), b"---\naero: invalid\n---\n").unwrap();
+        assert!(child(&workspace, &parent, &Document::from_text("parent")).is_err());
+        assert_eq!(workspace.notes().unwrap().len(), 2);
     }
 
     #[test]
     fn tree_recovers_orphans_preserves_cycles_and_orders_naturally() {
         let parent = identity::new_document_id();
         let note = |name: &str, id: Option<String>, parent: Option<String>, order| Note {
-            path: VaultPath::new(&format!("{name}.md")).unwrap(),
+            path: WorkspacePath::new(&format!("{name}.md")).unwrap(),
             title: name.into(),
             metadata: Ok(Metadata { id, parent, order }),
         };

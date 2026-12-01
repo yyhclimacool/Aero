@@ -15,7 +15,7 @@ pub(super) struct SyncPicker {
     input: Entity<InputState>,
     _subscription: Subscription,
     notes: Vec<aero_core::links::NoteSummary>,
-    source: Option<(VaultPath, Document)>,
+    source: Option<(WorkspacePath, Document)>,
     candidates: Vec<aero_core::block_refs::Candidate>,
     matches: Vec<usize>,
     selected: usize,
@@ -57,19 +57,19 @@ impl Editor {
         self.slash = None;
         input.update(cx, |input, cx| input.focus(window, cx));
         let directory = self.link_preview.catalog.clone();
-        let vault = self.vault.clone();
+        let workspace = self.workspace.clone();
         cx.spawn(async move |this, cx| {
             let notes = cx
                 .background_spawn(async move {
                     if let Some(directory) = directory {
                         return directory.snapshot().map(|s| s.notes.as_ref().clone());
                     }
-                    vault
+                    workspace
                         .notes()
                         .map_err(|e| e.to_string())?
                         .into_iter()
                         .map(|path| {
-                            let (doc, _) = vault.read(&path).map_err(|e| e.to_string())?;
+                            let (doc, _) = workspace.read(&path).map_err(|e| e.to_string())?;
                             Ok(aero_core::links::NoteSummary::from_document(path, &doc))
                         })
                         .collect::<Result<Vec<_>, String>>()
@@ -136,7 +136,7 @@ impl Editor {
             let generation = menu.generation.clone();
             let path = menu.notes[index].path.clone();
             let overlays = self.identity_overlays(cx);
-            let vault = self.vault.clone();
+            let workspace = self.workspace.clone();
             if let Some(menu) = &mut self.sync_picker {
                 menu.loading = true;
                 menu.error = None;
@@ -144,7 +144,8 @@ impl Editor {
             cx.spawn_in(window, async move |this, cx| {
                 let doc = cx
                     .background_spawn(async move {
-                        let (resolver, doc) = super::live_sources::identity_source(&vault, &path, overlays)?;
+                        let (resolver, doc) =
+                            super::live_sources::identity_source(&workspace, &path, overlays)?;
                         let document = aero_core::identity::read(&doc)?.id;
                         if let Some(id) = &document {
                             resolver.check_document_identity(&path, id)?;
@@ -202,7 +203,7 @@ impl Editor {
         self.sync_picker = None;
         cx.emit(EditorEvent::TransactionRequested(Operation::SyncReference {
             request: Box::new(request),
-            journal: crate::paths::app_data_dir().join("transactions").join(self.vault.id()),
+            journal: crate::paths::app_data_dir().join("transactions").join(self.workspace.id()),
         }));
         self.focus_handle.focus(window, cx);
         cx.notify();

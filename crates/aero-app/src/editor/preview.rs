@@ -46,13 +46,13 @@ pub(super) struct PreviewContext {
     pub(super) editor: Entity<super::Editor>,
     pub(super) block: aero_core::BlockId,
     pub(super) reveal: u64,
-    pub(super) origin: Option<aero_core::VaultPath>,
+    pub(super) origin: Option<aero_core::WorkspacePath>,
 }
 
 #[derive(Clone, Default)]
 struct EmbedStack {
     depth: u8,
-    chain: Vec<(aero_core::VaultPath, Option<String>)>,
+    chain: Vec<(aero_core::WorkspacePath, Option<String>)>,
 }
 
 pub(super) fn markdown(
@@ -217,8 +217,8 @@ fn markdown_nested(
             LinkClick::Note { target, fragment } => editor.update(cx, |editor, cx| {
                 editor.follow_note(target, fragment, link_origin.as_ref(), window, cx);
             }),
-            LinkClick::Vault { path, fragment } => editor.update(cx, |_, cx| {
-                cx.emit(super::EditorEvent::VaultLink { path, fragment });
+            LinkClick::Workspace { path, fragment } => editor.update(cx, |_, cx| {
+                cx.emit(super::EditorEvent::WorkspaceLink { path, fragment });
             }),
         })
         .w_full()
@@ -462,7 +462,7 @@ fn render_note_embed(
 
 fn open_source(
     editor: &Entity<super::Editor>,
-    path: aero_core::VaultPath,
+    path: aero_core::WorkspacePath,
     fragment: Option<String>,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     let editor = editor.clone();
@@ -602,7 +602,7 @@ fn render_image(
         let editor = editor.read(cx);
         (editor.path.clone(), editor.images.clone())
     };
-    // 没接渲染服务（无 vault 的测试上下文）时退回源码，不是错误
+    // 没接渲染服务（无 workspace 的测试上下文）时退回源码，不是错误
     let Some(service) = service else { return image_source(id, embed, style, cx) };
     let width = embed.width.unwrap_or(IMAGE_WIDTH).clamp(24, 4096);
     let scale = window.scale_factor();
@@ -893,8 +893,8 @@ fn highlight_html(
                 LinkClick::Note { target, fragment } => editor.update(cx, |_, cx| {
                     cx.emit(super::EditorEvent::LinkClicked { target, fragment });
                 }),
-                LinkClick::Vault { path, fragment } => editor.update(cx, |_, cx| {
-                    cx.emit(super::EditorEvent::VaultLink { path, fragment });
+                LinkClick::Workspace { path, fragment } => editor.update(cx, |_, cx| {
+                    cx.emit(super::EditorEvent::WorkspaceLink { path, fragment });
                 }),
             })
             .max_w_full(),
@@ -998,7 +998,7 @@ fn highlight_table(
         .into_any_element()
 }
 
-/// 整段只有一个非笔记的库内指针时，画成文件图标加名字。
+/// 整段只有一个非笔记的 Workspace 内指针时，画成文件图标加名字。
 fn file_chip(source: &str) -> Option<(String, String, Option<String>)> {
     let trimmed = source.trim();
     let rest = trimmed.strip_prefix('[')?;
@@ -1007,7 +1007,7 @@ fn file_chip(source: &str) -> Option<(String, String, Option<String>)> {
     if label.is_empty() || rest.len() != url.len() + 1 {
         return None;
     }
-    let (path, fragment) = aero_core::links::decode_vault_url(url)?;
+    let (path, fragment) = aero_core::links::decode_workspace_url(url)?;
     if path.to_ascii_lowercase().ends_with(".md") {
         return None;
     }
@@ -1040,7 +1040,7 @@ fn render_file_chip(
                 }
                 cx.stop_propagation();
                 let (path, fragment) = (path.clone(), fragment.clone());
-                editor.update(cx, |_, cx| cx.emit(super::EditorEvent::VaultLink { path, fragment }));
+                editor.update(cx, |_, cx| cx.emit(super::EditorEvent::WorkspaceLink { path, fragment }));
             }
         })
         .into_any_element()
@@ -1051,12 +1051,12 @@ fn render_file_chip(
 pub(super) enum LinkClick {
     /// 右键 / 长按等不算"打开"
     Ignore,
-    /// 不是笔记链接或库内指针：交给浏览器
+    /// 不是笔记链接或 Workspace 内指针：交给浏览器
     External,
     /// wikilink：已解码的目标与片段，发给工作区解析
     Note { target: String, fragment: Option<String> },
     /// `[[显示名]](相对路径)`
-    Vault { path: String, fragment: Option<String> },
+    Workspace { path: String, fragment: Option<String> },
 }
 
 /// 与 TextView 无 handler 时的默认判定一致：左键 / 中键 / 键盘 / 非长按触摸才算点击。
@@ -1070,8 +1070,8 @@ pub(super) fn link_click(url: &str, event: &ClickEvent) -> LinkClick {
     if !actionable {
         return LinkClick::Ignore;
     }
-    if let Some((path, fragment)) = aero_core::links::decode_vault_url(url) {
-        return LinkClick::Vault { path, fragment };
+    if let Some((path, fragment)) = aero_core::links::decode_workspace_url(url) {
+        return LinkClick::Workspace { path, fragment };
     }
     match aero_core::links::decode_note_url(url) {
         Some((target, fragment)) => LinkClick::Note { target, fragment },

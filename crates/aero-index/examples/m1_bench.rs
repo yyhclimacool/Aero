@@ -2,7 +2,7 @@
 //! cargo run --release -p aero-index --example m1_bench -- 10000
 use std::{error::Error, fs, sync::Arc, time::Instant};
 
-use aero_core::{Document, Edit, Vault, VaultPath};
+use aero_core::{Document, Edit, Workspace, WorkspacePath};
 use aero_index::Indexer;
 
 fn percentile(values: &mut [f64], percent: usize) -> f64 {
@@ -28,9 +28,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if ![1000, 10000, 100000].contains(&count) {
         return Err("note count must be 1000, 10000 or 100000".into());
     }
-    // 每次全新临时 vault/index；不触碰个人笔记。生成时间不计入重建时间。
+    // 每次全新临时 workspace/index；不触碰个人笔记。生成时间不计入重建时间。
     let temp = tempfile::tempdir()?;
-    let root = temp.path().join("vault");
+    let root = temp.path().join("workspace");
     fs::create_dir(&root)?;
     let mut bytes = 0usize;
     for n in 0..count {
@@ -39,9 +39,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         fs::write(root.join(format!("note-{n}.md")), body)?;
     }
     eprintln!("generated {count} notes, {} bytes/note", bytes / count);
-    let vault = Arc::new(Vault::open(&root)?);
+    let workspace = Arc::new(Workspace::open(&root)?);
     let start = Instant::now();
-    let mut index = Indexer::open(vault.clone(), &temp.path().join("index"))?;
+    let mut index = Indexer::open(workspace.clone(), &temp.path().join("index"))?;
     let report = index.sync_all(|done, total| {
         if done % 10000 == 0 {
             eprintln!("indexed {done}/{total}");
@@ -67,10 +67,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut update_ms = Vec::with_capacity(30);
     for n in 0..30 {
-        let path = VaultPath::new(&format!("note-{n}.md"))?;
+        let path = WorkspacePath::new(&format!("note-{n}.md"))?;
         let token = format!("freshneedle{n:04}");
         let body = format!("{}\n{token}\n", note(n));
-        let stamp = vault.write_bytes(&path, body.as_bytes())?;
+        let stamp = workspace.write_bytes(&path, body.as_bytes())?;
         // 从保存完成起计时，包含解析、元数据库、FTS 写入和一次检索验证。
         let start = Instant::now();
         index.index_text(&path, &body, stamp)?;

@@ -47,7 +47,7 @@ git diff --cached --check
 
 复核修复后重新运行全量测试和开发版构建，均通过；先前 328 项运行日志为 `target/m2-highlight-qa.o6bKJS/full-tests.log`。全量已有 macOS 废纸篓 / FSEvents 测试使用正常系统权限；保留已有 `block 0.1.6` 的 Rust 未来兼容性提示。
 
-换行高度修复后的开发版已构建，并在新的隔离 HOME 和样例 vault 中启动；确认创建 1280×820 原生窗口，索引同步 0 错误，日志为 `target/m2-highlight-layout-qa.igDP8l/launch.log`。样例位于 `target/m2-highlight-layout-qa.igDP8l/vault/高亮验收.md`，不使用个人笔记或应用状态，也未终止已有进程。重新检查确认辅助功能和屏幕录制权限均不可用，未自动点击或截图，也未更改系统权限。
+换行高度修复后的开发版已构建，并在新的隔离 HOME 和样例 Workspace 中启动；确认创建 1280×820 原生窗口，索引同步 0 错误，日志为 `target/m2-highlight-layout-qa.igDP8l/launch.log`。样例位于 `target/m2-highlight-layout-qa.igDP8l/workspace/高亮验收.md`，不使用个人笔记或应用状态，也未终止已有进程。重新检查确认辅助功能和屏幕录制权限均不可用，未自动点击或截图，也未更改系统权限。
 
 ## 范围限制与后续
 

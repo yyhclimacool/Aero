@@ -30,8 +30,12 @@ impl Editor {
                 (assignment.id, assignment.edit, None)
             } else {
                 let hash = blocks.hash.ok_or("目标笔记缺少版本信息，请重新打开补全")?;
-                let (id, changed) =
-                    aero_core::block_refs::assign_on_disk(&self.vault, &blocks.path, hash, candidate.block)?;
+                let (id, changed) = aero_core::block_refs::assign_on_disk(
+                    &self.workspace,
+                    &blocks.path,
+                    hash,
+                    candidate.block,
+                )?;
                 (id, None, changed.then(|| blocks.path.clone()))
             };
             Ok((format!("{target}#^{id}"), candidate.excerpt.clone(), edit, touched))

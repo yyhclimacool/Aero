@@ -16,13 +16,19 @@ aero-index.workspace = true
 aero-embedding.workspace = true
 # UI 底座（ADR 0001）。GPUI 本体经 `gpui_kit::*` 使用，组件库经 `gpui_kit::component`
 gpui-kit.workspace = true
-# 应用数据目录下的 state.toml（最近 vault、面板状态）
+# 应用数据目录下的 state.toml（最近 workspace、面板状态）
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 unicode-segmentation = "1.12.0"
 # 命令行（方案 13.1）。图形界面仍是无参数或直接给库路径时启动
 clap = { version = "4", features = ["derive"] }
+# 本地 MCP 传输。异步运行时只在 MCP 子命令中启动。
+rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
+subtle = "2"
+uuid = { version = "1", features = ["v4"] }
 # 兼容旧日志；本地诊断使用结构化事件，后台写入和容量管理在 diagnostics 中。
 log = "0.4"
 tracing = "0.1"
@@ -34,7 +40,7 @@ image = "0.25"
 resvg = "0.45.1"
 # 本地时间：冲突副本文件名、daily 笔记（锁到已在依赖树里的版本）
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# vault 文件监听（macOS FSEvents；方案 12）。与 GPUI 用的是同一个版本
+# workspace 文件监听（macOS FSEvents；方案 12）。与 GPUI 用的是同一个版本
 notify = "7"
 # 数学公式渲染（RaTeX，方案 6.5）：解析 → 排版（带主题色）→ 位图。`ratex` 本体是占位包，不用它
 ratex-parser = "0.1.14"
@@ -60,3 +66,4 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 [dev-dependencies]
 # 无头 GPUI 测试（TestAppContext）：在测试里真正渲染编辑器并模拟按键
 gpui-kit = { workspace = true, features = ["test-support"] }
+ureq = { version = "3", default-features = false }

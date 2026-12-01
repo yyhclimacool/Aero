@@ -23,12 +23,12 @@ actions!(
         HideOthers,
         /// 全部显示
         ShowAll,
-        /// 打开文件夹作为 vault
-        OpenVault,
-        /// 新建 vault（选位置，创建 daily/ 与欢迎笔记）
-        NewVault,
+        /// 打开文件夹作为 workspace
+        OpenWorkspace,
+        /// 新建 workspace（选位置，创建 daily/ 与欢迎笔记）
+        NewWorkspace,
         /// 回到首次运行页
-        CloseVault,
+        CloseWorkspace,
         NewNote,
         ImportNoteCopy,
         /// 今日日记 `daily/YYYY-MM-DD.md`，不存在则创建（3.4）
@@ -107,7 +107,7 @@ actions!(
     ]
 );
 
-/// 文件树右键菜单：对某一篇笔记（vault 相对路径）的操作
+/// 文件树右键菜单：对某一篇笔记（workspace 相对路径）的操作
 #[derive(Clone, Debug, PartialEq, Eq, Action)]
 #[action(namespace = aero, no_json)]
 pub struct TrashNote(pub String);
@@ -198,7 +198,7 @@ pub struct FormatInline(pub aero_core::inline_format::Format);
 #[derive(Clone, Copy)]
 pub enum CommandScope {
     Global,
-    Vault,
+    Workspace,
     Note,
     NoteTarget,
     Editor,
@@ -231,51 +231,69 @@ pub fn commands() -> Vec<Command> {
         Command::new("settings", "设置…", "settings preferences sz", Global, OpenSettings),
         Command::new("about", "关于 Aero", "about version gy", Global, About),
         Command::new("check-updates", "检查更新", "update jcgx", Global, CheckForUpdates),
-        Command::new("open-vault", "打开 Vault…", "open folder dkwjk", Global, OpenVault),
-        Command::new("new-vault", "新建 Vault…", "new vault xj", Global, NewVault),
-        Command::new("close-vault", "关闭 Vault", "close vault gb", Vault, CloseVault),
-        Command::new("new-note", "新建笔记", "new note xjbj", Vault, NewNote),
+        Command::new(
+            "open-workspace",
+            "打开 Workspace…",
+            "open workspace folder dkgzq",
+            Global,
+            OpenWorkspace,
+        ),
+        Command::new("new-workspace", "新建 Workspace…", "new workspace xjgzq", Global, NewWorkspace),
+        Command::new("close-workspace", "关闭 Workspace", "close workspace gbgzq", Workspace, CloseWorkspace),
+        Command::new("new-note", "新建笔记", "new note xjbj", Workspace, NewNote),
         Command::new(
             "import-note-copy",
             "作为副本导入…",
             "import markdown copy dr fb",
-            Vault,
+            Workspace,
             ImportNoteCopy,
         ),
-        Command::new("open-daily", "今日日记", "daily journal jrrj", Vault, OpenDaily),
+        Command::new("open-daily", "今日日记", "daily journal jrrj", Workspace, OpenDaily),
         Command::new("save", "保存笔记", "save note bcbj", Note, SaveNow),
         Command::new("delete-note", "移到废纸篓", "delete trash ydfzl", NoteTarget, DeleteNote),
-        Command::new("quick-open", "快速打开笔记…", "quick open ksdk", Vault, QuickOpen),
-        Command::new("search", "全文搜索", "search find qwss", Vault, OpenSearch),
+        Command::new("quick-open", "快速打开笔记…", "quick open ksdk", Workspace, QuickOpen),
+        Command::new("search", "全文搜索", "search find qwss", Workspace, OpenSearch),
         Command::new(
             "search-settings",
             "搜索与隐私…",
             "search privacy semantic model settings ss ys",
-            Vault,
+            Workspace,
             OpenSearchSettings,
         ),
         Command::new(
             "files",
             "在文件树中定位当前笔记",
             "files explorer reveal locate wjs dw",
-            Vault,
+            Workspace,
             OpenFiles,
         ),
-        Command::new("tags", "显示标签", "tags bq", Vault, OpenTags),
+        Command::new("tags", "显示标签", "tags bq", Workspace, OpenTags),
         Command::new(
             "backlinks",
             "跳到文档链接与反链",
             "backlinks links references fl yy",
-            Vault,
+            Workspace,
             ShowBacklinks,
         ),
-        Command::new("outline", "显示大纲", "outline headings dg", Vault, ShowOutline),
-        Command::new("new-tab", "新建标签页", "new tab xjbqy", Vault, NewTab),
-        Command::new("close-tab", "关闭标签页", "close tab gbbqy", Vault, CloseTab),
-        Command::new("close-other-tabs", "关闭其他标签页", "close other tabs gbqtbqy", Vault, CloseOtherTabs),
-        Command::new("reopen-tab", "重新打开关闭的标签页", "reopen closed tab cxdk", Vault, ReopenClosedTab),
-        Command::new("next-tab", "下一个标签页", "next tab xygbqy", Vault, NextTab),
-        Command::new("prev-tab", "上一个标签页", "previous tab sygbqy", Vault, PrevTab),
+        Command::new("outline", "显示大纲", "outline headings dg", Workspace, ShowOutline),
+        Command::new("new-tab", "新建标签页", "new tab xjbqy", Workspace, NewTab),
+        Command::new("close-tab", "关闭标签页", "close tab gbbqy", Workspace, CloseTab),
+        Command::new(
+            "close-other-tabs",
+            "关闭其他标签页",
+            "close other tabs gbqtbqy",
+            Workspace,
+            CloseOtherTabs,
+        ),
+        Command::new(
+            "reopen-tab",
+            "重新打开关闭的标签页",
+            "reopen closed tab cxdk",
+            Workspace,
+            ReopenClosedTab,
+        ),
+        Command::new("next-tab", "下一个标签页", "next tab xygbqy", Workspace, NextTab),
+        Command::new("prev-tab", "上一个标签页", "previous tab sygbqy", Workspace, PrevTab),
         Command::new(
             "favorite",
             "收藏 / 取消收藏当前笔记",
@@ -287,19 +305,25 @@ pub fn commands() -> Vec<Command> {
             "link-preview-hover",
             "链接预览：悬停",
             "hover preview link ylxf",
-            Vault,
+            Workspace,
             LinkPreviewHover,
         ),
         Command::new(
             "link-preview-command",
             "链接预览：按住 ⌘",
             "command modifier preview link az",
-            Vault,
+            Workspace,
             LinkPreviewCommand,
         ),
-        Command::new("link-preview-off", "链接预览：关闭", "disable preview link gb", Vault, LinkPreviewOff),
-        Command::new("sidebar", "折叠 / 展开左侧栏", "toggle sidebar zcl", Vault, ToggleSidebar),
-        Command::new("panel", "折叠 / 展开右侧面板", "toggle panel ycmb", Vault, TogglePanel),
+        Command::new(
+            "link-preview-off",
+            "链接预览：关闭",
+            "disable preview link gb",
+            Workspace,
+            LinkPreviewOff,
+        ),
+        Command::new("sidebar", "折叠 / 展开左侧栏", "toggle sidebar zcl", Workspace, ToggleSidebar),
+        Command::new("panel", "折叠 / 展开右侧面板", "toggle panel ycmb", Workspace, TogglePanel),
         Command::new("undo", "撤销", "undo cx", Editor, DocUndo),
         Command::new("redo", "重做", "redo cz", Editor, DocRedo),
         Command::new("edit-link", "插入或编辑链接", "link url insert edit lj", Editor, EditLink),
@@ -312,7 +336,7 @@ pub fn commands() -> Vec<Command> {
             "focus-source",
             "聚焦时显示源码",
             "focus source live preview jjxsxym",
-            Vault,
+            Workspace,
             ToggleFocusSource,
         ),
         Command::new("quit", "退出 Aero", "quit exit tc", Global, Quit),
@@ -353,7 +377,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),
-        KeyBinding::new("cmd-o", OpenVault, None),
+        KeyBinding::new("cmd-o", OpenWorkspace, None),
         KeyBinding::new("cmd-n", NewNote, None),
         KeyBinding::new("cmd-shift-d", OpenDaily, None),
         KeyBinding::new("cmd-s", SaveNow, None),
@@ -521,9 +545,9 @@ pub fn sync_menus(state: MenuState, cx: &mut App) {
     cx.set_menus(vec![
         application_menu(),
         Menu::new("文件").items(vec![
-            MenuItem::action("打开 Vault…", OpenVault),
-            MenuItem::action("新建 Vault…", NewVault),
-            MenuItem::action("关闭 Vault", CloseVault),
+            MenuItem::action("打开 Workspace…", OpenWorkspace),
+            MenuItem::action("新建 Workspace…", NewWorkspace),
+            MenuItem::action("关闭 Workspace", CloseWorkspace),
             MenuItem::separator(),
             MenuItem::action("新建笔记", NewNote),
             MenuItem::action("作为副本导入…", ImportNoteCopy),
@@ -603,13 +627,13 @@ mod tests {
     }
 
     #[test]
-    fn search_privacy_command_is_available_in_vault() {
+    fn search_privacy_command_is_available_in_workspace() {
         let command = super::commands()
             .into_iter()
             .find(|c| c.id == "search-settings")
             .expect("search privacy settings must be discoverable");
         assert_eq!(command.label, "搜索与隐私…");
-        assert!(matches!(command.scope, super::CommandScope::Vault));
+        assert!(matches!(command.scope, super::CommandScope::Workspace));
     }
 
     #[test]

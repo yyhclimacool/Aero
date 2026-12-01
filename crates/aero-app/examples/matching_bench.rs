@@ -4,7 +4,7 @@
 #[path = "../src/matching.rs"]
 mod matching;
 
-use aero_core::{VaultPath, links::NoteSummary};
+use aero_core::{WorkspacePath, links::NoteSummary};
 use std::{hint::black_box, sync::atomic::AtomicBool, time::Instant};
 
 fn baseline(notes: &[NoteSummary], query: &str) -> Vec<usize> {
@@ -29,7 +29,7 @@ fn main() {
     for count in [10_000, 100_000] {
         let notes: Vec<_> = (0..count)
             .map(|i| NoteSummary {
-                path: VaultPath::new(&format!("projects/note-{i:06}.md")).unwrap(),
+                path: WorkspacePath::new(&format!("projects/note-{i:06}.md")).unwrap(),
                 title: format!("项目规划 Rust 编辑器 {i}"),
                 aliases: vec![format!("plan-{i}"), format!("Notes {i}")],
             })

@@ -8,7 +8,7 @@ use gpui_kit::*;
 use std::ops::Range;
 use std::path::PathBuf;
 
-use aero_core::{Edit, Snapshot, Vault, VaultError, VaultPath};
+use aero_core::{Edit, Snapshot, Workspace, WorkspaceError, WorkspacePath};
 
 use crate::actions::{CloseImageViewer, PasteAttachment};
 use crate::render::{Attachment, RenderService, State};
@@ -33,24 +33,24 @@ enum ImportInput {
 
 struct ImportSource {
     snapshot: Snapshot,
-    path: VaultPath,
+    path: WorkspacePath,
     epoch: u64,
 }
 
 #[derive(Default)]
 struct Imported {
-    paths: Vec<VaultPath>,
+    paths: Vec<WorkspacePath>,
     pieces: Vec<String>,
     failures: Vec<String>,
 }
 
 /// All filesystem work, including metadata checks and collision allocation, runs on the worker.
-fn import_inputs(vault: &Vault, note: &VaultPath, inputs: Vec<ImportInput>) -> Imported {
+fn import_inputs(workspace: &Workspace, note: &WorkspacePath, inputs: Vec<ImportInput>) -> Imported {
     let mut imported = Imported::default();
     for input in inputs {
         let result = match input {
             ImportInput::Bitmap { extension, bytes } => {
-                import_attachment(vault, note, None, extension, &bytes)
+                import_attachment(workspace, note, None, extension, &bytes)
             }
             ImportInput::File(file) => {
                 let result = std::fs::metadata(&file).and_then(|metadata| {
@@ -68,7 +68,7 @@ fn import_inputs(vault: &Vault, note: &VaultPath, inputs: Vec<ImportInput>) -> I
                         let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
                         let extension =
                             file.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-                        import_attachment(vault, note, name.as_deref(), &extension, &bytes)
+                        import_attachment(workspace, note, name.as_deref(), &extension, &bytes)
                     }
                     Err(error) => Err(format!("{}：{error}", file.display())),
                 }
@@ -86,21 +86,21 @@ fn import_inputs(vault: &Vault, note: &VaultPath, inputs: Vec<ImportInput>) -> I
 }
 
 fn import_attachment(
-    vault: &Vault,
-    note: &VaultPath,
+    workspace: &Workspace,
+    note: &WorkspacePath,
     name: Option<&str>,
     extension: &str,
     bytes: &[u8],
-) -> Result<(VaultPath, String), String> {
+) -> Result<(WorkspacePath, String), String> {
     for _ in 0..100 {
-        let file = aero_core::attachments::import_path(vault, note, name, extension)
+        let file = aero_core::attachments::import_path(workspace, note, name, extension)
             .ok_or_else(|| format!("无法为 {note} 分配附件路径"))?;
         let text = attachment_text(note, &file, false)?;
-        match vault.create_bytes(&file, bytes) {
+        match workspace.create_bytes(&file, bytes) {
             Ok(_) => return Ok((file, text)),
             // Another importer may win between allocation and create-only publication. Allocate again.
-            Err(VaultError::AlreadyExists(_)) => continue,
-            Err(VaultError::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(WorkspaceError::AlreadyExists(_)) => continue,
+            Err(WorkspaceError::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists => {
                 continue;
             }
             Err(error) => return Err(error.to_string()),
@@ -109,7 +109,7 @@ fn import_attachment(
     Err(format!("无法为 {note} 分配附件路径"))
 }
 
-fn attachment_text(note: &VaultPath, file: &VaultPath, qualified: bool) -> Result<String, String> {
+fn attachment_text(note: &WorkspacePath, file: &WorkspacePath, qualified: bool) -> Result<String, String> {
     let name = if qualified { file.as_str() } else { file.file_name() };
     let target =
         aero_core::links::escape_target(name).ok_or_else(|| format!("文件名 {name} 无法写进链接"))?;
@@ -163,7 +163,7 @@ pub(super) struct ImageViewer {
 }
 
 impl super::Editor {
-    /// 接上渲染服务；没接上时图片块按源码显示（无 vault 的测试上下文就是这样）。
+    /// 接上渲染服务；没接上时图片块按源码显示（无 workspace 的测试上下文就是这样）。
     pub fn connect_images(&mut self, service: Entity<RenderService>, cx: &mut Context<Self>) {
         self.images_subscription = Some(cx.observe(&service, |_, _, cx| cx.notify()));
         self.images = Some(service);
@@ -229,7 +229,7 @@ impl super::Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if drag.directory || drag.vault != self.vault.id() {
+        if drag.directory || drag.workspace != self.workspace.id() {
             return;
         }
         let bare = drag.path.as_str().strip_suffix(".md").unwrap_or(drag.path.as_str());
@@ -261,7 +261,7 @@ impl super::Editor {
             },
         );
         let padding = self.focused.is_none();
-        let vault = self.vault.clone();
+        let workspace = self.workspace.clone();
         // Retain the originating entity even when another tab replaces it in the window.
         let editor = cx.entity();
         let previous = self.imports.tail.take();
@@ -271,7 +271,7 @@ impl super::Editor {
                 previous.await;
             }
             let path = origin.path.clone();
-            let imported = cx.background_spawn(async move { import_inputs(&vault, &path, inputs) }).await;
+            let imported = cx.background_spawn(async move { import_inputs(&workspace, &path, inputs) }).await;
             let mut imported = Some(imported);
             loop {
                 let current = editor.update(cx, |this, _| this.import_source());
@@ -426,8 +426,8 @@ fn has_scheme(url: &str) -> bool {
     })
 }
 
-/// 附件相对当前笔记所在目录的路径。笔记在库根时就是库内路径。
-fn relative_to_note(note: &VaultPath, file: &str) -> String {
+/// 附件相对当前笔记所在目录的路径。笔记在Workspace 根时就是 Workspace 内路径。
+fn relative_to_note(note: &WorkspacePath, file: &str) -> String {
     let parent: Vec<_> = note.parent().split('/').filter(|part| !part.is_empty()).collect();
     let target: Vec<_> = file.split('/').collect();
     let shared = parent.iter().zip(&target).take_while(|(a, b)| a == b).count();
@@ -441,7 +441,7 @@ fn relative_to_note(note: &VaultPath, file: &str) -> String {
 mod import_tests {
     use std::sync::Arc;
 
-    use aero_core::{Vault, VaultPath};
+    use aero_core::{Workspace, WorkspacePath};
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
     use crate::editor::Editor;
@@ -453,10 +453,10 @@ mod import_tests {
         });
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), body).unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let path = VaultPath::new("a.md").unwrap();
-        let (doc, stamp) = Editor::load(vault.clone(), path.clone()).unwrap();
-        let (editor, _) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let path = WorkspacePath::new("a.md").unwrap();
+        let (doc, stamp) = Editor::load(workspace.clone(), path.clone()).unwrap();
+        let (editor, _) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
         let handle = *cx.windows().last().unwrap();
         VisualTestContext::from_window(handle, cx).update(|window, cx| {
             window.replace_root(cx, |window, cx| gpui_kit::component::Root::new(editor.clone(), window, cx));
@@ -606,9 +606,9 @@ mod import_tests {
 
     #[test]
     fn repath_fallback_keeps_image_and_archive_links_pointing_to_imported_files() {
-        let note = VaultPath::new("moved/deep/a.md").unwrap();
-        let image = VaultPath::new("old/a.assets/shot.png").unwrap();
-        let archive = VaultPath::new("old/a.assets/notes 1.zip").unwrap();
+        let note = WorkspacePath::new("moved/deep/a.md").unwrap();
+        let image = WorkspacePath::new("old/a.assets/shot.png").unwrap();
+        let archive = WorkspacePath::new("old/a.assets/notes 1.zip").unwrap();
         assert_eq!(super::attachment_text(&note, &image, true).unwrap(), "![[old/a.assets/shot.png]]");
         assert_eq!(
             super::attachment_text(&note, &archive, true).unwrap(),
@@ -661,10 +661,10 @@ mod import_tests {
             e.drop_external_files(&paths, window, cx);
             assert!(e.has_pending_export());
             assert!(e.flush_sync().is_err(), "cannot close or repath while importing");
-            let path = VaultPath::new("b.md").unwrap();
-            let vault = e.vault.clone();
-            let (doc, stamp) = Editor::load(vault.clone(), path.clone()).unwrap();
-            let other = cx.new(|cx| Editor::new(vault, path, doc, stamp, cx));
+            let path = WorkspacePath::new("b.md").unwrap();
+            let workspace = e.workspace.clone();
+            let (doc, stamp) = Editor::load(workspace.clone(), path.clone()).unwrap();
+            let other = cx.new(|cx| Editor::new(workspace, path, doc, stamp, cx));
             e.exit_edit(cx);
             window.replace_root(cx, |window, cx| gpui_kit::component::Root::new(other.clone(), window, cx));
             other.update(cx, |e, cx| e.focus_unit(0, 0, window, cx));

@@ -1,6 +1,6 @@
 //! 应用数据目录（方案 5.3）与应用级持久状态。
 //!
-//! 保存应用状态、可重建索引与可编辑示例库；demo-vault 中的用户修改不是缓存。
+//! 保存应用状态、可重建索引与可编辑示例 Workspace；demo-workspace 中的用户修改不是缓存。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,8 +51,9 @@ pub enum LinkPreviewMode {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedState {
-    /// 最近打开的 vault 根目录，最新的在前
-    pub recent_vaults: Vec<PathBuf>,
+    /// 最近打开的 workspace 根目录，最新的在前
+    #[serde(alias = "recent_vaults")]
+    pub recent_workspaces: Vec<PathBuf>,
     pub sidebar_visible: Option<bool>,
     pub panel_visible: Option<bool>,
     /// 左侧栏 / 右侧面板拖出来的宽度（px）
@@ -61,14 +62,15 @@ pub struct PersistedState {
     pub link_preview: LinkPreviewMode,
     /// 聚焦块显示源码（9.1）。默认关闭：聚焦时隐藏标记。
     pub focus_shows_source: bool,
-    /// 按 vault_id 记住的界面状态（`ui_design.md` 2.1：不写入 vault）
-    pub vaults: std::collections::BTreeMap<String, VaultUi>,
+    /// 按 workspace_id 记住的界面状态（`ui_design.md` 2.1：不写入 workspace）
+    #[serde(alias = "vaults")]
+    pub workspaces: std::collections::BTreeMap<String, WorkspaceUi>,
 }
 
-/// 一个 vault 的标签页与收藏。路径都是 vault 内的相对路径。
+/// 一个 workspace 的标签页与收藏。路径都是 workspace 内的相对路径。
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct VaultUi {
+pub struct WorkspaceUi {
     /// 打开的标签页，从左到右；空串是空白的「新标签页」
     pub tabs: Vec<String>,
     pub active_tab: usize,
@@ -96,15 +98,15 @@ impl PersistedState {
         }
     }
 
-    /// 把 vault 移到最近列表顶部（最多保留 10 个）。
-    pub fn touch_vault(&mut self, root: &Path) {
-        self.recent_vaults.retain(|p| p != root);
-        self.recent_vaults.insert(0, root.to_path_buf());
-        self.recent_vaults.truncate(10);
+    /// 把 workspace 移到最近列表顶部（最多保留 10 个）。
+    pub fn touch_workspace(&mut self, root: &Path) {
+        self.recent_workspaces.retain(|p| p != root);
+        self.recent_workspaces.insert(0, root.to_path_buf());
+        self.recent_workspaces.truncate(10);
     }
 
-    pub fn forget_vault(&mut self, root: &Path) {
-        self.recent_vaults.retain(|p| p != root);
+    pub fn forget_workspace(&mut self, root: &Path) {
+        self.recent_workspaces.retain(|p| p != root);
     }
 }
 
@@ -152,7 +154,30 @@ mod tests {
         state.link_preview = LinkPreviewMode::Command;
         state.save(dir.path());
         assert_eq!(PersistedState::load(dir.path()).link_preview, LinkPreviewMode::Command);
-        fs::write(dir.path().join("state.toml"), "recent_vaults = []\n").unwrap();
+        fs::write(dir.path().join("state.toml"), "recent_workspaces = []\n").unwrap();
         assert_eq!(PersistedState::load(dir.path()).link_preview, LinkPreviewMode::Hover);
+    }
+
+    #[test]
+    fn legacy_state_preserves_recent_workspaces_tabs_and_favorites() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.toml");
+        fs::write(
+            &file,
+            "recent_vaults = ['/notes']\n\n[vaults.example]\ntabs = ['a.md', 'b.md']\nactive_tab = 1\nfavorites = ['b.md']\n",
+        )
+        .unwrap();
+
+        let state = PersistedState::load(dir.path());
+        assert_eq!(state.recent_workspaces, [PathBuf::from("/notes")]);
+        let ui = &state.workspaces["example"];
+        assert_eq!(ui.tabs, ["a.md", "b.md"]);
+        assert_eq!(ui.active_tab, 1);
+        assert_eq!(ui.favorites, ["b.md"]);
+        state.save(dir.path());
+        assert_eq!(PersistedState::load(dir.path()).workspaces, state.workspaces);
+        let content = fs::read_to_string(file).unwrap();
+        assert!(content.contains("recent_workspaces"));
+        assert!(content.contains("[workspaces.example]"));
     }
 }

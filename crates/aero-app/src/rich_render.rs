@@ -132,7 +132,7 @@ fn diagram_svg(source: &str, dark: bool, font: &str, text_system: Arc<TextSystem
 
 fn diagram_pixels(svg: &[u8], font: &str, device: u32) -> Result<RgbaImage, String> {
     let mut options = usvg::Options { fontdb: fonts(), font_family: font_family(font), ..Default::default() };
-    // usvg 默认会打开本地路径；源码绝不能借 image href 读取 vault 之外的数据。
+    // usvg 默认会打开本地路径；源码绝不能借 image href 读取 workspace 之外的数据。
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree =
         usvg::Tree::from_data(svg, &options).map_err(|error| format!("Mermaid SVG 无法解析：{error}"))?;
@@ -184,7 +184,7 @@ pub(super) fn diagram(
     })
 }
 
-/// 同步纯渲染，由调用方放在后台执行；不会创建或改写 vault 文件。
+/// 同步纯渲染，由调用方放在后台执行；不会创建或改写 workspace 文件。
 pub fn export_diagram(
     source: &str,
     dark: bool,

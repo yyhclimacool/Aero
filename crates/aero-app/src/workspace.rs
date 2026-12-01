@@ -1,6 +1,6 @@
 //! 主窗口：标题栏 + 三栏 + 状态栏（`ui_design.md` 第 2 节）、首次运行页（第 11 节）。右侧面板先空着。
 //!
-//! Workspace 持有当前 vault、文件树与各标签页的编辑器，并处理应用级动作（打开 / 新建 vault、新建笔记、
+//! WorkspaceView 持有当前 workspace、文件树与各标签页的编辑器，并处理应用级动作（打开 / 新建 workspace、新建笔记、
 //! 折叠面板、保存）。编辑器与文件树之间不直接通信，都经由这里转发。
 //! 标签页见 `tabs`，标题栏、三栏布局与分割线、路径行见 `chrome`。
 
@@ -9,13 +9,14 @@ pub(crate) mod files;
 pub(crate) mod history;
 #[cfg(test)]
 mod layout_tests;
+mod mcp_review;
 mod tabs;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use aero_core::{Vault, VaultPath};
+use aero_core::{Workspace, WorkspacePath};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -34,19 +35,19 @@ use crate::quick_open::{QuickOpen, QuickOpenEvent};
 use crate::search::{Phase, SearchService};
 use crate::search_view::{SearchView, SearchViewEvent};
 use crate::tags_view::{TagsView, TagsViewEvent};
-use crate::watch::{Batch, VaultWatcher, WatchEvent};
+use crate::watch::{Batch, WatchEvent, WorkspaceWatcher};
 use chrome::{PANEL_DEFAULT, SIDEBAR_DEFAULT, SplitDrag};
 use tabs::{OpenIn, Tab};
 
-/// 一个已打开的 vault 及其视图。
-struct VaultSession {
-    vault: Arc<Vault>,
+/// 一个已打开的 workspace 及其视图。
+struct WorkspaceSession {
+    workspace: Arc<Workspace>,
     tree: Entity<FileTree>,
     /// 标签页，从左到右；至少有一页（可能是空白的「新标签页」）
     tabs: Vec<Tab>,
     active: usize,
     /// 最近关闭的笔记，最新的在后（⌘⇧T 依次重开）
-    closed: Vec<VaultPath>,
+    closed: Vec<WorkspacePath>,
     /// 全文索引（后台）；状态栏显示进度，搜索视图查询它
     search: Entity<SearchService>,
     semantic: Entity<crate::semantic::SemanticService>,
@@ -55,10 +56,10 @@ struct VaultSession {
     backlinks: Entity<BacklinksView>,
     /// 重内容渲染服务（9.9）：图片等按需渲染，缓存落在应用数据目录
     images: Entity<crate::render::RenderService>,
-    /// vault 目录的文件监听；起不来时编辑器退回轮询、索引只在启动时对齐
-    _watcher: Entity<VaultWatcher>,
+    /// workspace 目录的文件监听；起不来时编辑器退回轮询、索引只在启动时对齐
+    _watcher: Entity<WorkspaceWatcher>,
     /// 本次会话里打开过的笔记，最近的在前（快速打开的"最近优先"）
-    recent: Vec<VaultPath>,
+    recent: Vec<WorkspacePath>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -70,11 +71,11 @@ enum SidebarTab {
     Tags,
 }
 
-pub struct Workspace {
-    /// 应用数据目录：状态文件、索引缓存与默认示例库都在这里
+pub struct WorkspaceView {
+    /// 应用数据目录：状态文件、索引缓存与默认示例 Workspace 都在这里
     data_dir: PathBuf,
     state: PersistedState,
-    open: Option<VaultSession>,
+    open: Option<WorkspaceSession>,
     /// ⌘P 弹层
     quick_open: Option<(Entity<QuickOpen>, Subscription)>,
     picker_focus: Option<FocusHandle>,
@@ -90,6 +91,7 @@ pub struct Workspace {
     file_control: Option<Arc<files::Control>>,
     sidebar_visible: bool,
     panel_visible: bool,
+    mcp_review: mcp_review::Inbox,
     /// 两侧拖出来的宽度；实际画多宽还看窗口宽度（`chrome::column_widths`）
     sidebar_width: Pixels,
     panel_width: Pixels,
@@ -113,11 +115,11 @@ pub struct Workspace {
 
 enum PendingOperation {
     File(files::Operation),
-    OpenVault(PathBuf),
-    CloseVault,
+    OpenWorkspace(PathBuf),
+    CloseWorkspace,
     CloseWindow,
     Quit,
-    Rename { old: VaultPath, target: VaultPath, title: Option<String> },
+    Rename { old: WorkspacePath, target: WorkspacePath, title: Option<String> },
 }
 
 struct QueuedOperation {
@@ -128,8 +130,8 @@ struct QueuedOperation {
 /// A validated rename and the paths the open editors must follow when it finishes.
 struct PreparedRename {
     plan: aero_core::rename::RenamePlan,
-    old: VaultPath,
-    target: VaultPath,
+    old: WorkspacePath,
+    target: WorkspacePath,
     directory: bool,
     description: String,
 }
@@ -138,8 +140,8 @@ impl PendingOperation {
     fn name(&self) -> &'static str {
         match self {
             Self::File(operation) => operation.name(),
-            Self::OpenVault(_) => "vault_switch",
-            Self::CloseVault => "vault_close",
+            Self::OpenWorkspace(_) => "workspace_switch",
+            Self::CloseWorkspace => "workspace_close",
             Self::CloseWindow => "window_close",
             Self::Quit => "app_quit",
             Self::Rename { .. } => "rename",
@@ -149,14 +151,14 @@ impl PendingOperation {
 
 /// 预览里点 wikilink 后的动作：打开已存在的笔记，或提示同名候选，或失败原因。不创建笔记。
 enum LinkAction {
-    Open { path: VaultPath, fragment: Option<String> },
-    Ambiguous { target: String, candidates: Vec<VaultPath> },
+    Open { path: WorkspacePath, fragment: Option<String> },
+    Ambiguous { target: String, candidates: Vec<WorkspacePath> },
     Failed(String),
 }
 
-impl Workspace {
+impl WorkspaceView {
     pub fn new(
-        initial_vault: Option<PathBuf>,
+        initial_workspace: Option<PathBuf>,
         data_dir: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -197,7 +199,7 @@ impl Workspace {
             },
             cx,
         );
-        let mut this = Workspace {
+        let mut this = WorkspaceView {
             data_dir,
             open: None,
             quick_open: None,
@@ -214,6 +216,7 @@ impl Workspace {
             file_control: None,
             sidebar_visible: state.sidebar_visible.unwrap_or(true),
             panel_visible: state.panel_visible.unwrap_or(true),
+            mcp_review: Default::default(),
             sidebar_width: px(state.sidebar_width.unwrap_or(SIDEBAR_DEFAULT)),
             panel_width: px(state.panel_width.unwrap_or(PANEL_DEFAULT)),
             split: None,
@@ -231,26 +234,27 @@ impl Workspace {
         };
         this.focus_handle.focus(window, cx);
 
-        // 显式路径优先；否则恢复最近打开且还在的库（11 节）。都没有就停在库选择页，示例库由用户自己选。
-        match initial_vault {
-            Some(root) => this.open_vault(&root, window, cx),
+        // 显式路径优先；否则恢复最近打开且还在的 Workspace（11 节）。都没有就停在 Workspace 选择页，示例 Workspace 由用户自己选。
+        match initial_workspace {
+            Some(root) => this.open_workspace(&root, window, cx),
             None => {
-                if let Some(root) = this.state.recent_vaults.iter().find(|p| p.is_dir()).cloned() {
+                if let Some(root) = this.state.recent_workspaces.iter().find(|p| p.is_dir()).cloned() {
                     this.open_recent(root, window, cx);
                 }
             }
         }
+        this.poll_mcp_status(cx);
         this
     }
 
-    // ---- vault ----
+    // ---- workspace ----
 
-    fn open_vault(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let operation = crate::diagnostics::Operation::new("vault_open", Default::default());
+    fn open_workspace(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let operation = crate::diagnostics::Operation::new("workspace_open", Default::default());
         let _scope = operation.enter();
         if self.open.is_some() {
             // Validate first: an unusable destination must not destroy the current session.
-            if let Err(error) = Vault::open(root) {
+            if let Err(error) = Workspace::open(root) {
                 operation.finish(crate::diagnostics::Outcome::Failed);
                 window.push_notification(
                     Notification::error(format!("无法打开 {}：{error}", display_path(root))),
@@ -258,46 +262,46 @@ impl Workspace {
                 );
                 return;
             }
-            self.request_operation(PendingOperation::OpenVault(root.to_owned()), window, cx);
+            self.request_operation(PendingOperation::OpenWorkspace(root.to_owned()), window, cx);
             operation.finish(crate::diagnostics::Outcome::Noop);
             return;
         }
-        match Vault::open(root) {
-            Ok(vault) => {
-                if files::busy(vault.id(), cx) {
+        match Workspace::open(root) {
+            Ok(workspace) => {
+                if files::busy(workspace.id(), cx) {
                     window.push_notification(
-                        Notification::warning("此笔记库正在完成文件操作，请稍后打开。"),
+                        Notification::warning("此 Workspace 正在完成文件操作，请稍后打开。"),
                         cx,
                     );
                     operation.finish(crate::diagnostics::Outcome::Cancelled);
                     return;
                 }
-                let journal = self.data_dir.join("transactions").join(vault.id());
-                if let Err(error) = aero_core::transaction::recover(&vault, &journal) {
-                    window.push_notification(Notification::error(error).title("工作区事务需要恢复"), cx);
+                let journal = self.data_dir.join("transactions").join(workspace.id());
+                if let Err(error) = aero_core::transaction::recover(&workspace, &journal) {
+                    window.push_notification(Notification::error(error).title("Workspace 事务需要恢复"), cx);
                     operation.finish(crate::diagnostics::Outcome::Failed);
                     return;
                 }
-                let vault = Arc::new(vault);
+                let workspace = Arc::new(workspace);
                 // Any previous session has already completed asynchronous shutdown.
                 let index_dir = self.data_dir.join("index");
-                let search = cx.new(|cx| SearchService::new(vault.clone(), index_dir, cx));
+                let search = cx.new(|cx| SearchService::new(workspace.clone(), index_dir, cx));
                 let catalog = search.read(cx).catalog.clone();
-                let tree = cx.new(|cx| FileTree::with_catalog(vault.clone(), catalog, cx));
+                let tree = cx.new(|cx| FileTree::with_catalog(workspace.clone(), catalog, cx));
                 let sub = self.subscribe_tree(&tree, window, cx);
                 let search_sub = cx.observe(&search, |_, _, cx| cx.notify());
                 let progress_sub = cx.subscribe(&search, |_, _, _: &crate::search::SearchEvent, cx| {
                     cx.notify();
                 });
                 let semantic = cx.new(|cx| {
-                    crate::semantic::SemanticService::new(vault.clone(), self.data_dir.clone(), cx)
+                    crate::semantic::SemanticService::new(workspace.clone(), self.data_dir.clone(), cx)
                 });
                 let search_view = cx.new(|cx| {
                     let mut view = SearchView::new(search.clone(), window, cx);
                     view.connect_semantic(semantic.clone(), cx);
                     view
                 });
-                let tags_view = cx.new(|cx| TagsView::new(search.clone(), vault.clone(), cx));
+                let tags_view = cx.new(|cx| TagsView::new(search.clone(), workspace.clone(), cx));
                 let backlinks = cx.new(|cx| BacklinksView::new(search.clone(), cx));
                 let backlinks_sub = self.subscribe_backlinks(&backlinks, window, cx);
                 let view_sub =
@@ -318,11 +322,11 @@ impl Workspace {
                     cx.subscribe_in(&tags_view, window, |this, _, event, window, cx| match event {
                         TagsViewEvent::Search(tag) => this.search_tag(tag, window, cx),
                     });
-                // 渲染缓存按 vault 分目录，和索引一样可以随时删掉重建
-                let cache_dir = self.data_dir.join("cache").join(vault.id());
-                let images = cx.new(|_| crate::render::RenderService::new(vault.clone(), cache_dir));
+                // 渲染缓存按 workspace 分目录，和索引一样可以随时删掉重建
+                let cache_dir = self.data_dir.join("cache").join(workspace.id());
+                let images = cx.new(|_| crate::render::RenderService::new(workspace.clone(), cache_dir));
                 let images_sub = cx.observe(&images, |_, _, cx| cx.notify());
-                let watcher = cx.new(|cx| VaultWatcher::new(vault.clone(), cx));
+                let watcher = cx.new(|cx| WorkspaceWatcher::new(workspace.clone(), cx));
                 if let Some(err) = watcher.read(cx).error.clone() {
                     // 监听起不来时编辑器退回 2 s 轮询、索引只在启动时对齐；告诉用户一声，别静默变慢
                     window.push_notification(
@@ -331,11 +335,11 @@ impl Workspace {
                     );
                 }
                 let watch_sub = cx.subscribe_in(&watcher, window, |this, _, event, window, cx| match event {
-                    WatchEvent::Changed(batch) => this.on_vault_changed(batch, window, cx),
+                    WatchEvent::Changed(batch) => this.on_workspace_changed(batch, window, cx),
                 });
                 let tabs = self.first_tabs();
-                self.open = Some(VaultSession {
-                    vault: vault.clone(),
+                self.open = Some(WorkspaceSession {
+                    workspace: workspace.clone(),
                     tree,
                     tabs,
                     active: 0,
@@ -361,7 +365,7 @@ impl Workspace {
                 });
                 self.error = None;
                 self.refresh_attachment_references(cx);
-                self.state.touch_vault(vault.root());
+                self.state.touch_workspace(workspace.root());
                 self.state.save(&self.data_dir);
                 let favorites = self.favorites();
                 if let Some(open) = self.open.as_ref() {
@@ -376,7 +380,7 @@ impl Workspace {
             Err(err) => {
                 operation.finish(crate::diagnostics::Outcome::Failed);
                 self.error = Some(format!("无法打开 {}：{err}", display_path(root)));
-                self.state.forget_vault(root);
+                self.state.forget_workspace(root);
                 self.state.save(&self.data_dir);
             }
         }
@@ -385,7 +389,7 @@ impl Workspace {
     }
 
     /// 后台扫一遍附件引用（读每篇笔记的正文），算完把报告交给文件树标"未引用"。
-    /// 打开 vault 与附件 / 目录变化后各算一次；只在笔记里加减引用不会立刻刷新计数。
+    /// 打开 workspace 与附件 / 目录变化后各算一次；只在笔记里加减引用不会立刻刷新计数。
     /// 同时最多一个在算，算的时候又来的请求合并成算完后的一次补算。
     fn refresh_attachment_references(&mut self, cx: &mut Context<Self>) {
         if self.references_task.is_some() {
@@ -394,7 +398,7 @@ impl Workspace {
         }
         let Some(open) = self.open.as_ref() else { return };
         let indexer = open.search.read(cx).share_indexer();
-        let (vault, tree) = (open.vault.clone(), open.tree.clone());
+        let (workspace, tree) = (open.workspace.clone(), open.tree.clone());
         self.references_task = Some(cx.spawn(async move |this, cx| {
             let report = cx
                 .background_spawn(async move {
@@ -403,14 +407,14 @@ impl Workspace {
                         .ok()
                         .and_then(|guard| guard.as_ref().and_then(|index| index.attachment_targets().ok()));
                     if let Some(targets) = targets {
-                        return aero_core::attachments::Catalog::read(&vault)
+                        return aero_core::attachments::Catalog::read(&workspace)
                             .map(|catalog| {
                                 aero_core::attachments::References::from_targets(&catalog, targets)
                             })
                             .map_err(|error| log::warn!("attachment references: {error}"))
                             .ok();
                     }
-                    aero_core::attachments::References::read(&vault)
+                    aero_core::attachments::References::read(&workspace)
                         .map_err(|error| log::warn!("attachment references: {error}"))
                         .ok()
                 })
@@ -427,30 +431,30 @@ impl Workspace {
         }));
     }
 
-    fn on_open_vault(&mut self, _: &OpenVault, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_open_workspace(&mut self, _: &OpenWorkspace, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("打开为 Vault".into()),
+            prompt: Some("打开为 Workspace".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(root) = paths.into_iter().next()
             {
-                let _ = this.update_in(cx, |this, window, cx| this.open_vault(&root, window, cx));
+                let _ = this.update_in(cx, |this, window, cx| this.open_workspace(&root, window, cx));
             }
         })
         .detach();
     }
 
-    fn on_new_vault(&mut self, _: &NewVault, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_new_workspace(&mut self, _: &NewWorkspace, window: &mut Window, cx: &mut Context<Self>) {
         let start = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        let rx = cx.prompt_for_new_path(&start, Some("Knowledge"));
+        let rx = cx.prompt_for_new_path(&start, Some("Workspace"));
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(root))) = rx.await {
-                let _ = this.update_in(cx, |this, window, cx| match create_vault_skeleton(&root) {
-                    Ok(()) => this.open_vault(&root, window, cx),
+                let _ = this.update_in(cx, |this, window, cx| match create_workspace_skeleton(&root) {
+                    Ok(()) => this.open_workspace(&root, window, cx),
                     Err(err) => {
                         this.error = Some(format!("无法创建 {}：{err}", display_path(&root)));
                         cx.notify();
@@ -461,40 +465,41 @@ impl Workspace {
         .detach();
     }
 
-    fn on_close_vault(&mut self, _: &CloseVault, window: &mut Window, cx: &mut Context<Self>) {
-        self.request_operation(PendingOperation::CloseVault, window, cx);
+    fn on_close_workspace(&mut self, _: &CloseWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_operation(PendingOperation::CloseWorkspace, window, cx);
     }
 
     fn open_recent(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_demo_vault(&root) {
-            self.open_demo_vault(window, cx);
+        if self.is_demo_workspace(&root) {
+            self.open_demo_workspace(window, cx);
         } else {
-            self.open_vault(&root, window, cx);
+            self.open_workspace(&root, window, cx);
         }
     }
 
-    /// 库选择页的示例库入口：先把内嵌示例交付到应用数据目录（已存在则更新未被改动的那些），
+    /// Workspace 选择页的示例 Workspace 入口：先把内嵌示例交付到应用数据目录（已存在则更新未被改动的那些），
     /// 再打开并停在欢迎页。用户每次从这里进来都会看到当前版本的示例。
-    fn open_demo_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match crate::demo_vault::prepare(&self.data_dir) {
+    fn open_demo_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::demo_workspace::prepare(&self.data_dir) {
             Ok(root) => {
-                self.open_vault(&root, window, cx);
-                let welcome = VaultPath::new(crate::demo_vault::WELCOME).expect("bundled welcome path");
-                if self.open.as_ref().is_some_and(|open| open.vault.exists(&welcome)) {
+                self.open_workspace(&root, window, cx);
+                let welcome =
+                    WorkspacePath::new(crate::demo_workspace::WELCOME).expect("bundled welcome path");
+                if self.open.as_ref().is_some_and(|open| open.workspace.exists(&welcome)) {
                     self.open_note(welcome, window, cx);
                 }
             }
             Err(error) => {
-                self.error = Some(format!("无法准备示例库：{error}"));
+                self.error = Some(format!("无法准备示例 Workspace：{error}"));
                 cx.notify();
             }
         }
     }
 
-    /// 最近列表里的示例库也走示例库入口，否则更新过的示例会被旧副本挡住。
+    /// 最近列表里的示例 Workspace 也走示例 Workspace 入口，否则更新过的示例会被旧副本挡住。
     /// 最近列表存的是规范化过的路径，所以两边都按实际目录比。
-    fn is_demo_vault(&self, root: &Path) -> bool {
-        let demo = crate::demo_vault::root(&self.data_dir);
+    fn is_demo_workspace(&self, root: &Path) -> bool {
+        let demo = crate::demo_workspace::root(&self.data_dir);
         root == demo
             || std::fs::canonicalize(root)
                 .ok()
@@ -506,7 +511,7 @@ impl Workspace {
 
     /// 按标签页的默认规则打开（`tabs` 模块注释）：已打开就切过去，否则放进空白页 / 预览页或右边新开一页。
     /// 别的标签页里的编辑器不受影响，不必先落盘。
-    fn open_note(&mut self, path: VaultPath, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_note(&mut self, path: WorkspacePath, window: &mut Window, cx: &mut Context<Self>) {
         self.open_note_in(path, OpenIn::Auto, window, cx);
     }
 
@@ -568,7 +573,7 @@ impl Workspace {
                             path: path.clone(),
                             parent: parent.clone(),
                             before: before.clone(),
-                            journal: this.data_dir.join("transactions").join(open.vault.id()),
+                            journal: this.data_dir.join("transactions").join(open.workspace.id()),
                         }),
                         window,
                         cx,
@@ -619,8 +624,8 @@ impl Workspace {
             EditorEvent::LinkClicked { target, fragment } => {
                 this.on_link_clicked(target.clone(), fragment.clone(), window, cx)
             }
-            EditorEvent::VaultLink { path, fragment } => {
-                this.on_vault_link(path.clone(), fragment.clone(), window, cx)
+            EditorEvent::WorkspaceLink { path, fragment } => {
+                this.on_workspace_link(path.clone(), fragment.clone(), window, cx)
             }
             EditorEvent::CloseRequested => this.close_editor(editor, window, cx),
             EditorEvent::TransactionRemoved(parent) => {
@@ -634,13 +639,13 @@ impl Workspace {
             EditorEvent::TransactionRequested(operation) => {
                 let mut operation = operation.clone();
                 if let Some(open) = &this.open {
-                    operation.set_journal(this.data_dir.join("transactions").join(open.vault.id()));
+                    operation.set_journal(this.data_dir.join("transactions").join(open.workspace.id()));
                 }
                 this.request_operation(PendingOperation::File(operation), window, cx);
             }
             EditorEvent::LinkCompletionRequested(generation) => {
                 let Some(open) = this.open.as_ref() else { return };
-                let notes = open.search.read(cx).completion_notes(open.vault.clone(), cx);
+                let notes = open.search.read(cx).completion_notes(open.workspace.clone(), cx);
                 let recent = open.recent.clone();
                 editor.update(cx, |e, cx| e.load_wiki_notes(*generation, notes, recent, window, cx));
             }
@@ -648,7 +653,7 @@ impl Workspace {
                 let Some(open) = this.open.as_ref() else { return };
                 let e = editor.read(cx);
                 let task = open.search.read(cx).completion_tags(
-                    open.vault.clone(),
+                    open.workspace.clone(),
                     e.path().clone(),
                     e.tag_completion_source(),
                     cx,
@@ -659,7 +664,7 @@ impl Workspace {
     }
 
     /// `[[显示名]](相对路径)`：`.md` 打开笔记并定位，其他已存在的文件在访达中显示。缺失时不创建。
-    fn on_vault_link(
+    fn on_workspace_link(
         &mut self,
         relative: String,
         fragment: Option<String>,
@@ -674,12 +679,12 @@ impl Workspace {
                 .push_notification(Notification::error(format!("无效的路径：{relative}")).title("Aero"), cx);
             return;
         };
-        let Ok(path) = VaultPath::new(&full) else {
+        let Ok(path) = WorkspacePath::new(&full) else {
             window
                 .push_notification(Notification::error(format!("无效的路径：{relative}")).title("Aero"), cx);
             return;
         };
-        let fs_path = open.vault.fs_path(&path);
+        let fs_path = open.workspace.fs_path(&path);
         if !fs_path.is_file() {
             window.push_notification(
                 Notification::info(format!("找不到：{}", path.as_str())).title("Aero"),
@@ -720,8 +725,8 @@ impl Workspace {
         }
         // 相对路径按链接所在笔记的目录解析；撤销时回到来源笔记
         let source_dir = editor.as_ref().map(|e| e.read(cx).path().parent().to_owned()).unwrap_or_default();
-        let vault = open.vault.clone();
-        let resolver = open.search.read(cx).link_resolver(vault.clone(), cx);
+        let workspace = open.workspace.clone();
+        let resolver = open.search.read(cx).link_resolver(workspace.clone(), cx);
         cx.spawn_in(window, async move |this, cx| {
             let action = cx
                 .background_spawn(async move {
@@ -743,7 +748,9 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.session_busy() || !this.open.as_ref().is_some_and(|o| Arc::ptr_eq(&o.vault, &vault)) {
+                if this.session_busy()
+                    || !this.open.as_ref().is_some_and(|o| Arc::ptr_eq(&o.workspace, &workspace))
+                {
                     return;
                 }
                 match action {
@@ -777,7 +784,7 @@ impl Workspace {
     /// ↑↓ 预览放进预览页，⏎ / 点击才占一个普通标签页。
     fn open_hit(
         &mut self,
-        path: VaultPath,
+        path: WorkspacePath,
         block_ord: u32,
         preview: bool,
         window: &mut Window,
@@ -822,7 +829,7 @@ impl Workspace {
         let mut commands = commands();
         commands.retain(|command| match command.scope {
             CommandScope::Global => true,
-            CommandScope::Vault => self.open.is_some(),
+            CommandScope::Workspace => self.open.is_some(),
             CommandScope::Note => editor.is_some(),
             CommandScope::NoteTarget => target,
             CommandScope::Editor => editor.is_some_and(|e| {
@@ -854,11 +861,11 @@ impl Workspace {
             editor.update(cx, |e, cx| e.set_picker_open(true, window, cx));
         }
         let notes =
-            self.open.as_ref().map(|open| (open.vault.clone(), open.search.clone(), open.recent.clone()));
+            self.open.as_ref().map(|open| (open.workspace.clone(), open.search.clone(), open.recent.clone()));
         let picker = cx.new(|cx| {
             let mut picker = QuickOpen::new(commands, self.recent_commands.clone(), window, cx);
-            if let Some((vault, service, recent)) = notes {
-                picker.set_notes(vault, service, recent, cx);
+            if let Some((workspace, service, recent)) = notes {
+                picker.set_notes(workspace, service, recent, cx);
             }
             if command_mode {
                 picker.show_commands(window, cx);
@@ -907,7 +914,7 @@ impl Workspace {
         }
     }
 
-    /// 快速打开里"新建 X"：在 vault 根（3.5 的默认位置）新建并进入编辑。
+    /// 快速打开里"新建 X"：在 workspace 根（3.5 的默认位置）新建并进入编辑。
     fn create_note_named(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.session_busy() {
             return;
@@ -950,7 +957,7 @@ impl Workspace {
         if let Some(open) = &self.open {
             crate::search_settings::open(open.semantic.clone(), window, cx);
         } else {
-            window.push_notification(Notification::info("请先打开一个知识库，再设置搜索与隐私。"), cx);
+            window.push_notification(Notification::info("请先打开一个 Workspace，再设置搜索与隐私。"), cx);
         }
     }
 
@@ -1108,7 +1115,7 @@ impl Workspace {
 
     fn on_import_note_copy(&mut self, _: &ImportNoteCopy, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &self.open else { return };
-        let vault = open.vault.clone();
+        let workspace = open.workspace.clone();
         let directory = open.tree.read(cx).selected_dir().unwrap_or_default();
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1121,7 +1128,7 @@ impl Workspace {
                 && let Some(source) = paths.into_iter().next()
             {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if this.open.as_ref().is_some_and(|open| Arc::ptr_eq(&open.vault, &vault)) {
+                    if this.open.as_ref().is_some_and(|open| Arc::ptr_eq(&open.workspace, &workspace)) {
                         this.request_operation(
                             PendingOperation::File(files::Operation::ImportNoteCopy { source, directory }),
                             window,
@@ -1184,13 +1191,13 @@ impl Workspace {
     }
 
     fn on_trash_note(&mut self, action: &TrashNote, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(path) = VaultPath::new(&action.0) {
+        if let Ok(path) = WorkspacePath::new(&action.0) {
             self.trash_note(&path, window, cx);
         }
     }
 
     /// 移到系统废纸篓。显示这篇的标签页先拿掉、不落盘——它排队中的自动保存会把文件写回来。
-    fn trash_note(&mut self, path: &VaultPath, window: &mut Window, cx: &mut Context<Self>) {
+    fn trash_note(&mut self, path: &WorkspacePath, window: &mut Window, cx: &mut Context<Self>) {
         self.request_operation(
             PendingOperation::File(files::Operation::Trash { path: path.clone(), note: true }),
             window,
@@ -1200,20 +1207,26 @@ impl Workspace {
 
     fn on_reveal_in_finder(&mut self, action: &RevealInFinder, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_ref() else { return };
-        if let Ok(path) = VaultPath::new(&action.0) {
-            cx.reveal_path(&open.vault.fs_path(&path));
+        if let Ok(path) = WorkspacePath::new(&action.0) {
+            cx.reveal_path(&open.workspace.fs_path(&path));
         }
     }
 
     fn on_copy_note_path(&mut self, action: &CopyNotePath, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.as_ref() else { return };
-        if let Ok(path) = VaultPath::new(&action.0) {
-            let fs = open.vault.fs_path(&path).display().to_string();
+        if let Ok(path) = WorkspacePath::new(&action.0) {
+            let fs = open.workspace.fs_path(&path).display().to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(fs));
         }
     }
 
-    fn move_entry(&mut self, from: VaultPath, to: VaultPath, window: &mut Window, cx: &mut Context<Self>) {
+    fn move_entry(
+        &mut self,
+        from: WorkspacePath,
+        to: WorkspacePath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if from != to {
             self.change_name(from, to, None, window, cx);
         }
@@ -1236,8 +1249,8 @@ impl Workspace {
 
     fn change_name(
         &mut self,
-        old: VaultPath,
-        target: VaultPath,
+        old: WorkspacePath,
+        target: WorkspacePath,
         title: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1248,8 +1261,8 @@ impl Workspace {
     fn prepare_change_name(
         &mut self,
         diagnostic: crate::diagnostics::Operation,
-        old: VaultPath,
-        target: VaultPath,
+        old: WorkspacePath,
+        target: WorkspacePath,
         title: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1263,9 +1276,9 @@ impl Workspace {
                 (e.clone(), path, stamp)
             })
             .collect();
-        let vault = open.vault.clone();
-        let vault_id = vault.id().to_owned();
-        let directory = vault.fs_path(&old).is_dir();
+        let workspace = open.workspace.clone();
+        let workspace_id = workspace.id().to_owned();
+        let directory = workspace.fs_path(&old).is_dir();
         let description =
             title.as_ref().map_or_else(|| format!("{old} → {target}"), |title| format!("标题 → {title}"));
         self.rename_pending = true;
@@ -1274,8 +1287,8 @@ impl Workspace {
         let prepare = cx.background_spawn(async move {
             prepare_diagnostic.stage("prepare", Default::default());
             prepare_diagnostic.scope(|| match title {
-                Some(title) => aero_core::rename::RenamePlan::prepare_title(&vault, from, title),
-                None => aero_core::rename::RenamePlan::prepare(&vault, from, to),
+                Some(title) => aero_core::rename::RenamePlan::prepare_title(&workspace, from, title),
+                None => aero_core::rename::RenamePlan::prepare(&workspace, from, to),
             })
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1324,7 +1337,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.rename_pending = false;
                 let Some(open) = this.open.as_mut() else { return };
-                if open.vault.id() != vault_id
+                if open.workspace.id() != workspace_id
                     || snapshots.iter().any(|(editor, path, stamp)| {
                         // 准备期间关掉的标签页不算
                         open.tab_of_editor(editor).is_some() && {
@@ -1379,7 +1392,7 @@ impl Workspace {
             }
         }
         let paths = editors.iter().map(|e| e.read(cx).path().clone()).collect::<Vec<_>>();
-        let vault = open.vault.clone();
+        let workspace = open.workspace.clone();
         self.rename_pending = true;
         self.session_closing = true;
         self.quick_open = None;
@@ -1399,12 +1412,14 @@ impl Workspace {
                         .into_iter()
                         .map(|path| {
                             let mapped = moved_path(&path, &from, &to, directory);
-                            let path = if result.is_ok() || (!vault.exists(&path) && vault.exists(&mapped)) {
+                            let path = if result.is_ok()
+                                || (!workspace.exists(&path) && workspace.exists(&mapped))
+                            {
                                 mapped
                             } else {
                                 path
                             };
-                            let document = vault.read(&path);
+                            let document = workspace.read(&path);
                             (path, document)
                         })
                         .collect::<Vec<_>>();
@@ -1425,7 +1440,7 @@ impl Workspace {
                         let message = format!("已完成 {description}，更新 {} 处链接。", report.links_changed);
                         open.search.update(cx, |s, cx| s.notes_renamed(report, cx));
                         open.semantic.update(cx, |s, cx| s.rescan(cx));
-                        let map = |p: &VaultPath| moved_path(p, &old, &target, directory);
+                        let map = |p: &WorkspacePath| moved_path(p, &old, &target, directory);
                         for tab in &mut open.tabs {
                             tab.retarget(&map);
                         }
@@ -1463,7 +1478,7 @@ impl Workspace {
                 this.refresh_active_tab(true, window, cx);
                 let changes = std::mem::take(&mut this.rename_changes);
                 if !changes.is_empty() {
-                    this.on_vault_changed(&changes, window, cx);
+                    this.on_workspace_changed(&changes, window, cx);
                 }
                 cx.notify();
             });
@@ -1496,7 +1511,7 @@ impl Workspace {
             })
             .collect::<Vec<_>>();
         if let Some(open) = &self.open {
-            file_guard = files::finish_on_shutdown(file_guard, queued, open.vault.clone());
+            file_guard = files::finish_on_shutdown(file_guard, queued, open.workspace.clone());
         }
         let saves = self
             .open
@@ -1600,7 +1615,7 @@ impl Workspace {
         if self.pending_operation.is_none() || self.session_busy() {
             return;
         }
-        if self.open.as_ref().is_some_and(|o| files::busy(o.vault.id(), cx)) {
+        if self.open.as_ref().is_some_and(|o| files::busy(o.workspace.id(), cx)) {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
                 let _ = this.update_in(cx, |this, window, cx| this.continue_operation(window, cx));
@@ -1608,7 +1623,8 @@ impl Workspace {
             .detach();
             return;
         }
-        let editors: Vec<_> = self.open.iter().flat_map(|o| Editor::live_editors(o.vault.id(), cx)).collect();
+        let editors: Vec<_> =
+            self.open.iter().flat_map(|o| Editor::live_editors(o.workspace.id(), cx)).collect();
         let protected = self.pending_operation.as_ref().is_some_and(|q| {
             matches!(&q.operation, PendingOperation::File(operation) if operation.uses_editor_snapshots())
         });
@@ -1695,7 +1711,7 @@ impl Workspace {
             .open
             .as_ref()
             .map(|open| (open.search.read(cx).close_async(cx), open.semantic.read(cx).close_async(cx)));
-        // The session stays owned by Workspace, including its editors and service Drop guards.
+        // The session stays owned by WorkspaceView, including its editors and service Drop guards.
         // Native close is vetoed until this continuation removes the window.
         self.io_task = Some(cx.spawn_in(window, async move |this, cx| {
             let started = Instant::now();
@@ -1715,13 +1731,17 @@ impl Workspace {
                 this.sync_editor_menus(cx);
                 diagnostic.finish(crate::diagnostics::Outcome::Ok);
                 match operation {
-                    PendingOperation::OpenVault(root) => {
-                        this.open_vault(&root, window, cx);
-                        if this.is_demo_vault(&root) {
-                            this.open_note(VaultPath::new(crate::demo_vault::WELCOME).unwrap(), window, cx);
+                    PendingOperation::OpenWorkspace(root) => {
+                        this.open_workspace(&root, window, cx);
+                        if this.is_demo_workspace(&root) {
+                            this.open_note(
+                                WorkspacePath::new(crate::demo_workspace::WELCOME).unwrap(),
+                                window,
+                                cx,
+                            );
                         }
                     }
-                    PendingOperation::CloseVault => {}
+                    PendingOperation::CloseWorkspace => {}
                     PendingOperation::CloseWindow => window.remove_window(),
                     PendingOperation::Quit => cx.quit(),
                     PendingOperation::Rename { .. } | PendingOperation::File(_) => unreachable!(),
@@ -1743,7 +1763,7 @@ impl Workspace {
         let operation = crate::diagnostics::Operation::new(
             "index_submit",
             crate::diagnostics::Facts {
-                doc_id: crate::diagnostics::document_id(&open.vault, &path),
+                doc_id: crate::diagnostics::document_id(&open.workspace, &path),
                 bytes: text.len() as u64,
                 ..Default::default()
             },
@@ -1759,11 +1779,11 @@ impl Workspace {
     fn on_editor_touched_paths(
         &mut self,
         editor: &Entity<Editor>,
-        paths: Vec<VaultPath>,
+        paths: Vec<WorkspacePath>,
         cx: &mut Context<Self>,
     ) {
         let Some(open) = self.open.as_mut() else { return };
-        // 与 Vault::notes 一致：附件目录里的 .md 也不是笔记，不能送进文本索引。
+        // 与 Workspace::notes 一致：附件目录里的 .md 也不是笔记，不能送进文本索引。
         let (notes, attachments): (Vec<_>, Vec<_>) = paths
             .into_iter()
             .partition(|p| p.is_note() && !p.parent().split('/').any(|part| part.ends_with(".assets")));
@@ -1809,8 +1829,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// vault 目录有动静（文件监听）：文件树重扫；标签页里打开着的笔记立刻检查外部修改；其余按指纹对齐索引。
-    fn on_vault_changed(&mut self, batch: &Batch, _window: &mut Window, cx: &mut Context<Self>) {
+    /// workspace 目录有动静（文件监听）：文件树重扫；标签页里打开着的笔记立刻检查外部修改；其余按指纹对齐索引。
+    fn on_workspace_changed(&mut self, batch: &Batch, _window: &mut Window, cx: &mut Context<Self>) {
         if self.session_busy() {
             if self.rename_pending || self.file_guard.is_some() {
                 // Do not lose events delivered while the transaction owns the files.
@@ -1838,7 +1858,7 @@ impl Workspace {
             open.search.read(cx).catalog.invalidate();
         }
         let editors: Vec<Entity<Editor>> = open.editors().cloned().collect();
-        let shown: Vec<VaultPath> = editors.iter().map(|e| e.read(cx).path().clone()).collect();
+        let shown: Vec<WorkspacePath> = editors.iter().map(|e| e.read(cx).path().clone()).collect();
         // 只改了已有笔记的内容（包括我们自己的自动保存）不动文件树；增删、目录与附件变化才重扫，而且在后台扫
         let tree_changed = batch.rescan
             || !batch.removed.is_empty()
@@ -1847,8 +1867,8 @@ impl Workspace {
         if tree_changed {
             open.tree.update(cx, |t, cx| t.rescan_in_background(cx));
         }
-        let mine = |p: &VaultPath| shown.contains(p);
-        let changed: Vec<VaultPath> = batch.changed.iter().chain(&batch.removed).cloned().collect();
+        let mine = |p: &WorkspacePath| shown.contains(p);
+        let changed: Vec<WorkspacePath> = batch.changed.iter().chain(&batch.removed).cloned().collect();
         open.semantic.update(cx, |s, cx| {
             s.note_changed(changed.clone(), cx);
             if batch.rescan {
@@ -1868,7 +1888,7 @@ impl Workspace {
         if !batch.attachments.is_empty() || batch.rescan {
             self.refresh_attachment_references(cx);
         }
-        let touched: Vec<VaultPath> = changed.iter().filter(|p| !mine(p)).cloned().collect();
+        let touched: Vec<WorkspacePath> = changed.iter().filter(|p| !mine(p)).cloned().collect();
         let Some(open) = self.open.as_ref() else { return };
         open.search.update(cx, |s, cx| {
             s.notes_touched(touched, cx);
@@ -1898,7 +1918,7 @@ impl Workspace {
         let muted = theme.muted_foreground;
         let recents: Vec<AnyElement> = self
             .state
-            .recent_vaults
+            .recent_workspaces
             .iter()
             .enumerate()
             .map(|(ix, root)| {
@@ -1931,41 +1951,39 @@ impl Workspace {
 
         v_flex().size_full().items_center().justify_center().bg(theme.background).child(
             v_flex()
-                .w(px(440.))
+                .w(px(540.))
                 .gap_4()
                 .child(img(branding::ICON_PATH).size(px(88.)).object_fit(ObjectFit::Contain))
                 .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("Aero"))
-                .child(
-                    div().text_sm().text_color(muted).child(
-                        "一个 vault 就是一个普通文件夹，里面的 Markdown 文件就是你的笔记。选择一个开始，或先看看示例。",
-                    ),
-                )
+                .child(div().text_sm().text_color(muted).child("Workspace 是存放 Markdown 笔记的文件夹。"))
                 .child(
                     h_flex()
                         .gap_2()
                         .child(
-                            Button::new("open-vault")
+                            Button::new("open-workspace")
                                 .primary()
                                 .icon(IconName::FolderOpen)
-                                .label("打开文件夹…")
-                                .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenVault), cx)),
+                                .label("打开 Workspace…")
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(OpenWorkspace), cx)
+                                }),
                         )
                         .child(
-                            Button::new("new-vault")
+                            Button::new("new-workspace")
                                 .outline()
                                 .icon(IconName::FolderPlus)
-                                .label("新建 Vault…")
-                                .on_click(|_, window, cx| window.dispatch_action(Box::new(NewVault), cx)),
+                                .label("新建 Workspace…")
+                                .on_click(|_, window, cx| window.dispatch_action(Box::new(NewWorkspace), cx)),
                         )
                         .child(
-                            div().debug_selector(|| "first-run-demo-vault".into()).child(
-                                Button::new("demo-vault")
+                            div().debug_selector(|| "first-run-demo-workspace".into()).child(
+                                Button::new("demo-workspace")
                                     .outline()
                                     .icon(IconName::Lightbulb)
-                                    .label("查看示例库")
+                                    .label("查看示例 Workspace")
                                     .tooltip("内置示例笔记，随程序更新")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_demo_vault(window, cx)
+                                        this.open_demo_workspace(window, cx)
                                     })),
                             ),
                         ),
@@ -1974,13 +1992,13 @@ impl Workspace {
                     el.child(div().text_sm().text_color(theme.danger).child(err))
                 })
                 .when(!recents.is_empty(), |el| {
-                    el.child(div().mt_2().text_xs().text_color(muted).child("最近打开"))
+                    el.child(div().mt_2().text_xs().text_color(muted).child("最近打开的 Workspace"))
                         .child(v_flex().children(recents))
                 }),
         )
     }
 
-    fn render_sidebar(&self, open: &VaultSession, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, open: &WorkspaceSession, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, buttons, body): (&'static str, Vec<AnyElement>, AnyElement) = match self.sidebar_tab {
             SidebarTab::Files => ("文件", self.explorer_buttons(cx), open.tree.clone().into_any_element()),
             SidebarTab::Search => ("搜索", Vec::new(), open.search_view.clone().into_any_element()),
@@ -1995,7 +2013,7 @@ impl Workspace {
             .child(div().flex_1().min_h(px(0.)).child(body))
     }
 
-    fn render_context(&self, _open: &VaultSession, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_context(&self, _open: &WorkspaceSession, cx: &mut Context<Self>) -> impl IntoElement {
         let (background, border) = (cx.theme().sidebar, cx.theme().sidebar_border);
         // 大纲先拿掉，这块先空着。
         div()
@@ -2005,9 +2023,10 @@ impl Workspace {
             .bg(background)
             .border_l_1()
             .border_color(border)
+            .when(self.mcp_review.visible, |panel| panel.child(self.render_mcp_review(cx)))
     }
 
-    fn render_editor_area(&self, open: &VaultSession, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_editor_area(&self, open: &WorkspaceSession, cx: &mut Context<Self>) -> impl IntoElement {
         let background = cx.theme().background;
         let body = match open.editor() {
             Some(editor) => editor.clone().into_any_element(),
@@ -2026,11 +2045,11 @@ impl Workspace {
             .child(div().flex_1().min_h(px(0.)).child(body))
     }
 
-    /// 状态栏（2.1）：vault 名；右边索引进度、保存状态、字数。面板开关在标题栏上。
-    fn render_status_bar(&self, open: &VaultSession, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 状态栏（2.1）：workspace 名；右边索引进度、保存状态、字数。面板开关在标题栏上。
+    fn render_status_bar(&self, open: &WorkspaceSession, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let root = open.vault.root().to_path_buf();
+        let root = open.workspace.root().to_path_buf();
         let path_hint = format!("{}\n点击复制路径；⌘点击在文件管理器中打开", root.display());
         let right: Vec<AnyElement> = match open.editor() {
             Some(editor) => {
@@ -2083,8 +2102,8 @@ impl Workspace {
             .border_color(theme.border)
             .child(
                 div()
-                    .id("status-vault-path")
-                    .debug_selector(|| "status-vault-path".into())
+                    .id("status-workspace-path")
+                    .debug_selector(|| "status-workspace-path".into())
                     .min_w_0()
                     .truncate()
                     .cursor_pointer()
@@ -2101,18 +2120,26 @@ impl Workspace {
                         }
                     }),
             )
-            .child(h_flex().flex_none().gap_3().items_center().children(index_item).children(right))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_3()
+                    .items_center()
+                    .children(index_item)
+                    .children(right)
+                    .child(self.render_mcp_status(open, cx)),
+            )
     }
 }
 
-impl Render for Workspace {
+impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (background, foreground) = (cx.theme().background, cx.theme().foreground);
         // 标签页上已经有标题；系统的窗口菜单与调度中心仍用窗口标题
         let title = match &self.open {
             Some(open) => match open.editor() {
                 Some(e) => format!("{} — Aero", e.read(cx).title()),
-                None => format!("{} — Aero", display_path(open.vault.root())),
+                None => format!("{} — Aero", display_path(open.workspace.root())),
             },
             None => "Aero".to_owned(),
         };
@@ -2137,9 +2164,9 @@ impl Render for Workspace {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_quit))
             .when(!self.session_busy(), |el| {
-                el.on_action(cx.listener(Self::on_open_vault))
-                    .on_action(cx.listener(Self::on_new_vault))
-                    .on_action(cx.listener(Self::on_close_vault))
+                el.on_action(cx.listener(Self::on_open_workspace))
+                    .on_action(cx.listener(Self::on_new_workspace))
+                    .on_action(cx.listener(Self::on_close_workspace))
                     .on_action(cx.listener(Self::on_new_note))
                     .on_action(cx.listener(Self::on_import_note_copy))
                     .on_action(cx.listener(Self::on_open_daily))
@@ -2208,7 +2235,7 @@ impl Render for Workspace {
             })
             .when(self.session_busy(), |el| {
                 // Keep the note and window chrome in place while cleanup runs.
-                // Editors are suspended and focus is on Workspace; block pointer
+                // Editors are suspended and focus is on WorkspaceView; block pointer
                 // and keyboard input so visible controls cannot start more work.
                 el.capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                     if event.keystroke.key == "escape"
@@ -2242,7 +2269,7 @@ impl Render for Workspace {
                                 .child(if self.rename_pending || self.file_guard.is_some() {
                                     "正在完成文件操作…"
                                 } else {
-                                    "正在关闭笔记库…"
+                                    "正在关闭 Workspace…"
                                 })
                                 .when(self.file_control.is_some(), |el| {
                                     el.child(
@@ -2261,19 +2288,24 @@ impl Render for Workspace {
     }
 }
 
-/// 最近修改的笔记，作为打开 vault 时的默认文档。
+/// 最近修改的笔记，作为打开 workspace 时的默认文档。
 /// `dir/<name>.md`；名字不能为空、不能含路径分隔符或以 `.` 开头。
-fn moved_path(path: &VaultPath, from: &VaultPath, to: &VaultPath, directory: bool) -> VaultPath {
+fn moved_path(
+    path: &WorkspacePath,
+    from: &WorkspacePath,
+    to: &WorkspacePath,
+    directory: bool,
+) -> WorkspacePath {
     if path == from {
         return to.clone();
     }
     if directory && let Some(rest) = path.as_str().strip_prefix(&format!("{from}/")) {
-        return VaultPath::new(&format!("{to}/{rest}")).expect("mapped vault path");
+        return WorkspacePath::new(&format!("{to}/{rest}")).expect("mapped workspace path");
     }
     path.clone()
 }
 
-fn note_path_in(dir: &str, name: &str) -> Result<VaultPath, String> {
+fn note_path_in(dir: &str, name: &str) -> Result<WorkspacePath, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("名字不能为空".into());
@@ -2289,20 +2321,20 @@ fn note_path_in(dir: &str, name: &str) -> Result<VaultPath, String> {
     }
     let file = format!("{name}.md");
     let s = if dir.is_empty() { file } else { format!("{dir}/{file}") };
-    VaultPath::new(&s).map_err(|e| e.to_string())
+    WorkspacePath::new(&s).map_err(|e| e.to_string())
 }
 
-fn most_recent_note(vault: &Vault) -> Option<VaultPath> {
-    let notes = vault.notes().ok()?;
+fn most_recent_note(workspace: &Workspace) -> Option<WorkspacePath> {
+    let notes = workspace.notes().ok()?;
     notes
         .into_iter()
-        .filter_map(|p| vault.stat(&p).ok().map(|(mtime, _)| (mtime, p)))
+        .filter_map(|p| workspace.stat(&p).ok().map(|(mtime, _)| (mtime, p)))
         .max_by_key(|(mtime, _)| *mtime)
         .map(|(_, p)| p)
 }
 
-/// 新 vault 的骨架：目录、`daily/`、一篇欢迎笔记。`.aero/vault.toml` 由 `Vault::open` 生成。
-fn create_vault_skeleton(root: &Path) -> std::io::Result<()> {
+/// 新 workspace 的骨架：目录、`daily/`、一篇欢迎笔记。`.aero/workspace.toml` 由 `Workspace::open` 生成。
+fn create_workspace_skeleton(root: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(root.join("daily"))?;
     let welcome = root.join("欢迎.md");
     if !welcome.exists() {
@@ -2334,10 +2366,10 @@ fn ago(at: Instant) -> String {
 mod tests {
     use std::sync::Arc;
 
-    use aero_core::{Vault, VaultPath};
+    use aero_core::{Workspace, WorkspacePath};
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
-    use super::{PreparedRename, SidebarTab, Tab, VaultSession, Workspace};
+    use super::{PreparedRename, SidebarTab, Tab, WorkspaceSession, WorkspaceView};
     use crate::actions::NewTab;
     use crate::backlinks::BacklinksView;
     use crate::editor::{Editor, SaveState};
@@ -2346,7 +2378,7 @@ mod tests {
     use crate::search::SearchService;
     use crate::search_view::SearchView;
     use crate::tags_view::TagsView;
-    use crate::watch::{Batch, VaultWatcher};
+    use crate::watch::{Batch, WorkspaceWatcher};
     use gpui_kit::px;
 
     #[gpui_kit::test]
@@ -2416,40 +2448,41 @@ mod tests {
     pub(super) fn open(
         cx: &mut TestAppContext,
         source: Option<&str>,
-    ) -> (tempfile::TempDir, tempfile::TempDir, Entity<Workspace>) {
+    ) -> (tempfile::TempDir, tempfile::TempDir, Entity<WorkspaceView>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::actions::init(cx);
         });
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = source.map(|source| {
+        let workspace = source.map(|source| {
             std::fs::write(dir.path().join("a.md"), source).unwrap();
-            Arc::new(Vault::open(dir.path()).unwrap())
+            Arc::new(Workspace::open(dir.path()).unwrap())
         });
         let (workspace, cx) = cx.add_window_view(|window, cx| {
-            let open = vault.map(|vault| {
-                let path = VaultPath::new("a.md").unwrap();
-                let (doc, stamp) = Editor::load(vault.clone(), path.clone()).unwrap();
-                let editor = cx.new(|cx| Editor::new(vault.clone(), path, doc, stamp, cx));
-                let tree = cx.new(|cx| FileTree::new(vault.clone(), cx));
-                let search = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
-                let semantic =
-                    cx.new(|cx| crate::semantic::SemanticService::new(vault.clone(), data.path().into(), cx));
+            let open = workspace.map(|workspace| {
+                let path = WorkspacePath::new("a.md").unwrap();
+                let (doc, stamp) = Editor::load(workspace.clone(), path.clone()).unwrap();
+                let editor = cx.new(|cx| Editor::new(workspace.clone(), path, doc, stamp, cx));
+                let tree = cx.new(|cx| FileTree::new(workspace.clone(), cx));
+                let search = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
+                let semantic = cx.new(|cx| {
+                    crate::semantic::SemanticService::new(workspace.clone(), data.path().into(), cx)
+                });
                 let search_view = cx.new(|cx| SearchView::new(search.clone(), window, cx));
-                let tags_view = cx.new(|cx| TagsView::new(search.clone(), vault.clone(), cx));
+                let tags_view = cx.new(|cx| TagsView::new(search.clone(), workspace.clone(), cx));
                 let backlinks = cx.new(|cx| BacklinksView::new(search.clone(), cx));
-                backlinks.update(cx, |v, cx| v.set_note(Some(VaultPath::new("a.md").unwrap()), cx));
-                let images =
-                    cx.new(|_| crate::render::RenderService::new(vault.clone(), data.path().join("cache")));
+                backlinks.update(cx, |v, cx| v.set_note(Some(WorkspacePath::new("a.md").unwrap()), cx));
+                let images = cx
+                    .new(|_| crate::render::RenderService::new(workspace.clone(), data.path().join("cache")));
                 editor.update(cx, |e, cx| {
                     e.connect_link_preview(search.clone(), cx);
                     e.connect_backlinks(backlinks.clone(), cx);
                     e.connect_images(images.clone(), cx);
                 });
-                let watcher = cx.new(|cx| VaultWatcher::new(vault.clone(), cx));
-                VaultSession {
-                    vault,
+                let watcher = cx.new(|cx| WorkspaceWatcher::new(workspace.clone(), cx));
+                WorkspaceSession {
+                    workspace,
                     tree,
                     tabs: vec![Tab::loaded(1, editor)],
                     active: 0,
@@ -2467,7 +2500,7 @@ mod tests {
             });
             let focus_handle = cx.focus_handle();
             focus_handle.focus(window, cx);
-            Workspace {
+            WorkspaceView {
                 data_dir: data.path().to_path_buf(),
                 state: PersistedState::default(),
                 open,
@@ -2485,6 +2518,7 @@ mod tests {
                 file_control: None,
                 sidebar_visible: true,
                 panel_visible: true,
+                mcp_review: Default::default(),
                 sidebar_width: px(super::SIDEBAR_DEFAULT),
                 panel_width: px(super::PANEL_DEFAULT),
                 split: None,
@@ -2544,14 +2578,14 @@ mod tests {
             w.request_operation(
                 super::PendingOperation::File(Operation::SyncReference {
                     request: Box::new(SyncReference {
-                        source: VaultPath::new("source.md").unwrap(),
+                        source: WorkspacePath::new("source.md").unwrap(),
                         source_before: source.as_bytes().to_vec(),
                         block: 0,
-                        destination: VaultPath::new("a.md").unwrap(),
+                        destination: WorkspacePath::new("a.md").unwrap(),
                         destination_before: target.as_bytes().to_vec(),
                         edit: SyncEdit::Insert(7..7),
                     }),
-                    journal: w.data_dir.join("transactions").join(w.open.as_ref().unwrap().vault.id()),
+                    journal: w.data_dir.join("transactions").join(w.open.as_ref().unwrap().workspace.id()),
                 }),
                 window,
                 cx,
@@ -2655,8 +2689,8 @@ mod tests {
         }
         std::fs::write(dir.path().join("b.md"), "unrelated\n").unwrap();
         workspace.update_in(cx, |w, window, cx| {
-            w.open_note(VaultPath::new("b.md").unwrap(), window, cx);
-            w.open_note(VaultPath::new("a.md").unwrap(), window, cx);
+            w.open_note(WorkspacePath::new("b.md").unwrap(), window, cx);
+            w.open_note(WorkspacePath::new("a.md").unwrap(), window, cx);
         });
         cx.run_until_parked();
         let command = original.find("/子文档").unwrap();
@@ -2664,10 +2698,10 @@ mod tests {
             w.open.as_ref().unwrap().tree.update(cx, |tree, cx| tree.set_documents(false, cx));
             w.request_operation(
                 super::PendingOperation::File(super::files::Operation::CreateChild {
-                    parent: VaultPath::new("a.md").unwrap(),
+                    parent: WorkspacePath::new("a.md").unwrap(),
                     before: original.as_bytes().to_vec(),
                     range: command..command + "/子文档".len(),
-                    journal: w.data_dir.join("transactions").join(w.open.as_ref().unwrap().vault.id()),
+                    journal: w.data_dir.join("transactions").join(w.open.as_ref().unwrap().workspace.id()),
                 }),
                 window,
                 cx,
@@ -2758,11 +2792,11 @@ mod tests {
             w.request_operation(PendingOperation::File(Operation::Transaction {
                 token: token.clone(),
                 changes: vec![
-                    FileChange { path: VaultPath::new("a.md").unwrap(), before: Some(b"parent\n".to_vec()), after: Some(format!("---\naero:\n  id: {parent_id}\n---\n\nparent with child\n").into_bytes()) },
-                    FileChange { path: VaultPath::new("child.md").unwrap(), before: None, after: Some(format!("---\naero:\n  id: {child_id}\n  parent: {parent_id}\n  order: 1024\n---\n\n").into_bytes()) },
+                    FileChange { path: WorkspacePath::new("a.md").unwrap(), before: Some(b"parent\n".to_vec()), after: Some(format!("---\naero:\n  id: {parent_id}\n---\n\nparent with child\n").into_bytes()) },
+                    FileChange { path: WorkspacePath::new("child.md").unwrap(), before: None, after: Some(format!("---\naero:\n  id: {child_id}\n  parent: {parent_id}\n  order: 1024\n---\n\n").into_bytes()) },
                 ],
-                history_changes: None, direction: None, open: Some(VaultPath::new("child.md").unwrap()),
-                journal: w.data_dir.join("transactions").join(w.open.as_ref().unwrap().vault.id()),
+                history_changes: None, direction: None, open: Some(WorkspacePath::new("child.md").unwrap()),
+                journal: w.data_dir.join("transactions").join(w.open.as_ref().unwrap().workspace.id()),
             }), window, cx);
         });
         wait_until(cx, |cx| {
@@ -2831,7 +2865,7 @@ mod tests {
         cx.simulate_input(" modified");
         let restored_source = original.replace("remaining", "remaining modified");
         cx.update(|window, cx| {
-            workspace.update(cx, |w, cx| w.open_note(VaultPath::new("b.md").unwrap(), window, cx))
+            workspace.update(cx, |w, cx| w.open_note(WorkspacePath::new("b.md").unwrap(), window, cx))
         });
         wait_until(cx, |cx| {
             cx.update(|_, cx| {
@@ -2867,7 +2901,7 @@ mod tests {
         let pasted = std::fs::read_to_string(dir.path().join("b.md")).unwrap();
         assert!(pasted.contains(&format!("move me ^{block}")), "{pasted}");
         cx.update(|window, cx| {
-            workspace.update(cx, |w, cx| w.open_note(VaultPath::new("a.md").unwrap(), window, cx))
+            workspace.update(cx, |w, cx| w.open_note(WorkspacePath::new("a.md").unwrap(), window, cx))
         });
         cx.run_until_parked();
         cx.update(|window, cx| source.update(cx, |e, cx| e.test_focus_unit(0, window, cx)));
@@ -2890,7 +2924,7 @@ mod tests {
         });
         assert_eq!(std::fs::read_to_string(dir.path().join("b.md")).unwrap(), pasted);
         cx.update(|window, cx| {
-            workspace.update(cx, |w, cx| w.open_note(VaultPath::new("b.md").unwrap(), window, cx))
+            workspace.update(cx, |w, cx| w.open_note(WorkspacePath::new("b.md").unwrap(), window, cx))
         });
         cx.run_until_parked();
         cx.update(|window, cx| destination.update(cx, |e, cx| e.test_focus_unit(0, window, cx)));
@@ -2922,7 +2956,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), restored_source);
         assert_eq!(std::fs::read_to_string(dir.path().join("b.md")).unwrap(), "destination\n");
         cx.update(|window, cx| {
-            workspace.update(cx, |w, cx| w.open_note(VaultPath::new("a.md").unwrap(), window, cx))
+            workspace.update(cx, |w, cx| w.open_note(WorkspacePath::new("a.md").unwrap(), window, cx))
         });
         cx.run_until_parked();
         cx.update(|window, cx| source.update(cx, |e, cx| e.test_focus_unit(0, window, cx)));
@@ -2956,7 +2990,7 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("escape cmd-x");
         cx.update(|window, cx| {
-            workspace.update(cx, |w, cx| w.open_note(VaultPath::new("b.md").unwrap(), window, cx))
+            workspace.update(cx, |w, cx| w.open_note(WorkspacePath::new("b.md").unwrap(), window, cx))
         });
         wait_until(cx, |cx| {
             cx.update(|_, cx| {
@@ -3006,7 +3040,7 @@ mod tests {
     fn move_conflict_keeps_external_file_and_frozen_local_draft(cx: &mut TestAppContext) {
         let original = "move me\n\nremaining\n";
         let (dir, _data, workspace) = open(cx, Some(original));
-        let path = VaultPath::new("b.md").unwrap();
+        let path = WorkspacePath::new("b.md").unwrap();
         let target_file = dir.path().join(path.as_str());
         std::fs::write(&target_file, "destination\n").unwrap();
         let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -3065,8 +3099,8 @@ mod tests {
         wait_until(cx, |cx| cx.update(|_, cx| search.read(cx).phase() == crate::search::Phase::Idle));
         cx.update(|_, cx| {
             search.update(cx, |s, cx| {
-                s.note_changed(VaultPath::new("b.md").unwrap(), cx);
-                s.note_changed(VaultPath::new("c.md").unwrap(), cx);
+                s.note_changed(WorkspacePath::new("b.md").unwrap(), cx);
+                s.note_changed(WorkspacePath::new("c.md").unwrap(), cx);
             });
         });
         wait_until(cx, |cx| {
@@ -3124,16 +3158,16 @@ mod tests {
         }
     }
 
-    /// 没有可恢复的库时停在库选择页，示例库要用户自己点；点了才准备并停在欢迎页。
+    /// 没有可恢复的库时停在 Workspace 选择页，示例 Workspace 要用户自己点；点了才准备并停在欢迎页。
     #[gpui_kit::test]
-    fn startup_stays_on_the_library_chooser_until_the_demo_vault_is_picked(cx: &mut TestAppContext) {
+    fn startup_stays_on_the_library_chooser_until_the_demo_workspace_is_picked(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::actions::init(cx);
         });
         let data = tempfile::tempdir().unwrap();
         let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::new(None, data.path().to_path_buf(), window, cx));
+            cx.add_window_view(|window, cx| WorkspaceView::new(None, data.path().to_path_buf(), window, cx));
         cx.update(|window, cx| {
             window
                 .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
@@ -3143,29 +3177,30 @@ mod tests {
             assert!(workspace.read(cx).open.is_none(), "启动不打开任何库");
             window.draw(cx).clear(cx);
         });
-        assert!(!data.path().join("demo-vault").exists(), "没点就不写示例库");
+        assert!(!data.path().join("demo-workspace").exists(), "没点就不写示例 Workspace");
 
-        let button = cx.debug_bounds("first-run-demo-vault").expect("库选择页有示例库入口");
+        let button =
+            cx.debug_bounds("first-run-demo-workspace").expect("Workspace 选择页有示例 Workspace 入口");
         cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
         cx.run_until_parked();
-        let demo = data.path().join("demo-vault").canonicalize().unwrap();
+        let demo = data.path().join("demo-workspace").canonicalize().unwrap();
         cx.update(|_, cx| {
             let this = workspace.read(cx);
             assert_eq!(this.error, None);
             let open = this.open.as_ref().unwrap();
-            assert_eq!(open.vault.root(), demo);
-            assert_eq!(open.vault.notes().unwrap().len(), crate::demo_vault::note_count());
-            assert_eq!(open.editor().unwrap().read(cx).path().as_str(), crate::demo_vault::WELCOME);
+            assert_eq!(open.workspace.root(), demo);
+            assert_eq!(open.workspace.notes().unwrap().len(), crate::demo_workspace::note_count());
+            assert_eq!(open.editor().unwrap().read(cx).path().as_str(), crate::demo_workspace::WELCOME);
             open.search.read(cx).close_blocking();
         });
-        // 示例库进了最近列表：「关闭 Vault」后从那里回来也走示例库入口，能拿到更新过的示例。
-        assert_eq!(PersistedState::load(data.path()).recent_vaults, vec![demo.clone()]);
-        cx.update(|_, cx| assert!(workspace.read(cx).is_demo_vault(&demo)));
+        // 示例 Workspace 进了最近列表：「关闭 Workspace」后从那里回来也走示例 Workspace 入口，能拿到更新过的示例。
+        assert_eq!(PersistedState::load(data.path()).recent_workspaces, vec![demo.clone()]);
+        cx.update(|_, cx| assert!(workspace.read(cx).is_demo_workspace(&demo)));
     }
 
-    /// 无参数启动恢复最近打开且还在的库；路径已经不在的条目跳过，不弹错误。
+    /// 无参数启动恢复最近打开且还在的 Workspace；路径已经不在的条目跳过，不弹错误。
     #[gpui_kit::test]
-    fn startup_restores_the_most_recent_vault_and_skips_stale_entries(cx: &mut TestAppContext) {
+    fn startup_restores_the_most_recent_workspace_and_skips_stale_entries(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::actions::init(cx);
@@ -3174,45 +3209,45 @@ mod tests {
         let mine = tempfile::tempdir().unwrap();
         std::fs::write(mine.path().join("mine.md"), "我的笔记\n").unwrap();
         let recents = vec![data.path().join("已经删掉的库"), mine.path().to_path_buf()];
-        PersistedState { recent_vaults: recents, ..Default::default() }.save(data.path());
+        PersistedState { recent_workspaces: recents, ..Default::default() }.save(data.path());
         let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::new(None, data.path().to_path_buf(), window, cx));
+            cx.add_window_view(|window, cx| WorkspaceView::new(None, data.path().to_path_buf(), window, cx));
         cx.run_until_parked();
         cx.update(|_, cx| {
             let this = workspace.read(cx);
             assert_eq!(this.error, None);
             let open = this.open.as_ref().unwrap();
-            assert_eq!(open.vault.root(), mine.path().canonicalize().unwrap());
+            assert_eq!(open.workspace.root(), mine.path().canonicalize().unwrap());
             assert_eq!(open.editor().unwrap().read(cx).path().as_str(), "mine.md");
             open.search.read(cx).close_blocking();
         });
-        assert!(!data.path().join("demo-vault").exists());
+        assert!(!data.path().join("demo-workspace").exists());
     }
 
-    /// 最近打开的是示例库时同样走示例库入口：会交付这一版的示例，并停在欢迎页而不是最近改过的那篇。
+    /// 最近打开的是示例 Workspace 时同样走示例 Workspace 入口：会交付这一版的示例，并停在欢迎页而不是最近改过的那篇。
     #[gpui_kit::test]
-    fn startup_restoring_the_demo_vault_goes_through_the_demo_entry(cx: &mut TestAppContext) {
+    fn startup_restoring_the_demo_workspace_goes_through_the_demo_entry(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::actions::init(cx);
         });
         let data = tempfile::tempdir().unwrap();
-        let root = crate::demo_vault::prepare(data.path()).unwrap();
+        let root = crate::demo_workspace::prepare(data.path()).unwrap();
         std::fs::write(root.join("项目/项目清单.md"), "我改过的清单\n").unwrap();
-        PersistedState { recent_vaults: vec![root.clone()], ..Default::default() }.save(data.path());
+        PersistedState { recent_workspaces: vec![root.clone()], ..Default::default() }.save(data.path());
         let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::new(None, data.path().to_path_buf(), window, cx));
+            cx.add_window_view(|window, cx| WorkspaceView::new(None, data.path().to_path_buf(), window, cx));
         cx.run_until_parked();
         cx.update(|_, cx| {
             let open = workspace.read(cx).open.as_ref().unwrap();
-            assert_eq!(open.vault.root(), root.canonicalize().unwrap());
-            assert_eq!(open.editor().unwrap().read(cx).path().as_str(), crate::demo_vault::WELCOME);
+            assert_eq!(open.workspace.root(), root.canonicalize().unwrap());
+            assert_eq!(open.editor().unwrap().read(cx).path().as_str(), crate::demo_workspace::WELCOME);
             open.search.read(cx).close_blocking();
         });
         assert_eq!(std::fs::read_to_string(root.join("项目/项目清单.md")).unwrap(), "我改过的清单\n");
     }
 
-    /// 命令行给了路径就不碰示例库，也不去恢复最近打开的库。
+    /// 命令行给了路径就不碰示例 Workspace，也不去恢复最近打开的库。
     #[gpui_kit::test]
     fn startup_finds_recent_note_in_background_without_replacing_user_choice(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -3224,11 +3259,11 @@ mod tests {
         std::fs::write(dir.path().join("a.md"), "recent\n").unwrap();
         std::fs::write(dir.path().join("b.md"), "chosen\n").unwrap();
         let (workspace, cx) = cx.add_window_view(|window, cx| {
-            let mut w = Workspace::new(Some(dir.path().to_path_buf()), data.path().into(), window, cx);
+            let mut w = WorkspaceView::new(Some(dir.path().to_path_buf()), data.path().into(), window, cx);
             let open = w.open.as_ref().unwrap();
             assert!(open.editor().is_none());
-            assert!(open.tabs[0].path(cx).is_none(), "constructing the window must not walk the vault");
-            w.open_note(VaultPath::new("b.md").unwrap(), window, cx);
+            assert!(open.tabs[0].path(cx).is_none(), "constructing the window must not walk the workspace");
+            w.open_note(WorkspacePath::new("b.md").unwrap(), window, cx);
             w
         });
         cx.run_until_parked();
@@ -3241,7 +3276,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn startup_with_an_explicit_path_skips_the_demo_vault(cx: &mut TestAppContext) {
+    fn startup_with_an_explicit_path_skips_the_demo_workspace(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::actions::init(cx);
@@ -3251,64 +3286,64 @@ mod tests {
         let recent = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("mine.md"), "我的笔记\n").unwrap();
         let recents = vec![recent.path().to_path_buf()];
-        PersistedState { recent_vaults: recents, ..Default::default() }.save(data.path());
+        PersistedState { recent_workspaces: recents, ..Default::default() }.save(data.path());
         let (workspace, cx) = cx.add_window_view(|window, cx| {
-            Workspace::new(Some(dir.path().to_path_buf()), data.path().to_path_buf(), window, cx)
+            WorkspaceView::new(Some(dir.path().to_path_buf()), data.path().to_path_buf(), window, cx)
         });
         cx.run_until_parked();
         cx.update(|_, cx| {
             let open = workspace.read(cx).open.as_ref().unwrap();
-            assert_eq!(open.vault.root(), dir.path().canonicalize().unwrap());
+            assert_eq!(open.workspace.root(), dir.path().canonicalize().unwrap());
             assert_eq!(open.editor().unwrap().read(cx).path().as_str(), "mine.md");
             open.search.read(cx).close_blocking();
         });
-        assert!(!data.path().join("demo-vault").exists());
+        assert!(!data.path().join("demo-workspace").exists());
     }
 
-    /// 示例库准备失败不是静默降级：库选择页给出原因，占位的文件保持原样。
+    /// 示例 Workspace 准备失败不是静默降级：Workspace 选择页给出原因，占位的文件保持原样。
     #[gpui_kit::test]
-    fn picking_an_unusable_demo_vault_reports_it_on_the_chooser(cx: &mut TestAppContext) {
+    fn picking_an_unusable_demo_workspace_reports_it_on_the_chooser(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::actions::init(cx);
         });
         let data = tempfile::tempdir().unwrap();
-        std::fs::write(data.path().join("demo-vault"), "not a directory").unwrap();
+        std::fs::write(data.path().join("demo-workspace"), "not a directory").unwrap();
         let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::new(None, data.path().to_path_buf(), window, cx));
+            cx.add_window_view(|window, cx| WorkspaceView::new(None, data.path().to_path_buf(), window, cx));
         cx.update(|window, cx| {
             window
                 .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
             window.draw(cx).clear(cx);
         });
-        let button = cx.debug_bounds("first-run-demo-vault").unwrap();
+        let button = cx.debug_bounds("first-run-demo-workspace").unwrap();
         cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
         cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let this = workspace.read(cx);
             assert!(this.open.is_none());
-            assert!(this.error.as_deref().unwrap().starts_with("无法准备示例库"), "{:?}", this.error);
+            assert!(this.error.as_deref().unwrap().starts_with("无法准备示例 Workspace"), "{:?}", this.error);
         });
-        assert_eq!(std::fs::read_to_string(data.path().join("demo-vault")).unwrap(), "not a directory");
+        assert_eq!(std::fs::read_to_string(data.path().join("demo-workspace")).unwrap(), "not a directory");
     }
 
     /// 保存失败的那页不会被丢掉：打开别的笔记另开一页，它原样留着；
-    /// 重命名、关闭 / 切换 vault、退出都要求每页落盘成功，所以被否决。
+    /// 重命名、关闭 / 切换 workspace、退出都要求每页落盘成功，所以被否决。
     #[gpui_kit::test]
-    fn failed_save_keeps_its_tab_and_blocks_rename_and_vault_switching(cx: &mut TestAppContext) {
+    fn failed_save_keeps_its_tab_and_blocks_rename_and_workspace_switching(cx: &mut TestAppContext) {
         let (dir, _data, workspace) = open(cx, Some("base\n"));
         let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
         cx.update(|window, cx| {
             window
                 .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
         });
-        let (editor, vault) = cx.update(|_, cx| {
+        let (editor, notes) = cx.update(|_, cx| {
             let session = workspace.read(cx).open.as_ref().unwrap();
-            (session.editor().cloned().unwrap(), session.vault.clone())
+            (session.editor().cloned().unwrap(), session.workspace.clone())
         });
-        let long_path = VaultPath::new(&format!("{}.md", "a".repeat(190))).unwrap();
-        vault.rename(&VaultPath::new("a.md").unwrap(), &long_path).unwrap();
+        let long_path = WorkspacePath::new(&format!("{}.md", "a".repeat(190))).unwrap();
+        notes.rename(&WorkspacePath::new("a.md").unwrap(), &long_path).unwrap();
         cx.update(|window, cx| {
             editor.update(cx, |e, cx| {
                 e.set_path(long_path.clone(), cx);
@@ -3317,10 +3352,10 @@ mod tests {
         });
         cx.simulate_input("!");
         let local_text = cx.update(|_, cx| editor.read(cx).index_snapshot().1);
-        std::fs::write(vault.fs_path(&long_path), "theirs from disk\n").unwrap();
+        std::fs::write(notes.fs_path(&long_path), "theirs from disk\n").unwrap();
         std::fs::write(dir.path().join("b.md"), "other\n").unwrap();
-        let other_vault = tempfile::tempdir().unwrap();
-        workspace.update_in(cx, |w, window, cx| w.open_note(VaultPath::new("b.md").unwrap(), window, cx));
+        let other_workspace = tempfile::tempdir().unwrap();
+        workspace.update_in(cx, |w, window, cx| w.open_note(WorkspacePath::new("b.md").unwrap(), window, cx));
         cx.run_until_parked();
         cx.update(|window, cx| {
             workspace.update(cx, |w, cx| {
@@ -3332,15 +3367,15 @@ mod tests {
                 assert_eq!(w.open.as_ref().unwrap().editor().unwrap().read(cx).path().as_str(), "b.md");
                 assert_eq!(editor.read(cx).path(), &long_path);
                 assert!(!w.rename_pending, "failed save must prevent rename preparation");
-                w.on_close_vault(&crate::actions::CloseVault, window, cx);
+                w.on_close_workspace(&crate::actions::CloseWorkspace, window, cx);
                 assert!(w.open.is_some());
-                w.open_vault(other_vault.path(), window, cx);
-                assert_eq!(w.open.as_ref().unwrap().vault.root(), vault.root());
+                w.open_workspace(other_workspace.path(), window, cx);
+                assert_eq!(w.open.as_ref().unwrap().workspace.root(), notes.root());
                 w.on_quit(&crate::actions::Quit, window, cx);
                 assert!(!w.session_closing && w.pending_operation.is_none(), "close/quit must be vetoed");
             })
         });
-        assert_eq!(std::fs::read_to_string(vault.fs_path(&long_path)).unwrap(), "theirs from disk\n");
+        assert_eq!(std::fs::read_to_string(notes.fs_path(&long_path)).unwrap(), "theirs from disk\n");
         cx.update(|_, cx| assert_eq!(editor.read(cx).index_snapshot().1, local_text));
     }
 
@@ -3394,7 +3429,8 @@ mod tests {
             .unwrap()
         });
         assert_eq!(std::str::from_utf8(&bytes).is_ok(), !png);
-        let path = VaultPath::new(if png { "a.assets/diagram.png" } else { "a.assets/diagram.svg" }).unwrap();
+        let path =
+            WorkspacePath::new(if png { "a.assets/diagram.png" } else { "a.assets/diagram.svg" }).unwrap();
         std::fs::create_dir_all(dir.path().join("a.assets")).unwrap();
         std::fs::write(dir.path().join(path.as_str()), bytes).unwrap();
 
@@ -3409,7 +3445,7 @@ mod tests {
             let open = w.open.as_ref().unwrap();
             assert!(open.recent.is_empty(), "export does not change recent notes");
             assert_eq!(open.tree.read(cx).selected(), None, "export does not reselect the note");
-            assert!(w.state.vaults.is_empty(), "export does not persist tab state");
+            assert!(w.state.workspaces.is_empty(), "export does not persist tab state");
             assert_eq!(open.tabs.len(), 1);
             assert_eq!(open.editor(), Some(&editor));
         });
@@ -3442,14 +3478,14 @@ mod tests {
         std::fs::write(dir.path().join("a.assets/diagram.svg"), "<svg>exportneedle</svg>").unwrap();
         std::fs::write(dir.path().join("a.assets/source.md"), "exportneedle\n").unwrap();
         std::fs::write(dir.path().join("copy.md"), "mixedanchor\n").unwrap();
-        let copy = VaultPath::new("copy.md").unwrap();
+        let copy = WorkspacePath::new("copy.md").unwrap();
         editor.update(cx, |e, cx| {
             e.set_path(copy.clone(), cx);
             cx.emit(crate::editor::EditorEvent::PathsTouched(vec![
-                VaultPath::new("a.assets/diagram.png").unwrap(),
+                WorkspacePath::new("a.assets/diagram.png").unwrap(),
                 copy.clone(),
-                VaultPath::new("a.assets/diagram.svg").unwrap(),
-                VaultPath::new("a.assets/source.md").unwrap(),
+                WorkspacePath::new("a.assets/diagram.svg").unwrap(),
+                WorkspacePath::new("a.assets/source.md").unwrap(),
             ]));
         });
         cx.run_until_parked();
@@ -3462,7 +3498,7 @@ mod tests {
             let w = workspace.read(cx);
             let open = w.open.as_ref().unwrap();
             assert_eq!(open.recent.first(), Some(&copy));
-            assert_eq!(w.state.vaults[open.vault.id()].tabs, ["copy.md"]);
+            assert_eq!(w.state.workspaces[open.workspace.id()].tabs, ["copy.md"]);
             search.read(cx).close_blocking();
         });
     }
@@ -3478,9 +3514,9 @@ mod tests {
             (open.editor().cloned().unwrap(), open.search.clone(), open.images.clone())
         });
         wait_until(cx, |cx| cx.update(|_, cx| search.read(cx).phase() == crate::search::Phase::Idle));
-        let note = VaultPath::new("a.md").unwrap();
-        let used = VaultPath::new("a.assets/used.png").unwrap();
-        let orphan = VaultPath::new("a.assets/orphan.svg").unwrap();
+        let note = WorkspacePath::new("a.md").unwrap();
+        let used = WorkspacePath::new("a.assets/used.png").unwrap();
+        let orphan = WorkspacePath::new("a.assets/orphan.svg").unwrap();
         std::fs::create_dir_all(dir.path().join("a.assets")).unwrap();
         image::RgbaImage::new(8, 4).save(dir.path().join(used.as_str())).unwrap();
         wait_until(cx, |cx| {
@@ -3552,7 +3588,7 @@ mod tests {
 
     /// 文件监听的一批变化：文件树重扫、打开中的那篇立刻重载 / 进入已删除态、其余按指纹对齐索引。
     #[gpui_kit::test]
-    fn vault_changes_refresh_tree_editor_and_index(cx: &mut TestAppContext) {
+    fn workspace_changes_refresh_tree_editor_and_index(cx: &mut TestAppContext) {
         let (dir, _data, workspace) = open(cx, Some("alpha anchor\n"));
         let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
         let (tree, editor, search) = cx.update(|_, cx| {
@@ -3564,21 +3600,21 @@ mod tests {
 
         // 外部新建 b.md
         std::fs::write(dir.path().join("b.md"), "bravo anchor\n").unwrap();
-        let b = VaultPath::new("b.md").unwrap();
+        let b = WorkspacePath::new("b.md").unwrap();
         let batch = crate::watch::Batch {
             changed: vec![b.clone()],
             removed: vec![],
             attachments: vec![],
             rescan: false,
         };
-        workspace.update_in(cx, |w, window, cx| w.on_vault_changed(&batch, window, cx));
+        workspace.update_in(cx, |w, window, cx| w.on_workspace_changed(&batch, window, cx));
         // 文件树在后台重扫
         cx.run_until_parked();
         cx.update(|_, cx| assert!(tree.read(cx).contains(&b)));
         wait_until(cx, |cx| hit_paths(cx, &search, "anchor").len() == 2);
 
         // 外部改了打开中的 a.md（干净）：立刻重载，不用等 2 s 轮询
-        let a = VaultPath::new("a.md").unwrap();
+        let a = WorkspacePath::new("a.md").unwrap();
         let file = dir.path().join("a.md");
         std::fs::write(&file, "alpha rewritten\n").unwrap();
         std::fs::File::open(&file)
@@ -3591,7 +3627,7 @@ mod tests {
             attachments: vec![],
             rescan: false,
         };
-        workspace.update_in(cx, |w, window, cx| w.on_vault_changed(&batch, window, cx));
+        workspace.update_in(cx, |w, window, cx| w.on_workspace_changed(&batch, window, cx));
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert_eq!(editor.read(cx).index_snapshot().1, "alpha rewritten\n");
@@ -3608,7 +3644,7 @@ mod tests {
             attachments: vec![],
             rescan: false,
         };
-        workspace.update_in(cx, |w, window, cx| w.on_vault_changed(&batch, window, cx));
+        workspace.update_in(cx, |w, window, cx| w.on_workspace_changed(&batch, window, cx));
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert!(editor.read(cx).is_deleted());
@@ -3624,7 +3660,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn command_palette_shortcut_works_without_vault(cx: &mut TestAppContext) {
+    fn command_palette_shortcut_works_without_workspace(cx: &mut TestAppContext) {
         let (_dir, _data, workspace) = open(cx, None);
         let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
         cx.run_until_parked();
@@ -3633,10 +3669,15 @@ mod tests {
             let commands = workspace.read(cx).available_commands(window, cx);
             assert_eq!(
                 commands.iter().map(|command| command.id).collect::<Vec<_>>(),
-                ["settings", "about", "check-updates", "open-vault", "new-vault", "quit"]
+                ["settings", "about", "check-updates", "open-workspace", "new-workspace", "quit"]
             );
             assert!(
-                commands.iter().find(|command| command.id == "open-vault").unwrap().shortcut.contains('O')
+                commands
+                    .iter()
+                    .find(|command| command.id == "open-workspace")
+                    .unwrap()
+                    .shortcut
+                    .contains('O')
             );
         });
         cx.simulate_keystrokes("cmd-shift-p");
@@ -3645,7 +3686,7 @@ mod tests {
         cx.simulate_input("new note");
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(cx.debug_bounds("picker-row-0").is_none(), "note commands need a vault");
+        assert!(cx.debug_bounds("picker-row-0").is_none(), "note commands need a workspace");
         cx.simulate_keystrokes("enter");
         cx.update(|_, cx| assert!(workspace.read(cx).quick_open.is_some()));
         cx.simulate_keystrokes("escape");
@@ -3693,7 +3734,7 @@ mod tests {
             window.focused(cx).unwrap()
         });
         workspace.update_in(cx, |workspace, window, cx| {
-            workspace.open_hit(VaultPath::new("a.md").unwrap(), 0, true, window, cx);
+            workspace.open_hit(WorkspacePath::new("a.md").unwrap(), 0, true, window, cx);
         });
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
@@ -4215,12 +4256,12 @@ mod tests {
         // b 尚未索引；重命名不能依赖索引齐全。
         workspace.update_in(cx, |w, window, cx| w.rename_current("新名字".into(), window, cx));
         wait_until(cx, |cx| cx.update(|_, cx| !workspace.read(cx).rename_pending));
-        let new = VaultPath::new("新名字.md").unwrap();
+        let new = WorkspacePath::new("新名字.md").unwrap();
         cx.update(|_, cx| {
             assert_eq!(editor.read(cx).path(), &new);
             assert_eq!(editor.read(cx).index_snapshot().1, "# Target\n\n自己 [[新名字]]\n");
             assert!(tree.read(cx).contains(&new));
-            assert!(!tree.read(cx).contains(&VaultPath::new("a.md").unwrap()));
+            assert!(!tree.read(cx).contains(&WorkspacePath::new("a.md").unwrap()));
         });
         assert!(!dir.path().join("a.md").exists());
         assert_eq!(
@@ -4253,10 +4294,10 @@ mod tests {
         editor.update_in(cx, |e, window, cx| e.focus_block(e.headings()[0].2, window, cx));
         workspace.update_in(cx, |w, window, cx| {
             let open = w.open.as_ref().unwrap();
-            let old = VaultPath::new("a.md").unwrap();
-            let target = VaultPath::new("new.md").unwrap();
+            let old = WorkspacePath::new("a.md").unwrap();
+            let target = WorkspacePath::new("new.md").unwrap();
             let plan =
-                aero_core::rename::RenamePlan::prepare(&open.vault, old.clone(), target.clone()).unwrap();
+                aero_core::rename::RenamePlan::prepare(&open.workspace, old.clone(), target.clone()).unwrap();
             w.execute_change_name(
                 crate::diagnostics::Operation::new("rename", Default::default()),
                 PreparedRename { plan, old, target, directory: false, description: "test rename".into() },
@@ -4289,10 +4330,11 @@ mod tests {
         });
         let editor = cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editor().unwrap().clone());
         workspace.update_in(cx, |w, window, cx| {
-            let vault = w.open.as_ref().unwrap().vault.clone();
-            let old = VaultPath::new("a.md").unwrap();
-            let target = VaultPath::new("new.md").unwrap();
-            let plan = aero_core::rename::RenamePlan::prepare(&vault, old.clone(), target.clone()).unwrap();
+            let workspace = w.open.as_ref().unwrap().workspace.clone();
+            let old = WorkspacePath::new("a.md").unwrap();
+            let target = WorkspacePath::new("new.md").unwrap();
+            let plan =
+                aero_core::rename::RenamePlan::prepare(&workspace, old.clone(), target.clone()).unwrap();
             w.execute_change_name(
                 crate::diagnostics::Operation::new("rename", Default::default()),
                 PreparedRename {
@@ -4306,7 +4348,7 @@ mod tests {
                 cx,
             );
             // An external move makes execute fail; watcher/restore/save must not recreate the source.
-            vault.rename(&old, &target).unwrap();
+            workspace.rename(&old, &target).unwrap();
             editor.update(cx, |e, cx| {
                 e.check_external(cx);
                 e.restore_deleted(cx);
@@ -4411,10 +4453,15 @@ mod tests {
         std::fs::create_dir(dir.path().join("dest")).unwrap();
         std::fs::write(dir.path().join("group/target.md"), "movingunique\n\n[back](../a.md)\n").unwrap();
         workspace.update_in(cx, |w, window, cx| {
-            w.open_note(VaultPath::new("group/target.md").unwrap(), window, cx)
+            w.open_note(WorkspacePath::new("group/target.md").unwrap(), window, cx)
         });
         workspace.update_in(cx, |w, window, cx| {
-            w.move_entry(VaultPath::new("group").unwrap(), VaultPath::new("dest/moved").unwrap(), window, cx)
+            w.move_entry(
+                WorkspacePath::new("group").unwrap(),
+                WorkspacePath::new("dest/moved").unwrap(),
+                window,
+                cx,
+            )
         });
         wait_until(cx, |cx| cx.update(|_, cx| !workspace.read(cx).rename_pending));
         let (editor, search) = cx.update(|_, cx| {
@@ -4572,7 +4619,7 @@ mod tests {
         wait_until(cx, |cx| cx.update(|_, cx| search.read(cx).phase() == crate::search::Phase::Idle));
         std::fs::write(dir.path().join("b.md"), format!("{}\n[[a#^one]] [[a#^two]]\n", "[[a]] ".repeat(205)))
             .unwrap();
-        cx.update(|_, cx| search.update(cx, |s, cx| s.note_changed(VaultPath::new("b.md").unwrap(), cx)));
+        cx.update(|_, cx| search.update(cx, |s, cx| s.note_changed(WorkspacePath::new("b.md").unwrap(), cx)));
         wait_until(cx, |cx| cx.update(|_, cx| view.read(cx).total() == Some(207)));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let unit = cx.debug_bounds("unit-1").unwrap();
@@ -4628,7 +4675,7 @@ mod tests {
             assert_eq!(editor.read(cx).selected_reference(cx).as_deref(), Some("two"));
         });
         let indexed = cx.update(|_, cx| {
-            search.read(cx).backlinks(VaultPath::new("renamed.md").unwrap(), Some("^two".into()), 200, cx)
+            search.read(cx).backlinks(WorkspacePath::new("renamed.md").unwrap(), Some("^two".into()), 200, cx)
         });
         let indexed = cx.foreground_executor().block_on(indexed).unwrap();
         assert_eq!(indexed.matched, 1);
@@ -4636,7 +4683,7 @@ mod tests {
         cx.simulate_click(filter.center(), gpui_kit::Modifiers::default());
         wait_until(cx, |cx| cx.update(|_, cx| view.read(cx).hits().len() == 1));
         cx.update(|_, cx| assert_eq!(view.read(cx).hits()[0].label, "renamed#^two"));
-        workspace.update_in(cx, |w, window, cx| w.open_note(VaultPath::new("b.md").unwrap(), window, cx));
+        workspace.update_in(cx, |w, window, cx| w.open_note(WorkspacePath::new("b.md").unwrap(), window, cx));
         wait_until(cx, |cx| cx.update(|_, cx| view.read(cx).total() == Some(0)));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("backlinks-block").is_none());
@@ -4656,7 +4703,7 @@ mod tests {
             (open.search.clone(), open.backlinks.clone())
         });
         wait_until(cx, |cx| cx.update(|_, cx| search.read(cx).phase() == crate::search::Phase::Idle));
-        let b = VaultPath::new("b.md").unwrap();
+        let b = WorkspacePath::new("b.md").unwrap();
         std::fs::write(dir.path().join("b.md"), "# 引用 [[a]]\n\n> 再次 [[a|目标]]\n").unwrap();
         cx.update(|_, cx| search.update(cx, |s, cx| s.note_changed(b.clone(), cx)));
         wait_until(cx, |cx| cx.update(|_, cx| view.read(cx).hits().len() == 2));
@@ -4676,7 +4723,7 @@ mod tests {
         });
 
         // 切回目标；保存 / 外部更新后已有结果也需要刷新。
-        workspace.update_in(cx, |w, window, cx| w.open_note(VaultPath::new("a.md").unwrap(), window, cx));
+        workspace.update_in(cx, |w, window, cx| w.open_note(WorkspacePath::new("a.md").unwrap(), window, cx));
         wait_until(cx, |cx| cx.update(|_, cx| view.read(cx).hits().len() == 2));
         std::fs::write(dir.path().join("b.md"), "没有链接了\n").unwrap();
         cx.update(|_, cx| search.update(cx, |s, cx| s.note_changed(b.clone(), cx)));
@@ -4699,7 +4746,7 @@ mod tests {
 
         // 连续切换及关闭不能被在途查询的旧结果覆盖：两页都关掉后停在空白页，反链面板是空的。
         workspace.update_in(cx, |w, window, cx| {
-            w.open_note(VaultPath::new("a.md").unwrap(), window, cx);
+            w.open_note(WorkspacePath::new("a.md").unwrap(), window, cx);
             w.open_note(b, window, cx);
             for _ in 0..2 {
                 let editor = w.open.as_ref().unwrap().editor().cloned().unwrap();

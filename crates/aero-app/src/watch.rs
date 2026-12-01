@@ -1,9 +1,9 @@
-//! vault 文件监听（方案 12）：`notify`（macOS 上是 FSEvents）→ 专用线程按静默窗口合并 → 前台一批一批处理。
+//! workspace 文件监听（方案 12）：`notify`（macOS 上是 FSEvents）→ 专用线程按静默窗口合并 → 前台一批一批处理。
 //!
 //! 监听只负责"哪些路径动过"，不判断是谁动的：编辑器自己的保存也会触发事件，由下游按指纹筛掉
 //! （编辑器比 `FileStamp`，索引比元数据里的指纹）。一批里区分三类：
 //! - `changed`：现在存在于磁盘上的笔记（新建 / 修改 / 重命名的目标）；
-//! - `removed`：已不在磁盘上的笔记（删除 / 重命名的来源 / 移出 vault）；
+//! - `removed`：已不在磁盘上的笔记（删除 / 重命名的来源 / 移出 workspace）；
 //! - `rescan`：目录级变化或事件溢出——文件树整体重扫，索引做一次增量对齐。
 //!
 //! 隐藏路径通常忽略，但 `.aero/ignore` 与 `.gitignore` 的变化会触发重扫。
@@ -16,7 +16,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aero_core::{Vault, VaultPath};
+use aero_core::{Workspace, WorkspacePath};
 use gpui_kit::*;
 use notify::{RecursiveMode, Watcher as _};
 
@@ -29,10 +29,10 @@ pub const POLL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Batch {
-    pub changed: Vec<VaultPath>,
-    pub removed: Vec<VaultPath>,
+    pub changed: Vec<WorkspacePath>,
+    pub removed: Vec<WorkspacePath>,
     /// 动过的附件（图片 / PDF，含 `*.assets/` 里的）：渲染缓存据此失效，不影响文件树
-    pub attachments: Vec<VaultPath>,
+    pub attachments: Vec<WorkspacePath>,
     pub rescan: bool,
 }
 
@@ -46,29 +46,29 @@ pub enum WatchEvent {
     Changed(Batch),
 }
 
-pub struct VaultWatcher {
+pub struct WorkspaceWatcher {
     _watcher: Option<notify::RecommendedWatcher>,
     _task: Option<Task<()>>,
     /// 监听起不来（权限、文件描述符耗尽等）：编辑器退回 2 s 轮询，索引只在启动时对齐
     pub error: Option<String>,
 }
 
-impl EventEmitter<WatchEvent> for VaultWatcher {}
+impl EventEmitter<WatchEvent> for WorkspaceWatcher {}
 
-impl VaultWatcher {
-    pub fn new(vault: Arc<Vault>, cx: &mut Context<Self>) -> Self {
-        let roots = Roots::of(vault.root());
+impl WorkspaceWatcher {
+    pub fn new(workspace: Arc<Workspace>, cx: &mut Context<Self>) -> Self {
+        let roots = Roots::of(workspace.root());
         let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<notify::Event>>();
         let pending: Arc<Mutex<Vec<Batch>>> = Arc::default();
         let watcher = notify::recommended_watcher(move |res| {
             let _ = raw_tx.send(res);
         })
-        .and_then(|mut w| w.watch(vault.root(), RecursiveMode::Recursive).map(|()| w));
+        .and_then(|mut w| w.watch(workspace.root(), RecursiveMode::Recursive).map(|()| w));
         let watcher = match watcher {
             Ok(w) => w,
             Err(e) => {
-                log::warn!("watch {}: {e}", vault.root().display());
-                return VaultWatcher { _watcher: None, _task: None, error: Some(e.to_string()) };
+                log::warn!("watch {}: {e}", workspace.root().display());
+                return WorkspaceWatcher { _watcher: None, _task: None, error: Some(e.to_string()) };
             }
         };
         let sink = pending.clone();
@@ -77,7 +77,7 @@ impl VaultWatcher {
             .spawn(move || debounce_loop(&roots, &raw_rx, &sink));
         if let Err(e) = spawned {
             log::warn!("watch thread: {e}");
-            return VaultWatcher { _watcher: None, _task: None, error: Some(e.to_string()) };
+            return WorkspaceWatcher { _watcher: None, _task: None, error: Some(e.to_string()) };
         }
         let task = cx.spawn(async move |this, cx| {
             loop {
@@ -93,11 +93,11 @@ impl VaultWatcher {
                 }
             }
         });
-        VaultWatcher { _watcher: Some(watcher), _task: Some(task), error: None }
+        WorkspaceWatcher { _watcher: Some(watcher), _task: Some(task), error: None }
     }
 }
 
-/// vault 根的两种写法：用户给的与解析过符号链接的（FSEvents 报的是真实路径，`/var` → `/private/var`）。
+/// workspace 根的两种写法：用户给的与解析过符号链接的（FSEvents 报的是真实路径，`/var` → `/private/var`）。
 struct Roots {
     given: PathBuf,
     real: PathBuf,
@@ -120,12 +120,12 @@ impl Roots {
 #[derive(Debug, PartialEq, Eq)]
 enum Interest {
     /// 一篇笔记
-    Note(VaultPath),
+    Note(WorkspacePath),
     /// 一个附件（图片 / PDF）：只影响渲染缓存
-    Attachment(VaultPath),
+    Attachment(WorkspacePath),
     /// 目录或别的文件：文件树可能要重扫
     Other,
-    /// 隐藏路径、附件目录里的非附件文件、vault 之外：不关心
+    /// 隐藏路径、附件目录里的非附件文件、workspace 之外：不关心
     Ignored,
 }
 
@@ -148,7 +148,7 @@ fn interest(roots: &Roots, path: &Path) -> Interest {
         return Interest::Ignored;
     }
     let in_assets = components.iter().any(|c| c.ends_with(".assets"));
-    match VaultPath::new(rel) {
+    match WorkspacePath::new(rel) {
         Ok(p) if p.is_note() && !in_assets => Interest::Note(p),
         // 附件按后缀认，`x.assets/` 里的也要认：渲染缓存靠它失效
         Ok(p) if aero_core::attachments::Kind::for_path(p.as_str()).is_some() => Interest::Attachment(p),
@@ -267,10 +267,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use aero_core::{Vault, VaultPath};
+    use aero_core::{Workspace, WorkspacePath};
     use gpui_kit::{AppContext as _, TestAppContext};
 
-    use super::{Batch, POLL, Roots, VaultWatcher, WatchEvent, classify};
+    use super::{Batch, POLL, Roots, WatchEvent, WorkspaceWatcher, classify};
 
     #[test]
     fn unrelated_file_writes_do_not_request_a_full_rescan() {
@@ -306,7 +306,7 @@ mod tests {
         std::fs::create_dir_all(root.join("pic.assets")).unwrap();
         std::fs::write(root.join("a.md"), "a").unwrap();
         std::fs::write(root.join("sub/b.md"), "b").unwrap();
-        std::fs::write(root.join(".aero/vault.toml"), "").unwrap();
+        std::fs::write(root.join(".aero/workspace.toml"), "").unwrap();
         std::fs::write(root.join("pic.assets/x.md"), "").unwrap();
         std::fs::write(root.join("notes.txt"), "").unwrap();
         let roots = Roots::of(root);
@@ -315,14 +315,17 @@ mod tests {
             root.join("a.md"),
             root.join("sub/b.md"),
             root.join("sub/gone.md"),
-            root.join(".aero/vault.toml"),
+            root.join(".aero/workspace.toml"),
             root.join(".a.md.tmp"),
             root.join("pic.assets/x.md"),
             root.to_path_buf(),
         ];
         let batch = classify(&roots, touched.iter().map(PathBuf::as_path), false);
-        assert_eq!(batch.changed, [VaultPath::new("a.md").unwrap(), VaultPath::new("sub/b.md").unwrap()]);
-        assert_eq!(batch.removed, [VaultPath::new("sub/gone.md").unwrap()]);
+        assert_eq!(
+            batch.changed,
+            [WorkspacePath::new("a.md").unwrap(), WorkspacePath::new("sub/b.md").unwrap()]
+        );
+        assert_eq!(batch.removed, [WorkspacePath::new("sub/gone.md").unwrap()]);
         assert!(!batch.rescan);
 
         // 非笔记文件 / 目录：只要求重扫
@@ -331,10 +334,10 @@ mod tests {
         assert!(batch.changed.is_empty() && batch.removed.is_empty());
         assert!(batch.rescan);
 
-        // 真实路径（/private/var/...）也能对回 vault
+        // 真实路径（/private/var/...）也能对回 workspace
         let real = std::fs::canonicalize(root).unwrap();
         let batch = classify(&roots, [real.join("a.md")].iter().map(PathBuf::as_path), false);
-        assert_eq!(batch.changed, [VaultPath::new("a.md").unwrap()]);
+        assert_eq!(batch.changed, [WorkspacePath::new("a.md").unwrap()]);
 
         // 空批
         assert!(classify(&roots, std::iter::empty(), false).is_empty());
@@ -346,9 +349,9 @@ mod tests {
     fn watcher_reports_external_writes_and_removals(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("keep.md"), "keep\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
         let batches: Arc<Mutex<Vec<Batch>>> = Arc::default();
-        let watcher = cx.new(|cx| VaultWatcher::new(vault.clone(), cx));
+        let watcher = cx.new(|cx| WorkspaceWatcher::new(workspace.clone(), cx));
         let sink = batches.clone();
         cx.update(|cx| {
             assert!(watcher.read(cx).error.is_none());
@@ -362,7 +365,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
 
         std::fs::write(dir.path().join("new.md"), "hello\n").unwrap();
-        wait_for(cx, &batches, |b| b.iter().any(|b| b.changed.contains(&VaultPath::new("new.md").unwrap())));
+        wait_for(cx, &batches, |b| {
+            b.iter().any(|b| b.changed.contains(&WorkspacePath::new("new.md").unwrap()))
+        });
         assert!(
             !batches.lock().unwrap().iter().any(|b| !b.removed.is_empty()),
             "{:?}",
@@ -370,7 +375,9 @@ mod tests {
         );
 
         std::fs::remove_file(dir.path().join("keep.md")).unwrap();
-        wait_for(cx, &batches, |b| b.iter().any(|b| b.removed.contains(&VaultPath::new("keep.md").unwrap())));
+        wait_for(cx, &batches, |b| {
+            b.iter().any(|b| b.removed.contains(&WorkspacePath::new("keep.md").unwrap()))
+        });
 
         // 普通隐藏文件不产生批
         let before = batches.lock().unwrap().len();

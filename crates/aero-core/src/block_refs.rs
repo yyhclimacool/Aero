@@ -5,18 +5,18 @@ use std::ops::Range;
 
 use crate::links::Resolver;
 use crate::transaction::FileChange;
-use crate::{Block, BlockId, BlockKind, Document, Edit, Vault, VaultPath};
+use crate::{Block, BlockId, BlockKind, Document, Edit, Workspace, WorkspacePath};
 
 /// Read managed notes from disk for identity validation and transactional observations.
 ///
 /// # Errors
 ///
 /// Returns an error if a managed note or its identity metadata cannot be read.
-pub fn vault_snapshot(vault: &Vault) -> Result<(Resolver, Vec<FileChange>), String> {
+pub fn workspace_snapshot(workspace: &Workspace) -> Result<(Resolver, Vec<FileChange>), String> {
     let mut resolver = Resolver::new();
     let mut notes = Vec::new();
-    for path in vault.notes().map_err(|e| e.to_string())? {
-        let (bytes, _) = vault.read_bytes(&path).map_err(|e| format!("{path}：{e}"))?;
+    for path in workspace.notes().map_err(|e| e.to_string())? {
+        let (bytes, _) = workspace.read_bytes(&path).map_err(|e| format!("{path}：{e}"))?;
         let doc = Document::from_bytes(&bytes).map_err(|e| format!("{path}：{e}"))?;
         crate::identity::read(&doc).map_err(|e| format!("{path}：{e}"))?;
         resolver.insert(path.clone(), Some(&doc.title_or(path.stem())), &doc.front_matter_aliases());
@@ -115,14 +115,14 @@ impl PersistentAssignment {
     }
 }
 
-/// Prepare a portable reference whose source and proposed identities are unique in the vault.
+/// Prepare a portable reference whose source and proposed identities are unique in the workspace.
 ///
 /// # Errors
 ///
 /// Returns an error if the block changed, cannot hold a reference, or has a conflicting identity.
 pub fn permanent_in(
     resolver: &mut Resolver,
-    path: &VaultPath,
+    path: &WorkspacePath,
     doc: &Document,
     block: BlockId,
 ) -> Result<PersistentAssignment, String> {
@@ -286,12 +286,12 @@ fn continuation_prefix(prefix: &str) -> String {
 /// 比较快照后写入单个 ID。原文件的 BOM、混合行尾和其余字节保持不变。
 /// 与普通保存一致：校验后原子替换，不是跨进程文件锁。
 pub fn assign_on_disk(
-    vault: &Vault,
-    path: &VaultPath,
+    workspace: &Workspace,
+    path: &WorkspacePath,
     expected_hash: u64,
     block: BlockId,
 ) -> Result<(String, bool), String> {
-    let (bytes, stamp) = vault.read_bytes(path).map_err(|e| e.to_string())?;
+    let (bytes, stamp) = workspace.read_bytes(path).map_err(|e| e.to_string())?;
     if stamp.hash != expected_hash {
         return Err("目标笔记已变化，请重新打开补全".into());
     }
@@ -300,10 +300,10 @@ pub fn assign_on_disk(
     let Some(edit) = assignment.edit else { return Ok((assignment.id, false)) };
     let after = insert_bytes(&bytes, &edit)?;
     // 再校验一次，覆盖准备 / 验证期间可检测到的外部改动。
-    if vault.read_bytes(path).map_err(|e| e.to_string())?.1.hash != stamp.hash {
+    if workspace.read_bytes(path).map_err(|e| e.to_string())?.1.hash != stamp.hash {
         return Err("目标笔记已变化，请重新打开补全".into());
     }
-    vault.write_bytes(path, &after).map_err(|e| e.to_string())?;
+    workspace.write_bytes(path, &after).map_err(|e| e.to_string())?;
     Ok((assignment.id, true))
 }
 
@@ -423,23 +423,23 @@ mod tests {
     #[test]
     fn block_disk_write_preserves_bom_mixed_line_endings_and_refuses_stale_files() {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
-        let path = VaultPath::new("note.md").unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let path = WorkspacePath::new("note.md").unwrap();
         let bytes = "\u{feff}# Title\r\n\r\n中文😀\n\nlast\r\n".as_bytes();
-        vault.write_bytes(&path, bytes).unwrap();
-        let (doc, stamp) = vault.read(&path).unwrap();
+        workspace.write_bytes(&path, bytes).unwrap();
+        let (doc, stamp) = workspace.read(&path).unwrap();
         let block = candidates(&doc).into_iter().find(|c| c.excerpt == "中文😀").unwrap().block;
-        let (id, changed) = assign_on_disk(&vault, &path, stamp.hash, block).unwrap();
+        let (id, changed) = assign_on_disk(&workspace, &path, stamp.hash, block).unwrap();
         assert!(changed);
         let expected = format!("\u{feff}# Title\r\n\r\n中文😀 ^{id}\n\nlast\r\n");
-        assert_eq!(vault.read_bytes(&path).unwrap().0, expected.as_bytes());
-        assert!(assign_on_disk(&vault, &path, stamp.hash, block).unwrap_err().contains("变化"));
-        let (doc, stamp) = vault.read(&path).unwrap();
+        assert_eq!(workspace.read_bytes(&path).unwrap().0, expected.as_bytes());
+        assert!(assign_on_disk(&workspace, &path, stamp.hash, block).unwrap_err().contains("变化"));
+        let (doc, stamp) = workspace.read(&path).unwrap();
         let block = resolve(&doc, &id).unwrap();
-        assert_eq!(assign_on_disk(&vault, &path, stamp.hash, block).unwrap(), (id, false));
-        assert_eq!(vault.read_bytes(&path).unwrap().0, expected.as_bytes());
-        std::fs::remove_file(vault.fs_path(&path)).unwrap();
-        assert!(assign_on_disk(&vault, &path, stamp.hash, block).is_err());
-        assert!(!vault.exists(&path));
+        assert_eq!(assign_on_disk(&workspace, &path, stamp.hash, block).unwrap(), (id, false));
+        assert_eq!(workspace.read_bytes(&path).unwrap().0, expected.as_bytes());
+        std::fs::remove_file(workspace.fs_path(&path)).unwrap();
+        assert!(assign_on_disk(&workspace, &path, stamp.hash, block).is_err());
+        assert!(!workspace.exists(&path));
     }
 }

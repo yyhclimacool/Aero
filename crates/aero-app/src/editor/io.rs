@@ -11,13 +11,13 @@ pub(super) struct IoState {
     pub pending_cuts: Vec<String>,
     pub strict_save: bool,
     pub pause_save: bool,
-    pub remove_after_save: Option<VaultPath>,
+    pub remove_after_save: Option<WorkspacePath>,
 }
 
 #[derive(Clone)]
 pub(super) struct SaveOutcome {
     pub result: Result<Option<FileStamp>, String>,
-    pub conflict: Option<VaultPath>,
+    pub conflict: Option<WorkspacePath>,
     pub protected_conflict: bool,
 }
 
@@ -25,7 +25,7 @@ pub(super) struct SaveOutcome {
 // termination can therefore wait for them even after the executor stops polling.
 #[derive(Clone)]
 pub(super) struct WriteJob {
-    path: VaultPath,
+    path: WorkspacePath,
     epoch: u64,
     version: u64,
     result: std::sync::Arc<(std::sync::Mutex<Option<SaveOutcome>>, std::sync::Condvar)>,
@@ -33,7 +33,7 @@ pub(super) struct WriteJob {
 
 impl WriteJob {
     pub(super) fn spawn(
-        path: VaultPath,
+        path: WorkspacePath,
         epoch: u64,
         version: u64,
         work: impl FnOnce() -> SaveOutcome + Send + 'static,
@@ -94,10 +94,10 @@ impl WriteJob {
 
 #[derive(Clone)]
 pub(super) struct SaveRequest {
-    pub vault: std::sync::Arc<Vault>,
-    pub path: VaultPath,
+    pub workspace: std::sync::Arc<Workspace>,
+    pub path: WorkspacePath,
     pub known: FileStamp,
-    pub conflict_base: VaultPath,
+    pub conflict_base: WorkspacePath,
     pub snapshot: aero_core::Snapshot,
     pub bom: bool,
     pub ending: aero_core::LineEnding,
@@ -131,13 +131,15 @@ impl SaveRequest {
         let result = (|| {
             crate::diagnostics::stage_current("disk_check", Default::default());
             if self.strict {
-                let (disk, stamp) = match self.vault.read_bytes(&self.path) {
+                let (disk, stamp) = match self.workspace.read_bytes(&self.path) {
                     Ok(value) => value,
-                    Err(VaultError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                    Err(WorkspaceError::Io { source, .. })
+                        if source.kind() == std::io::ErrorKind::NotFound =>
+                    {
                         return match self.missing_file {
                             MissingFile::Skip => Ok(None),
                             MissingFile::Recreate => self
-                                .vault
+                                .workspace
                                 .create_bytes(&self.path, &self.bytes()?)
                                 .map(Some)
                                 .map_err(|e| e.to_string()),
@@ -153,19 +155,19 @@ impl SaveRequest {
                 if disk == bytes {
                     return Ok(Some(stamp));
                 }
-                aero_core::transaction::check_writable(&self.vault, &self.path)?;
-                return self.vault.replace_bytes(&self.path, &disk, &bytes).map(Some).map_err(|error| {
-                    protected_conflict = matches!(error, VaultError::VersionConflict(_));
+                aero_core::transaction::check_writable(&self.workspace, &self.path)?;
+                return self.workspace.replace_bytes(&self.path, &disk, &bytes).map(Some).map_err(|error| {
+                    protected_conflict = matches!(error, WorkspaceError::VersionConflict(_));
                     error.to_string()
                 });
             }
-            let (state, _) = disk_state(&self.vault, &self.path, self.known)
+            let (state, _) = disk_state(&self.workspace, &self.path, self.known)
                 .map_err(|e| format!("无法校验磁盘版本，已停止保存：{e}"))?;
             match state {
                 Disk::Missing if matches!(self.missing_file, MissingFile::Skip) => return Ok(None),
                 Disk::Changed(bytes) => {
                     conflict = Some(
-                        backup(&self.vault, self.conflict_base.clone(), &bytes)
+                        backup(&self.workspace, self.conflict_base.clone(), &bytes)
                             .map_err(|e| format!("无法保存冲突副本，已停止保存：{e}"))?,
                     );
                 }
@@ -176,7 +178,7 @@ impl SaveRequest {
                 "write_begin",
                 crate::diagnostics::Facts { bytes: bytes.len() as u64, ..Default::default() },
             );
-            let result = self.vault.write_bytes(&self.path, &bytes).map(Some).map_err(|e| e.to_string());
+            let result = self.workspace.write_bytes(&self.path, &bytes).map(Some).map_err(|e| e.to_string());
             crate::diagnostics::stage_current("write_done", Default::default());
             result
         })();
@@ -187,7 +189,7 @@ impl SaveRequest {
         mut self,
         previous: Option<WriteJob>,
         dirty: bool,
-        remove: Option<VaultPath>,
+        remove: Option<WorkspacePath>,
     ) -> SaveGuard {
         SaveGuard(WriteJob::spawn(self.path.clone(), self.epoch, self.snapshot.version(), move || {
             let mut conflict = None;
@@ -209,14 +211,14 @@ impl SaveRequest {
             if !dirty {
                 return SaveOutcome { result: Ok(None), conflict, protected_conflict: false };
             }
-            let vault = self.vault.clone();
+            let workspace = self.workspace.clone();
             let mut outcome = self.save();
             if outcome.conflict.is_none() {
                 outcome.conflict = conflict;
             }
             if matches!(outcome.result, Ok(Some(_)))
                 && let Some(path) = remove
-                && let Err(error) = std::fs::remove_file(vault.fs_path(&path))
+                && let Err(error) = std::fs::remove_file(workspace.fs_path(&path))
             {
                 log::warn!("remove conflict copy: {error}");
             }
@@ -246,13 +248,13 @@ impl Drop for SaveGuard {
 }
 
 pub(super) fn disk_state(
-    vault: &Vault,
-    path: &VaultPath,
+    workspace: &Workspace,
+    path: &WorkspacePath,
     known: FileStamp,
-) -> Result<(Disk, FileStamp), VaultError> {
-    let (mtime, size) = match vault.stat(path) {
+) -> Result<(Disk, FileStamp), WorkspaceError> {
+    let (mtime, size) = match workspace.stat(path) {
         Ok(stamp) => stamp,
-        Err(VaultError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+        Err(WorkspaceError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             return Ok((Disk::Missing, known));
         }
         Err(error) => return Err(error),
@@ -260,45 +262,49 @@ pub(super) fn disk_state(
     if mtime == known.mtime && size == known.size {
         return Ok((Disk::Unchanged, known));
     }
-    let (bytes, stamp) = vault.read_bytes(path)?;
+    let (bytes, stamp) = workspace.read_bytes(path)?;
     if stamp.hash == known.hash { Ok((Disk::Unchanged, stamp)) } else { Ok((Disk::Changed(bytes), stamp)) }
 }
 
-pub(super) fn backup(vault: &Vault, base: VaultPath, bytes: &[u8]) -> Result<VaultPath, VaultError> {
+pub(super) fn backup(
+    workspace: &Workspace,
+    base: WorkspacePath,
+    bytes: &[u8],
+) -> Result<WorkspacePath, WorkspaceError> {
     for attempt in 0..1000 {
         let path = if attempt == 0 {
             base.clone()
         } else {
-            VaultPath::new(&format!("{}-{attempt}.md", base.as_str().trim_end_matches(".md")))?
+            WorkspacePath::new(&format!("{}-{attempt}.md", base.as_str().trim_end_matches(".md")))?
         };
-        match vault.create_bytes(&path, bytes) {
+        match workspace.create_bytes(&path, bytes) {
             Ok(_) => return Ok(path),
-            Err(VaultError::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(WorkspaceError::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
-    Err(VaultError::AlreadyExists(base.to_string()))
+    Err(WorkspaceError::AlreadyExists(base.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{MissingFile, SaveOutcome, SaveRequest, WriteJob};
-    use aero_core::{Document, Edit, Vault, VaultPath};
+    use aero_core::{Document, Edit, Workspace, WorkspacePath};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     fn request() -> (tempfile::TempDir, SaveRequest) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), b"base\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let path = VaultPath::new("a.md").unwrap();
-        let (mut doc, known) = vault.read(&path).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let path = WorkspacePath::new("a.md").unwrap();
+        let (mut doc, known) = workspace.read(&path).unwrap();
         doc.edit(Edit::insert(0, "first ")).unwrap();
         let request = SaveRequest {
-            vault,
+            workspace,
             path,
             known,
-            conflict_base: VaultPath::new("a.conflict-test.md").unwrap(),
+            conflict_base: WorkspacePath::new("a.conflict-test.md").unwrap(),
             snapshot: doc.snapshot(),
             bom: true,
             ending: aero_core::LineEnding::CrLf,
@@ -341,7 +347,7 @@ mod tests {
     fn pending_cut_save_and_native_barrier_keep_the_restorable_source_on_disk() {
         let (dir, mut request) = request();
         let original = "movable\n\nsecond\n\nremaining\n\n";
-        request.known = request.vault.write_bytes(&request.path, original.as_bytes()).unwrap();
+        request.known = request.workspace.write_bytes(&request.path, original.as_bytes()).unwrap();
         let mut doc = Document::from_text(original);
         doc.edit_transaction(vec![Edit::delete(0..9)], "cut").unwrap();
         doc.edit_transaction(vec![Edit::delete(0..8)], "second-cut").unwrap();
@@ -361,7 +367,7 @@ mod tests {
     fn native_barrier_failed_backup_never_overwrites_disk() {
         let (dir, mut request) = request();
         std::fs::write(dir.path().join("a.md"), b"external version\n").unwrap();
-        request.conflict_base = VaultPath::new(&format!("{}.md", "x".repeat(256))).unwrap();
+        request.conflict_base = WorkspacePath::new(&format!("{}.md", "x".repeat(256))).unwrap();
         let guard = request.finish(None, true, None);
         assert!(guard.wait().result.is_err());
         assert_eq!(std::fs::read(dir.path().join("a.md")).unwrap(), b"external version\n");
@@ -395,9 +401,9 @@ mod tests {
     fn native_barrier_captures_new_input_before_accepted_save_is_polled(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::AppContext as _;
         let (dir, request) = request();
-        let (doc, stamp) = request.vault.read(&request.path).unwrap();
+        let (doc, stamp) = request.workspace.read(&request.path).unwrap();
         cx.update(gpui_kit::init);
-        let editor = cx.new(|cx| super::Editor::new(request.vault, request.path, doc, stamp, cx));
+        let editor = cx.new(|cx| super::Editor::new(request.workspace, request.path, doc, stamp, cx));
         let (guard, wait) = editor.update(cx, |e, cx| {
             e.doc.edit(Edit::insert(0, "first ")).unwrap();
             e.after_doc_change(cx);
@@ -423,9 +429,9 @@ mod tests {
     fn suspension_cancels_checks_and_blocks_save_restore_and_disk_choice(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::AppContext as _;
         let (dir, request) = request();
-        let (doc, stamp) = request.vault.read(&request.path).unwrap();
+        let (doc, stamp) = request.workspace.read(&request.path).unwrap();
         cx.update(gpui_kit::init);
-        let editor = cx.new(|cx| super::Editor::new(request.vault, request.path, doc, stamp, cx));
+        let editor = cx.new(|cx| super::Editor::new(request.workspace, request.path, doc, stamp, cx));
         editor.update(cx, |e, cx| {
             e.check_external(cx);
             assert!(e.suspend_io(cx));
@@ -440,8 +446,8 @@ mod tests {
             e.save_now(cx);
             assert!(!e.io.writing);
             assert!(e.flush_sync().is_err());
-            let copy = VaultPath::new("copy.md").unwrap();
-            e.vault.create_bytes(&copy, b"other\n").unwrap();
+            let copy = WorkspacePath::new("copy.md").unwrap();
+            e.workspace.create_bytes(&copy, b"other\n").unwrap();
             e.set_banner(Some(super::Banner::Conflict { copy }), cx);
             e.take_disk_version(cx);
         });
@@ -449,7 +455,7 @@ mod tests {
         assert_eq!(cx.update(|cx| editor.read(cx).doc.to_string()), "base\n");
         assert!(!dir.path().join("a.md").exists());
         editor.update(cx, |e, cx| {
-            e.set_path(VaultPath::new("new.md").unwrap(), cx);
+            e.set_path(WorkspacePath::new("new.md").unwrap(), cx);
             e.resume_io(cx);
             assert!(!e.io.suspended);
             e.save_now(cx);

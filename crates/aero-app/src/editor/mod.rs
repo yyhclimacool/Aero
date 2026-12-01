@@ -64,7 +64,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aero_core::{Block, BlockId, BlockKind, Document, Edit, FileStamp, Vault, VaultError, VaultPath};
+use aero_core::{
+    Block, BlockId, BlockKind, Document, Edit, FileStamp, Workspace, WorkspaceError, WorkspacePath,
+};
 use gpui_kit::base::input::{Backspace, Delete, Escape, InputEvent, Textarea, TextareaState};
 use gpui_kit::base::text::TextViewStyle;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -112,7 +114,7 @@ use units::{Unit, unit_at};
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// 相邻输入并入同一个 undo 组的时间窗口（方案 9.5）。
 const COALESCE_WINDOW: Duration = Duration::from_millis(600);
-/// 轮询磁盘文件 mtime/size 的兜底间隔（主要靠 vault 监听推着 `check_external`；轮询只做一次 stat，够便宜）。
+/// 轮询磁盘文件 mtime/size 的兜底间隔（主要靠 workspace 监听推着 `check_external`；轮询只做一次 stat，够便宜）。
 const EXTERNAL_POLL: Duration = Duration::from_secs(2);
 /// "已重新载入"横幅自动消失的时间（`ui_design.md` 10.2）
 const RELOADED_BANNER: Duration = Duration::from_secs(10);
@@ -133,14 +135,14 @@ pub enum EditorEvent {
     /// 磁盘内容被别的程序改了，而这里没有未保存修改：已重载（方案 12）
     Reloaded,
     /// 编辑器在自己的路径之外还动了这些文件（冲突副本、删掉的副本、另存为）：文件树重扫、索引对齐
-    PathsTouched(Vec<VaultPath>),
+    PathsTouched(Vec<WorkspacePath>),
     /// 文件已在外部被删除：编辑器停止自动保存并显示横幅；工作区让文件树与索引跟上
     Deleted,
     /// 横幅上的"打开副本"
-    OpenRequested(VaultPath),
+    OpenRequested(WorkspacePath),
     /// A rendered reference already resolved against its own source directory.
     OpenNoteFragment {
-        path: VaultPath,
+        path: WorkspacePath,
         fragment: Option<String>,
     },
     /// 预览里点了 wikilink：已解码的目标与可选片段（`target` 为空 = 同篇锚点 `[[#h]]`），工作区负责解析与打开
@@ -149,14 +151,14 @@ pub enum EditorEvent {
         fragment: Option<String>,
     },
     /// `[[显示名]](相对路径)`：路径相对当前笔记目录，不创建缺失目标。
-    VaultLink {
+    WorkspaceLink {
         path: String,
         fragment: Option<String>,
     },
     /// 横幅上的"关闭"：工作区丢掉这个编辑器。
     CloseRequested,
     /// 已提交事务删除了本文件；若当前页被关闭，返回相关父文档。
-    TransactionRemoved(Option<VaultPath>),
+    TransactionRemoved(Option<WorkspacePath>),
     HistoryRequested {
         token: String,
         redo: bool,
@@ -177,7 +179,7 @@ pub enum Banner {
     /// 蓝：磁盘版本已重新载入（无未保存修改时不做合并，直接换），10 s 自动消失
     Reloaded,
     /// 黄：外部修改与未保存修改冲突，磁盘版本已另存为副本；本地版本已照常落盘
-    Conflict { copy: VaultPath },
+    Conflict { copy: WorkspacePath },
     /// A file operation found an external version while the editor held a local draft.
     ProtectedConflict,
     /// 红：文件已在外部被删除；自动保存停止，内容保留
@@ -265,8 +267,8 @@ struct Focused {
 }
 
 pub struct Editor {
-    vault: Arc<Vault>,
-    path: VaultPath,
+    workspace: Arc<Workspace>,
+    path: WorkspacePath,
     doc: Document,
     /// 上次读 / 写磁盘时文件的指纹，用来发现外部修改（5.5）
     stamp: FileStamp,
@@ -366,16 +368,19 @@ pub struct Editor {
 
 impl Editor {
     /// 从磁盘读取笔记。读失败时由调用方展示错误，不构造编辑器。
-    pub fn load(vault: Arc<Vault>, path: VaultPath) -> Result<(Document, FileStamp), VaultError> {
+    pub fn load(
+        workspace: Arc<Workspace>,
+        path: WorkspacePath,
+    ) -> Result<(Document, FileStamp), WorkspaceError> {
         let operation = crate::diagnostics::Operation::new("note_read_parse", Default::default());
         let result = operation.scope(|| {
-            let (bytes, stamp) = vault.read_bytes(&path)?;
+            let (bytes, stamp) = workspace.read_bytes(&path)?;
             operation.stage(
                 "read_done",
                 crate::diagnostics::Facts { bytes: bytes.len() as u64, ..Default::default() },
             );
-            let doc =
-                Document::from_bytes(&bytes).map_err(|_| VaultError::Utf8 { path: vault.fs_path(&path) })?;
+            let doc = Document::from_bytes(&bytes)
+                .map_err(|_| WorkspaceError::Utf8 { path: workspace.fs_path(&path) })?;
             operation.stage("parse_done", Default::default());
             Ok((doc, stamp))
         });
@@ -388,20 +393,20 @@ impl Editor {
     }
 
     pub fn new(
-        vault: Arc<Vault>,
-        path: VaultPath,
+        workspace: Arc<Workspace>,
+        path: WorkspacePath,
         mut doc: Document,
         stamp: FileStamp,
         cx: &mut Context<Self>,
     ) -> Self {
-        crate::workspace::history::attach(vault.id(), &path, &mut doc, cx);
+        crate::workspace::history::attach(workspace.id(), &path, &mut doc, cx);
         doc.track_edits();
         let units = units::units(&doc);
         let unit_structure = viewport::structure(&doc);
         let gutter_reaches = viewport::gutter_reaches(&doc);
         let preview = cx.new(|_| preview::PreviewState::default());
         let preview_subscription = cx.observe(&preview, |_, _, cx| cx.notify());
-        live_sources::publish(&vault, &path, &doc, cx.weak_entity(), cx);
+        live_sources::publish(&workspace, &path, &doc, cx.weak_entity(), cx);
         let live_subscription = cx.observe_global::<live_sources::LiveSources>(|this, cx| {
             this.embeds.revision = None;
             this.refresh_embeds(cx);
@@ -416,7 +421,7 @@ impl Editor {
             }
         });
         Editor {
-            vault,
+            workspace,
             path,
             doc,
             stamp,
@@ -493,7 +498,7 @@ impl Editor {
         }
     }
 
-    pub fn path(&self) -> &VaultPath {
+    pub fn path(&self) -> &WorkspacePath {
         &self.path
     }
 
@@ -617,7 +622,7 @@ impl Editor {
     }
 
     /// 文件已被工作区重命名 / 移动：换掉路径，内容与脏状态不变。
-    pub fn set_path(&mut self, path: VaultPath, cx: &mut Context<Self>) {
+    pub fn set_path(&mut self, path: WorkspacePath, cx: &mut Context<Self>) {
         self.wiki = None;
         self.tag_menu = None;
         self.rich.cancel_export();
@@ -658,7 +663,7 @@ impl Editor {
     }
 
     /// 给索引用的快照：路径、源文本、磁盘指纹。
-    pub fn index_snapshot(&self) -> (VaultPath, String, FileStamp) {
+    pub fn index_snapshot(&self) -> (WorkspacePath, String, FileStamp) {
         let projected =
             self.pending_cut_snapshot().and_then(|(doc, tokens)| restore_pending_cuts(&doc, &tokens).ok());
         let doc = projected.as_ref().unwrap_or(&self.doc);
@@ -1118,7 +1123,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let facts = crate::diagnostics::Facts {
-            doc_id: crate::diagnostics::document_id(&self.vault, &self.path),
+            doc_id: crate::diagnostics::document_id(&self.workspace, &self.path),
             version: self.doc.version(),
             bytes: range.len() as u64,
             ..Default::default()
@@ -1795,7 +1800,7 @@ impl Editor {
     /// 控件文本 → 文档：收缩成最小编辑写回。
     fn on_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let facts = crate::diagnostics::Facts {
-            doc_id: crate::diagnostics::document_id(&self.vault, &self.path),
+            doc_id: crate::diagnostics::document_id(&self.workspace, &self.path),
             version: self.doc.version(),
             bytes: self.doc.len() as u64,
             ..Default::default()
@@ -2053,7 +2058,7 @@ impl Editor {
                     parent: self.path.clone(),
                     before: self.doc.to_bytes(),
                     range: command,
-                    journal: crate::paths::app_data_dir().join("transactions").join(self.vault.id()),
+                    journal: crate::paths::app_data_dir().join("transactions").join(self.workspace.id()),
                 }));
             }
             SlashAction::Emoji => {
@@ -2100,7 +2105,7 @@ impl Editor {
         let operation = crate::diagnostics::Operation::new(
             "block_convert",
             crate::diagnostics::Facts {
-                doc_id: crate::diagnostics::document_id(&self.vault, &self.path),
+                doc_id: crate::diagnostics::document_id(&self.workspace, &self.path),
                 version: self.doc.version(),
                 ..Default::default()
             },
@@ -2269,7 +2274,7 @@ impl Editor {
         let operation = crate::diagnostics::Operation::new(
             "structural_edit",
             crate::diagnostics::Facts {
-                doc_id: crate::diagnostics::document_id(&self.vault, &self.path),
+                doc_id: crate::diagnostics::document_id(&self.workspace, &self.path),
                 version: self.doc.version(),
                 bytes: edit.text.len() as u64,
                 ..Default::default()
@@ -2758,7 +2763,7 @@ impl Editor {
         if let Some(token) = self
             .doc
             .history_transaction(false)
-            .filter(|token| crate::workspace::history::contains(self.vault.id(), token, cx))
+            .filter(|token| crate::workspace::history::contains(self.workspace.id(), token, cx))
         {
             cx.emit(EditorEvent::HistoryRequested { token: token.into(), redo: false });
             return;
@@ -2766,7 +2771,7 @@ impl Editor {
         let operation = crate::diagnostics::Operation::new(
             "undo",
             crate::diagnostics::Facts {
-                doc_id: crate::diagnostics::document_id(&self.vault, &self.path),
+                doc_id: crate::diagnostics::document_id(&self.workspace, &self.path),
                 version: self.doc.version(),
                 ..Default::default()
             },
@@ -2791,7 +2796,7 @@ impl Editor {
         if let Some(token) = self
             .doc
             .history_transaction(true)
-            .filter(|token| crate::workspace::history::contains(self.vault.id(), token, cx))
+            .filter(|token| crate::workspace::history::contains(self.workspace.id(), token, cx))
         {
             cx.emit(EditorEvent::HistoryRequested { token: token.into(), redo: true });
             return;
@@ -2799,7 +2804,7 @@ impl Editor {
         let operation = crate::diagnostics::Operation::new(
             "redo",
             crate::diagnostics::Facts {
-                doc_id: crate::diagnostics::document_id(&self.vault, &self.path),
+                doc_id: crate::diagnostics::document_id(&self.workspace, &self.path),
                 version: self.doc.version(),
                 ..Default::default()
             },
@@ -2886,7 +2891,7 @@ impl Editor {
 
     fn save_request(&self, missing_file: io::MissingFile) -> io::SaveRequest {
         io::SaveRequest {
-            vault: self.vault.clone(),
+            workspace: self.workspace.clone(),
             path: self.path.clone(),
             known: self.stamp,
             conflict_base: self.conflict_path(),
@@ -2910,7 +2915,7 @@ impl Editor {
         let operation = crate::diagnostics::Operation::new(
             "note_save",
             crate::diagnostics::Facts {
-                doc_id: crate::diagnostics::document_id(&self.vault, &self.path),
+                doc_id: crate::diagnostics::document_id(&self.workspace, &self.path),
                 version,
                 epoch: self.io.epoch,
                 bytes: self.doc.len() as u64,
@@ -2962,7 +2967,7 @@ impl Editor {
                             }
                             this.save_state = SaveState::Saved(Instant::now());
                             if let Some(copy) = this.io.remove_after_save.take() {
-                                let file = this.vault.fs_path(&copy);
+                                let file = this.workspace.fs_path(&copy);
                                 cx.background_spawn(async move {
                                     if let Err(error) = std::fs::remove_file(file) {
                                         log::warn!("remove conflict copy: {error}");
@@ -3058,8 +3063,8 @@ impl Editor {
 
     pub(crate) fn finish_file_operation(
         &mut self,
-        path: VaultPath,
-        document: Result<(Document, FileStamp), VaultError>,
+        path: WorkspacePath,
+        document: Result<(Document, FileStamp), WorkspaceError>,
         cx: &mut Context<Self>,
     ) {
         if self.path != path {
@@ -3068,7 +3073,7 @@ impl Editor {
         match document {
             Ok((doc, stamp)) if stamp.hash != self.stamp.hash => self.install_document(doc, stamp, cx),
             Ok((_, stamp)) => self.stamp = stamp,
-            Err(VaultError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Err(WorkspaceError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
                 self.mark_deleted(cx)
             }
             Err(error) => self.save_failed(format!("无法重载文件操作后的笔记：{error}"), cx),
@@ -3102,16 +3107,16 @@ impl Editor {
     /// 同步落盘（切换笔记、退出前）。有外部修改时同样先留冲突副本，返回其路径。
     /// 文件已在外部被删时不写回（与 [`Self::save_now`] 一致），未保存内容随编辑器丢弃。
     #[cfg(test)]
-    pub fn flush_sync(&mut self) -> Result<Option<VaultPath>, VaultError> {
+    pub fn flush_sync(&mut self) -> Result<Option<WorkspacePath>, WorkspaceError> {
         if self.io.writing || self.io.suspended {
-            return Err(VaultError::Io {
-                path: self.vault.fs_path(&self.path),
+            return Err(WorkspaceError::Io {
+                path: self.workspace.fs_path(&self.path),
                 source: std::io::Error::other("正在保存，请稍后再试"),
             });
         }
         if self.has_pending_export() {
-            return Err(VaultError::Io {
-                path: self.vault.fs_path(&self.path),
+            return Err(WorkspaceError::Io {
+                path: self.workspace.fs_path(&self.path),
                 source: std::io::Error::other("正在导出图表，请完成后再试"),
             });
         }
@@ -3121,8 +3126,8 @@ impl Editor {
         self.save_task = None;
         if !self.io.pending_cuts.is_empty() || self.io.strict_save {
             let outcome = self.save_request(io::MissingFile::Skip).save();
-            if let Some(stamp) = outcome.result.map_err(|message| VaultError::Io {
-                path: self.vault.fs_path(&self.path),
+            if let Some(stamp) = outcome.result.map_err(|message| WorkspaceError::Io {
+                path: self.workspace.fs_path(&self.path),
                 source: std::io::Error::other(message),
             })? {
                 self.stamp = stamp;
@@ -3139,19 +3144,19 @@ impl Editor {
             }
             Disk::Unchanged => None,
         };
-        let stamp = self.vault.write_bytes(&self.path, &self.doc.to_bytes())?;
+        let stamp = self.workspace.write_bytes(&self.path, &self.doc.to_bytes())?;
         self.stamp = stamp;
         self.dirty = false;
         self.save_state = SaveState::Saved(Instant::now());
         Ok(conflict)
     }
 
-    // ---- 外部修改（方案 12：vault 监听 + 2 s 轮询兜底 + 写前校验；不做三方合并） ----
+    // ---- 外部修改（方案 12：workspace 监听 + 2 s 轮询兜底 + 写前校验；不做三方合并） ----
 
     /// 磁盘文件相对编辑器所知指纹的状态：先比 mtime/size（不读内容），变了再比内容 hash。
     #[cfg(test)]
-    fn disk_state(&mut self) -> Result<Disk, VaultError> {
-        let (state, stamp) = io::disk_state(&self.vault, &self.path, self.stamp)?;
+    fn disk_state(&mut self) -> Result<Disk, WorkspaceError> {
+        let (state, stamp) = io::disk_state(&self.workspace, &self.path, self.stamp)?;
         if matches!(state, Disk::Unchanged) {
             self.stamp = stamp;
         }
@@ -3164,7 +3169,7 @@ impl Editor {
         if self.io.writing || self.io.suspended || self.io.pause_save || self.io.checking.is_some() {
             return;
         }
-        let (vault, path, stamp) = (self.vault.clone(), self.path.clone(), self.stamp);
+        let (workspace, path, stamp) = (self.workspace.clone(), self.path.clone(), self.stamp);
         let epoch = self.io.epoch;
         let version = self.doc.version();
         self.io.check_generation += 1;
@@ -3173,15 +3178,15 @@ impl Editor {
             let read_path = path.clone();
             let result = cx
                 .background_spawn(async move {
-                    let (state, stamp) = io::disk_state(&vault, &read_path, stamp)?;
+                    let (state, stamp) = io::disk_state(&workspace, &read_path, stamp)?;
                     let document = match &state {
                         Disk::Changed(bytes) => Some(
                             Document::from_bytes(bytes)
-                                .map_err(|_| VaultError::Utf8 { path: vault.fs_path(&read_path) }),
+                                .map_err(|_| WorkspaceError::Utf8 { path: workspace.fs_path(&read_path) }),
                         ),
                         _ => None,
                     };
-                    Ok::<_, VaultError>((state, stamp, document))
+                    Ok::<_, WorkspaceError>((state, stamp, document))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -3264,7 +3269,7 @@ impl Editor {
         self.highlight = None;
         self.highlight_task = None;
         self.doc = doc;
-        crate::workspace::history::attach(self.vault.id(), &self.path, &mut self.doc, cx);
+        crate::workspace::history::attach(self.workspace.id(), &self.path, &mut self.doc, cx);
         self.doc.track_edits();
         self.embeds.clear_content();
         self.update_local_link_names();
@@ -3315,7 +3320,7 @@ impl Editor {
         }
         self.banner = banner;
         if was_deleted != self.is_deleted() || conflict_changed {
-            source_cache::invalidate(self.vault.id(), std::slice::from_ref(&self.path));
+            source_cache::invalidate(self.workspace.id(), std::slice::from_ref(&self.path));
             self.publish_live(cx);
         }
         cx.notify();
@@ -3338,7 +3343,7 @@ impl Editor {
         cx.emit(EditorEvent::Changed);
     }
 
-    /// 横幅"保留我的"：副本留在 vault 里，横幅消失。
+    /// 横幅"保留我的"：副本留在 workspace 里，横幅消失。
     pub fn dismiss_banner(&mut self, cx: &mut Context<Self>) {
         self.set_banner(None, cx);
     }
@@ -3354,12 +3359,12 @@ impl Editor {
         if self.io.writing || self.io.suspended || self.io.pause_save {
             return;
         }
-        let (vault, path) = (self.vault.clone(), self.path.clone());
+        let (workspace, path) = (self.workspace.clone(), self.path.clone());
         let (epoch, version) = (self.io.epoch, self.doc.version());
         self.io.checking = None;
         self.io.check_generation += 1;
         let read_path = source.clone();
-        let read = cx.background_spawn(async move { vault.read(&read_path) });
+        let read = cx.background_spawn(async move { workspace.read(&read_path) });
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
@@ -3406,12 +3411,12 @@ impl Editor {
         self.start_write(cx);
     }
 
-    /// 横幅"另存为…"：写到 vault 内的另一条路径并改跟它。
-    pub fn save_as(&mut self, path: VaultPath, cx: &mut Context<Self>) -> Result<(), VaultError> {
+    /// 横幅"另存为…"：写到 workspace 内的另一条路径并改跟它。
+    pub fn save_as(&mut self, path: WorkspacePath, cx: &mut Context<Self>) -> Result<(), WorkspaceError> {
         let operation = crate::diagnostics::Operation::new(
             "note_save_as",
             crate::diagnostics::Facts {
-                doc_id: crate::diagnostics::document_id(&self.vault, &path),
+                doc_id: crate::diagnostics::document_id(&self.workspace, &path),
                 version: self.doc.version(),
                 bytes: self.doc.len() as u64,
                 ..Default::default()
@@ -3421,10 +3426,10 @@ impl Editor {
             || self.io.pause_save
             || self.io.writing
             || (self.io.strict_save && path == self.path)
-            || (self.banner == Some(Banner::ProtectedConflict) && self.vault.exists(&path))
+            || (self.banner == Some(Banner::ProtectedConflict) && self.workspace.exists(&path))
         {
-            return Err(VaultError::Io {
-                path: self.vault.fs_path(&path),
+            return Err(WorkspaceError::Io {
+                path: self.workspace.fs_path(&path),
                 source: std::io::Error::other("请使用空闲的新路径另存编辑内容"),
             });
         }
@@ -3432,16 +3437,16 @@ impl Editor {
             .pending_cut_snapshot()
             .map(|(doc, tokens)| restore_pending_cuts(&doc, &tokens))
             .transpose()
-            .map_err(|message| VaultError::Io {
-                path: self.vault.fs_path(&path),
+            .map_err(|message| WorkspaceError::Io {
+                path: self.workspace.fs_path(&path),
                 source: std::io::Error::other(message),
             })?;
         let bytes = projected.as_ref().unwrap_or(&self.doc).to_bytes();
         let stamp = match operation.scope(|| {
             if self.banner == Some(Banner::ProtectedConflict) {
-                self.vault.create_bytes(&path, &bytes)
+                self.workspace.create_bytes(&path, &bytes)
             } else {
-                self.vault.write_bytes(&path, &bytes)
+                self.workspace.write_bytes(&path, &bytes)
             }
         }) {
             Ok(stamp) => stamp,
@@ -3470,10 +3475,10 @@ impl Editor {
 
     /// "另存为…"的系统对话框：默认放在同目录，名字带 `-恢复`。
     fn prompt_save_as(&mut self, cx: &mut Context<Self>) {
-        let dir = self.vault.fs_path(&self.path);
-        let dir = dir.parent().map(Path::to_path_buf).unwrap_or_else(|| self.vault.root().to_path_buf());
+        let dir = self.workspace.fs_path(&self.path);
+        let dir = dir.parent().map(Path::to_path_buf).unwrap_or_else(|| self.workspace.root().to_path_buf());
         let suggested = format!("{}-恢复.md", self.path.stem());
-        let root = self.vault.root().to_path_buf();
+        let root = self.workspace.root().to_path_buf();
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(target))) = rx.await else { return };
@@ -3482,8 +3487,8 @@ impl Editor {
                 if target.extension().is_none() {
                     target.set_extension("md");
                 }
-                let result = VaultPath::from_fs(&root, &target)
-                    .map_err(|_| format!("{} 不在当前 vault 里", target.display()))
+                let result = WorkspacePath::from_fs(&root, &target)
+                    .map_err(|_| format!("{} 不在当前 workspace 里", target.display()))
                     .and_then(|p| this.save_as(p, cx).map_err(|e| e.to_string()));
                 if let Err(msg) = result {
                     cx.emit(EditorEvent::SaveFailed(format!("无法另存为：{msg}")));
@@ -3494,18 +3499,18 @@ impl Editor {
     }
 
     /// `<name>.conflict-<本地时间>.md`，与原文件同目录。
-    fn conflict_path(&self) -> VaultPath {
+    fn conflict_path(&self) -> WorkspacePath {
         let time = chrono::Local::now().format("%Y%m%d-%H%M%S");
         let name = format!("{}.conflict-{time}.md", self.path.stem());
         let parent = self.path.parent();
         let s = if parent.is_empty() { name } else { format!("{parent}/{name}") };
-        VaultPath::new(&s).expect("conflict path derived from a valid note path")
+        WorkspacePath::new(&s).expect("conflict path derived from a valid note path")
     }
 
     /// 把磁盘版本另存为冲突副本，然后本地版本继续走正常保存（绝不静默覆盖外部修改）。
     #[cfg(test)]
-    fn backup_disk(&self, disk: &[u8]) -> Result<VaultPath, VaultError> {
-        io::backup(&self.vault, self.conflict_path(), disk)
+    fn backup_disk(&self, disk: &[u8]) -> Result<WorkspacePath, WorkspaceError> {
+        io::backup(&self.workspace, self.conflict_path(), disk)
     }
 
     fn save_failed(&mut self, msg: String, cx: &mut Context<Self>) {
@@ -4852,7 +4857,7 @@ impl Render for Editor {
             .track_scroll(&self.scroll)
             .on_scroll(cx.listener(|this, _, _, cx| {
                 let facts = crate::diagnostics::Facts {
-                    doc_id: crate::diagnostics::document_id(&this.vault, &this.path),
+                    doc_id: crate::diagnostics::document_id(&this.workspace, &this.path),
                     version: this.doc.version(),
                     ..Default::default()
                 };

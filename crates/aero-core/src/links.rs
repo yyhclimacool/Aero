@@ -11,7 +11,7 @@ use std::ops::Range;
 use comrak::nodes::{NodeValue, Sourcepos};
 use comrak::{Arena, parse_document};
 
-use crate::vault::VaultPath;
+use crate::workspace::WorkspacePath;
 
 /// 一个 `[[...]]` 区间。`range` 覆盖双方括号，字节偏移，char 边界。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub struct LinkSpan {
     pub pointer: Option<Pointer>,
 }
 
-/// 库内指针的相对路径和可选片段（`#标题` / `#^块`）。
+/// Workspace 内指针的相对路径和可选片段（`#标题` / `#^块`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pointer {
     pub path: String,
@@ -39,29 +39,29 @@ pub struct Pointer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resolution {
     Resolved {
-        path: VaultPath,
+        path: WorkspacePath,
         fragment: Option<String>,
     },
     /// 文件名 / 标题命中多篇：不自动挑、不创建，按路径排序的候选交给调用方提示。
     Ambiguous {
-        candidates: Vec<VaultPath>,
+        candidates: Vec<WorkspacePath>,
     },
     Unresolved,
 }
 
 pub const NOTE_URL_PREFIX: &str = "aero://note/";
-pub const VAULT_URL_PREFIX: &str = "aero://vault/";
+pub const WORKSPACE_URL_PREFIX: &str = "aero://workspace/";
 
 /// Shared catalog entry: display title is separate from alternate lookup names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteSummary {
-    pub path: VaultPath,
+    pub path: WorkspacePath,
     pub title: String,
     pub aliases: Vec<String>,
 }
 
 impl NoteSummary {
-    pub fn from_document(path: VaultPath, doc: &crate::Document) -> Self {
+    pub fn from_document(path: WorkspacePath, doc: &crate::Document) -> Self {
         Self { title: doc.title_or(path.stem()), aliases: doc.front_matter_aliases(), path }
     }
 }
@@ -73,19 +73,19 @@ impl NoteSummary {
 #[derive(Clone, Debug, Default)]
 pub struct Resolver {
     /// 小写完整路径 → 真实路径
-    by_path: HashMap<String, VaultPath>,
+    by_path: HashMap<String, WorkspacePath>,
     /// 小写文件名（去 `.md`）→ 路径们（有序，便于稳定的歧义提示）
-    by_stem: HashMap<String, Vec<VaultPath>>,
+    by_stem: HashMap<String, Vec<WorkspacePath>>,
     /// Normalized titles and aliases share the same priority and groups.
-    by_name: HashMap<String, Vec<VaultPath>>,
+    by_name: HashMap<String, Vec<WorkspacePath>>,
     /// Name lookup's filename component → owners, for targeted precedence invalidation.
     /// `folder/name` and `name.md` can both be shadowed by a new `name.md` file.
-    by_name_stem: HashMap<String, Vec<VaultPath>>,
+    by_name_stem: HashMap<String, Vec<WorkspacePath>>,
     /// Normalized path → deduplicated registered names, for targeted removal.
     names_of: HashMap<String, Vec<String>>,
-    by_document_id: HashMap<String, Vec<VaultPath>>,
-    by_block_id: HashMap<String, Vec<(VaultPath, String)>>,
-    identities_of: HashMap<VaultPath, (Option<String>, Vec<String>)>,
+    by_document_id: HashMap<String, Vec<WorkspacePath>>,
+    by_block_id: HashMap<String, Vec<(WorkspacePath, String)>>,
+    identities_of: HashMap<WorkspacePath, (Option<String>, Vec<String>)>,
 }
 
 impl Resolver {
@@ -94,7 +94,7 @@ impl Resolver {
     }
 
     /// 只用路径建表（没有标题信息时，比如按磁盘列表解析）。
-    pub fn from_notes(notes: impl IntoIterator<Item = VaultPath>) -> Self {
+    pub fn from_notes(notes: impl IntoIterator<Item = WorkspacePath>) -> Self {
         let mut r = Self::new();
         for p in notes {
             r.insert(p, None, &[]);
@@ -103,7 +103,7 @@ impl Resolver {
     }
 
     /// Register title and aliases at equal priority; replace all old names for this path.
-    pub fn insert(&mut self, path: VaultPath, title: Option<&str>, aliases: &[String]) {
+    pub fn insert(&mut self, path: WorkspacePath, title: Option<&str>, aliases: &[String]) {
         self.remove(&path);
         let key = fold(path.as_str());
         insert_sorted(self.by_stem.entry(fold(path.stem())).or_default(), path.clone());
@@ -118,7 +118,7 @@ impl Resolver {
         self.by_path.insert(key, path);
     }
 
-    pub fn remove(&mut self, path: &VaultPath) {
+    pub fn remove(&mut self, path: &WorkspacePath) {
         self.remove_identity(path);
         let key = fold(path.as_str());
         let Some(registered) = self.by_path.remove(&key) else { return };
@@ -134,7 +134,7 @@ impl Resolver {
     }
 
     /// Exclude a path from identity lookup while keeping its explicit path and display names.
-    pub fn remove_identity(&mut self, path: &VaultPath) {
+    pub fn remove_identity(&mut self, path: &WorkspacePath) {
         if let Some((document, blocks)) = self.identities_of.remove(path) {
             if let Some(id) = document {
                 remove_from_group(&mut self.by_document_id, &id, path);
@@ -151,7 +151,7 @@ impl Resolver {
     }
 
     /// Rebuildable identities read from Markdown, independent of filenames and titles.
-    pub fn register_identity(&mut self, path: &VaultPath, doc: &crate::Document) {
+    pub fn register_identity(&mut self, path: &WorkspacePath, doc: &crate::Document) {
         self.remove_identity(path);
         let document = crate::identity::read(doc).ok().and_then(|meta| meta.id);
         if let Some(id) = &document {
@@ -174,7 +174,7 @@ impl Resolver {
     /// # Errors
     ///
     /// Returns an error if another note claims the ID.
-    pub fn check_document_identity(&self, path: &VaultPath, id: &str) -> Result<(), String> {
+    pub fn check_document_identity(&self, path: &WorkspacePath, id: &str) -> Result<(), String> {
         if self.by_document_id.get(id).is_some_and(|paths| paths.iter().any(|p| p != path)) {
             return Err(format!("文档身份重复：{id}，请先解决冲突"));
         }
@@ -188,7 +188,7 @@ impl Resolver {
     /// Returns an error if any identity is also defined by another block.
     pub fn check_block_identity(
         &self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         document: Option<&str>,
         block: &crate::Block,
     ) -> Result<(), String> {
@@ -230,7 +230,7 @@ impl Resolver {
         }
     }
 
-    pub fn contains(&self, path: &VaultPath) -> bool {
+    pub fn contains(&self, path: &WorkspacePath) -> bool {
         self.by_path.contains_key(&fold(path.as_str()))
     }
 
@@ -238,17 +238,17 @@ impl Resolver {
     /// Callers must carry old aliases as well as the old title through removals/edits.
     pub fn neighbors(
         &self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         old_title: Option<&str>,
         old_aliases: &[String],
-    ) -> Vec<VaultPath> {
+    ) -> Vec<WorkspacePath> {
         let key = fold(path.as_str());
         let mut keys = vec![fold(path.stem())];
         if let Some(names) = self.names_of.get(&key) {
             keys.extend(names.iter().cloned());
         }
         keys.extend(normalized_names(old_title, old_aliases));
-        let mut out: Vec<VaultPath> = vec![path.clone()];
+        let mut out: Vec<WorkspacePath> = vec![path.clone()];
         for k in &keys {
             if let Some(group) = self.by_name.get(k) {
                 out.extend(group.iter().cloned());
@@ -267,8 +267,8 @@ impl Resolver {
     /// 名字有竞争的笔记：与别的笔记同文件名、同标题，或标题撞上别的笔记的文件名（反之亦然）。
     /// 指向这些笔记的链接行在任何一篇入库后都可能改判（唯一 → 歧义、标题让位给文件名），要重新解析。
     /// 全量同步收尾用；单篇场景用 [`Self::neighbors`]。
-    pub fn contested(&self) -> Vec<VaultPath> {
-        let mut out: Vec<VaultPath> = Vec::new();
+    pub fn contested(&self) -> Vec<WorkspacePath> {
+        let mut out: Vec<WorkspacePath> = Vec::new();
         for group in self.by_stem.values().chain(self.by_name.values()).filter(|g| g.len() > 1) {
             out.extend(group.iter().cloned());
         }
@@ -305,7 +305,7 @@ impl Resolver {
             return Resolution::Unresolved;
         }
         let fragment = fragment.map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned);
-        let resolved = |path: VaultPath| Resolution::Resolved { path, fragment: fragment.clone() };
+        let resolved = |path: WorkspacePath| Resolution::Resolved { path, fragment: fragment.clone() };
 
         let normalized = target.replace('\\', "/");
         let plain = normalized.strip_prefix("./").unwrap_or(&normalized);
@@ -373,13 +373,13 @@ fn fold(s: &str) -> String {
     s.to_lowercase()
 }
 
-fn insert_sorted(v: &mut Vec<VaultPath>, p: VaultPath) {
+fn insert_sorted(v: &mut Vec<WorkspacePath>, p: WorkspacePath) {
     if let Err(i) = v.binary_search(&p) {
         v.insert(i, p);
     }
 }
 
-fn remove_from_group(groups: &mut HashMap<String, Vec<VaultPath>>, key: &str, path: &VaultPath) {
+fn remove_from_group(groups: &mut HashMap<String, Vec<WorkspacePath>>, key: &str, path: &WorkspacePath) {
     if let Some(v) = groups.get_mut(key) {
         v.retain(|p| p != path);
         if v.is_empty() {
@@ -419,7 +419,7 @@ fn raw_spans(src: &str) -> Vec<LinkSpan> {
     scan_tree(root, src)
 }
 
-/// 把相对于笔记所在目录的路径收成库内路径。`..` 越过库根时返回 `None`。
+/// 把相对于笔记所在目录的路径收成 Workspace 内路径。`..` 越过Workspace 根时返回 `None`。
 pub fn resolve_relative(note_dir: &str, target: &str) -> Option<String> {
     let target = target.trim().replace('\\', "/");
     if target.is_empty() || target.starts_with('/') {
@@ -581,19 +581,19 @@ pub fn escape_target(target: &str) -> Option<String> {
 
 /// 未解析目标要创建的文件路径：相对链接所在笔记目录，`[[foo.md]]` 与 `[[foo]]` 都建 `<dir>/foo.md`。
 /// 路径逃逸（`..`、绝对路径、空段、反斜杠逃逸）、控制字符返回 None，与 [`Resolver::resolve`] 的逃逸判定一致。
-pub fn creation_path(note_dir: &str, target: &str) -> Option<VaultPath> {
+pub fn creation_path(note_dir: &str, target: &str) -> Option<WorkspacePath> {
     let target = target.trim();
     if target.is_empty() || escapes(target) || target.chars().any(char::is_control) {
         return None;
     }
     let stem = target.strip_suffix(".md").unwrap_or(target);
     let s = if note_dir.is_empty() { format!("{stem}.md") } else { format!("{note_dir}/{stem}.md") };
-    VaultPath::new(&s).ok()
+    WorkspacePath::new(&s).ok()
 }
 
-/// `aero://note/<target>#<fragment>`（percent 编码，`/` 保留）。
-pub fn encode_vault_url(path: &str, fragment: Option<&str>) -> String {
-    let mut url = String::from(VAULT_URL_PREFIX);
+/// `aero://workspace/<path>#<fragment>`（percent 编码，`/` 保留）。
+pub fn encode_workspace_url(path: &str, fragment: Option<&str>) -> String {
+    let mut url = String::from(WORKSPACE_URL_PREFIX);
     push_encoded(&mut url, path);
     if let Some(fragment) = fragment {
         url.push('#');
@@ -602,8 +602,8 @@ pub fn encode_vault_url(path: &str, fragment: Option<&str>) -> String {
     url
 }
 
-pub fn decode_vault_url(url: &str) -> Option<(String, Option<String>)> {
-    let rest = url.strip_prefix(VAULT_URL_PREFIX)?;
+pub fn decode_workspace_url(url: &str) -> Option<(String, Option<String>)> {
+    let rest = url.strip_prefix(WORKSPACE_URL_PREFIX).or_else(|| url.strip_prefix("aero://vault/"))?;
     let (path, fragment) = match rest.split_once('#') {
         Some((path, fragment)) => (path, Some(fragment)),
         None => (rest, None),
@@ -703,7 +703,7 @@ pub fn to_markdown_with_labels(src: &str, mut label: impl FnMut(&LinkSpan) -> Op
             out.push_str(&format!(
                 "[{}]({})",
                 escape_link_text(display),
-                encode_vault_url(&pointer.path, pointer.fragment.as_deref())
+                encode_workspace_url(&pointer.path, pointer.fragment.as_deref())
             ));
         } else {
             let display = if let Some(text) = label(span) {
@@ -876,8 +876,8 @@ fn escape_link_text(s: &str) -> String {
 mod tests {
     use super::*;
 
-    fn note(s: &str) -> VaultPath {
-        VaultPath::new(s).unwrap()
+    fn note(s: &str) -> WorkspacePath {
+        WorkspacePath::new(s).unwrap()
     }
 
     fn resolver(notes: &[&str], titles: &[(&str, &str)]) -> Resolver {
@@ -895,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn vault_pointer_keeps_the_label_out_of_note_resolution() {
+    fn workspace_pointer_keeps_the_label_out_of_note_resolution() {
         let src = "[[notes.zip]](../dir1/dir2/notes.zip) [[项目清单的下一步]](../项目/项目清单.md#下一步)";
         assert!(scan(src).is_empty(), "显示名不是笔记目标");
         let pointers = pointers(src);
@@ -907,9 +907,13 @@ mod tests {
         assert_eq!(resolve_relative("练习", "../项目/项目清单.md").as_deref(), Some("项目/项目清单.md"));
         assert_eq!(resolve_relative("", "../../outside"), None);
         let rendered = to_markdown("见 [[备份]](<a.assets/我的 notes.zip>)");
-        let url = encode_vault_url("a.assets/我的 notes.zip", None);
+        let url = encode_workspace_url("a.assets/我的 notes.zip", None);
         assert!(rendered.contains(&format!("[备份]({url})")), "{rendered}");
-        assert_eq!(decode_vault_url(&url), Some(("a.assets/我的 notes.zip".into(), None)));
+        assert_eq!(decode_workspace_url(&url), Some(("a.assets/我的 notes.zip".into(), None)));
+        assert_eq!(
+            decode_workspace_url("aero://vault/folder/note.md#%5Eblock"),
+            Some(("folder/note.md".into(), Some("^block".into())))
+        );
     }
 
     #[test]

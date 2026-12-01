@@ -1,6 +1,6 @@
 [package]
 name = "spike-zvec-index"
-description = "M0 spike: zvec-rust FTS(jieba) + vector on a synthetic bench-10k vault — query latency, write-after-visible latency, memory, cold open"
+description = "M0 spike: zvec-rust FTS(jieba) + vector on a synthetic bench-10k workspace — query latency, write-after-visible latency, memory, cold open"
 publish = false
 version.workspace = true
 edition.workspace = true

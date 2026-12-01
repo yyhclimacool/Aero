@@ -31,7 +31,7 @@ cargo test --locked --offline -p aero-core -p aero-index -p aero-app
 git diff --check
 ```
 
-日志：`target/m2-inline-targeted-tests.log`、`target/m2-inline-tests.log`。全量现有 macOS 废纸篓 / FSEvents 用例使用正常系统权限，仅操作测试临时 vault。保留已有 `block 0.1.6` 的 Rust 未来兼容性提示；本次未复现此前临时索引目录清理的 RocksDB 日志。
+日志：`target/m2-inline-targeted-tests.log`、`target/m2-inline-tests.log`。全量现有 macOS 废纸篓 / FSEvents 用例使用正常系统权限，仅操作测试临时 Workspace。保留已有 `block 0.1.6` 的 Rust 未来兼容性提示；本次未复现此前临时索引目录清理的 RocksDB 日志。
 
 ## 2026-09-21 链接预览与视觉区分
 

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use aero_core::{FileStamp, Snapshot, VaultPath};
+use aero_core::{FileStamp, Snapshot, WorkspacePath};
 use aero_index::Backlink;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
@@ -133,7 +133,7 @@ impl EventEmitter<ReferenceOpened> for BacklinksView {}
 
 pub struct BacklinksView {
     service: Entity<SearchService>,
-    note: Option<VaultPath>,
+    note: Option<WorkspacePath>,
     hits: Vec<Backlink>,
     total: Option<u64>,
     matched: u64,
@@ -180,7 +180,7 @@ impl BacklinksView {
         }
     }
 
-    pub fn set_note(&mut self, note: Option<VaultPath>, cx: &mut Context<Self>) {
+    pub fn set_note(&mut self, note: Option<WorkspacePath>, cx: &mut Context<Self>) {
         if self.note == note {
             return;
         }
@@ -559,7 +559,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
-    use aero_core::{Document, Edit, FileStamp, Vault, VaultPath};
+    use aero_core::{Document, Edit, FileStamp, Workspace, WorkspacePath};
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
     use super::{BacklinksView, extract_outgoing};
@@ -574,7 +574,7 @@ mod tests {
             view.total = Some(1);
             view.matched = 1;
             view.hits = vec![aero_index::Backlink {
-                path: VaultPath::new("source.md").unwrap(),
+                path: WorkspacePath::new("source.md").unwrap(),
                 title: "来源文档".into(),
                 range: 0..5,
                 body: "正文".into(),
@@ -642,7 +642,7 @@ mod tests {
     struct Fixture {
         _dir: tempfile::TempDir,
         _data: tempfile::TempDir,
-        vault: Arc<Vault>,
+        workspace: Arc<Workspace>,
         view: Entity<BacklinksView>,
     }
 
@@ -650,13 +650,13 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         // outgoing 不依赖可用索引，也不读取链接目标。
         cx.update(|cx| service.read(cx).close_blocking());
         let view = cx.new(|cx| BacklinksView::new(service, cx));
-        view.update(cx, |view, cx| view.set_note(Some(VaultPath::new("a.md").unwrap()), cx));
-        Fixture { _dir: dir, _data: data, vault, view }
+        view.update(cx, |view, cx| view.set_note(Some(WorkspacePath::new("a.md").unwrap()), cx));
+        Fixture { _dir: dir, _data: data, workspace, view }
     }
 
     fn stamp(hash: u64) -> FileStamp {
@@ -705,7 +705,7 @@ mod tests {
         f.view.update(cx, |view, cx| view.sync_outgoing(stamp(1), doc.snapshot(), cx));
         advance(cx, 150);
         f.view.update(cx, |view, cx| {
-            view.set_note(Some(VaultPath::new("a.md").unwrap()), cx);
+            view.set_note(Some(WorkspacePath::new("a.md").unwrap()), cx);
             view.refresh(cx);
             view.sync_outgoing(stamp(1), doc.snapshot(), cx);
             assert_eq!(view.outgoing.links[0].label, "cached");
@@ -742,7 +742,7 @@ mod tests {
         f.view.update(cx, |view, cx| {
             view.sync_outgoing(stamp(2), Document::from_text("[[stale]]").snapshot(), cx);
             view.set_selected_block(Some("old-block".into()), cx);
-            view.set_note(Some(VaultPath::new("b.md").unwrap()), cx);
+            view.set_note(Some(WorkspacePath::new("b.md").unwrap()), cx);
             assert!(view.outgoing.links.is_empty());
             assert!(view.outgoing_key.is_none());
             assert!(view.outgoing_task.is_none());
@@ -752,7 +752,7 @@ mod tests {
         advance(cx, 300);
         f.view.read_with(cx, |view, _| assert!(view.outgoing.links.is_empty()));
         f.view.update(cx, |view, cx| {
-            view.set_note(Some(VaultPath::new("a.md").unwrap()), cx);
+            view.set_note(Some(WorkspacePath::new("a.md").unwrap()), cx);
             view.sync_outgoing(stamp(1), Document::from_text("[[old]]").snapshot(), cx);
         });
         advance(cx, 150);
@@ -767,8 +767,8 @@ mod tests {
         let f = fixture(cx);
         let editor = cx.new(|cx| {
             Editor::new(
-                f.vault.clone(),
-                VaultPath::new("a.md").unwrap(),
+                f.workspace.clone(),
+                WorkspacePath::new("a.md").unwrap(),
                 Document::from_text("[[connected]]"),
                 stamp(1),
                 cx,
@@ -781,11 +781,11 @@ mod tests {
         editor.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         f.view.read_with(cx, |view, _| assert!(view.outgoing_task.is_none()));
-        editor.update(cx, |editor, cx| editor.set_path(VaultPath::new("other.md").unwrap(), cx));
+        editor.update(cx, |editor, cx| editor.set_path(WorkspacePath::new("other.md").unwrap(), cx));
         cx.run_until_parked();
         f.view.read_with(cx, |view, _| assert!(view.outgoing_task.is_none()));
         f.view.update(cx, |view, cx| {
-            view.set_note(Some(VaultPath::new("b.md").unwrap()), cx);
+            view.set_note(Some(WorkspacePath::new("b.md").unwrap()), cx);
             view.set_editor(&editor, None, cx);
         });
         advance(cx, 300);

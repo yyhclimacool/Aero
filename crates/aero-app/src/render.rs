@@ -3,7 +3,7 @@
 //! ```text
 //! Request { kind, source, width, scale }
 //!   → 内存缓存命中？→ 直接返回
-//!   → 磁盘缓存 cache/<vault-id>/<kind>/<内容指纹>-w<宽>@<倍率>.png 命中？→ 解码返回
+//!   → 磁盘缓存 cache/<workspace-id>/<kind>/<内容指纹>-w<宽>@<倍率>.png 命中？→ 解码返回
 //!   → 后台线程渲染（这里是图片解码 + 等比缩放）→ 写回两级缓存 → 通知块元素重绘
 //! ```
 //!
@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aero_core::{Vault, VaultPath};
+use aero_core::{Workspace, WorkspacePath};
 use gpui_kit::*;
 use image::imageops::FilterType;
 use image::{Frame, RgbaImage};
@@ -49,11 +49,11 @@ impl Kind {
     }
 }
 
-/// 渲染的"源"：vault 里的文件，或一段现算的源码（公式）。
+/// 渲染的"源"：workspace 里的文件，或一段现算的源码（公式）。
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Source {
     /// 图片等附件：磁盘缓存按文件内容指纹命中
-    File(VaultPath),
+    File(WorkspacePath),
     /// 数学公式：磁盘缓存按源码 + 行间 / 行内 + 颜色指纹命中
     Formula {
         latex: String,
@@ -67,13 +67,13 @@ pub enum Source {
     },
     /// page 从 1 开始，文件失效必须涵盖所有页码。
     Pdf {
-        path: VaultPath,
+        path: WorkspacePath,
         page: u32,
     },
 }
 
 impl Source {
-    fn file(&self) -> Option<&VaultPath> {
+    fn file(&self) -> Option<&WorkspacePath> {
         match self {
             Source::File(path) | Source::Pdf { path, .. } => Some(path),
             Source::Formula { .. } | Source::Diagram { .. } => None,
@@ -327,7 +327,7 @@ fn hbox(children: Vec<ratex_layout::LayoutBox>, color: ratex_types::Color) -> ra
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Attachment {
     Loading,
-    Found(VaultPath),
+    Found(WorkspacePath),
     Missing,
     /// 多个同名附件：和补全一样不猜，让用户写限定路径
     Ambiguous,
@@ -340,11 +340,11 @@ const RENDER_CONCURRENCY: usize = 2;
 const RENDER_QUEUE_LIMIT: usize = 32;
 
 pub struct RenderService {
-    vault: Arc<Vault>,
+    workspace: Arc<Workspace>,
     cache: PathBuf,
     entries: HashMap<Request, Entry>,
-    /// 元数据只按 vault 相对路径缓存，不随页面位图 LRU 淘汰。
-    pdf_infos: HashMap<VaultPath, PdfInfoEntry>,
+    /// 元数据只按 workspace 相对路径缓存，不随页面位图 LRU 淘汰。
+    pdf_infos: HashMap<WorkspacePath, PdfInfoEntry>,
     access: HashMap<Request, u64>,
     tick: u64,
     eviction_scheduled: bool,
@@ -375,9 +375,9 @@ enum Entry {
 }
 
 impl RenderService {
-    pub fn new(vault: Arc<Vault>, cache: PathBuf) -> Self {
+    pub fn new(workspace: Arc<Workspace>, cache: PathBuf) -> Self {
         Self {
-            vault,
+            workspace,
             cache,
             entries: HashMap::new(),
             pdf_infos: HashMap::new(),
@@ -394,15 +394,15 @@ impl RenderService {
         }
     }
 
-    /// 解析嵌入里的附件目标。首次调用触发后台枚举（整库只走一次，之后按文件变化增量维护）。
-    pub fn attachment(&mut self, target: &str, source: &VaultPath, cx: &mut Context<Self>) -> Attachment {
+    /// 解析嵌入里的附件目标。首次调用触发后台枚举（整个 Workspace 只走一次，之后按文件变化增量维护）。
+    pub fn attachment(&mut self, target: &str, source: &WorkspacePath, cx: &mut Context<Self>) -> Attachment {
         let Some(catalog) = &self.catalog else {
             if self.catalog_task.is_none() {
-                let vault = self.vault.clone();
+                let workspace = self.workspace.clone();
                 self.catalog_task = Some(cx.spawn(async move |this, cx| {
                     let read = cx
                         .background_spawn(async move {
-                            aero_core::attachments::Catalog::read(&vault).map_err(|e| e.to_string())
+                            aero_core::attachments::Catalog::read(&workspace).map_err(|e| e.to_string())
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
@@ -426,7 +426,7 @@ impl RenderService {
     }
 
     /// 取一张图。没有就排队渲染并先返回占位，渲染完成后 `notify` 触发重绘。
-    pub fn image(&mut self, source: VaultPath, width: u32, scale: f32, cx: &mut Context<Self>) -> State {
+    pub fn image(&mut self, source: WorkspacePath, width: u32, scale: f32, cx: &mut Context<Self>) -> State {
         let scale = (scale.max(0.5) * 100.).round() as u32;
         // 向上取 64 逻辑像素一档；窗口逐像素缩放复用位图，HiDPI 下也不会低于请求分辨率。
         let width = width.max(1).div_ceil(64).saturating_mul(64);
@@ -479,7 +479,7 @@ impl RenderService {
     /// page 为 1-based；非法页码在后台返回错误，绝不改成另一页。
     pub fn pdf(
         &mut self,
-        path: VaultPath,
+        path: WorkspacePath,
         page: u32,
         width: u32,
         scale: f32,
@@ -495,20 +495,20 @@ impl RenderService {
     }
 
     /// 首次仅排队；读取、指纹与全页尺寸解析都在后台完成，不触发页面光栅化。
-    pub fn pdf_info(&mut self, path: VaultPath, cx: &mut Context<Self>) -> PdfInfoState {
+    pub fn pdf_info(&mut self, path: WorkspacePath, cx: &mut Context<Self>) -> PdfInfoState {
         match self.pdf_infos.get(&path) {
             Some(PdfInfoEntry::Pending { .. }) => PdfInfoState::Pending,
             Some(PdfInfoEntry::Ready(info)) => PdfInfoState::Ready(info.clone()),
             Some(PdfInfoEntry::Failed(error)) => PdfInfoState::Failed(error.clone()),
             None => {
                 let token = self.token();
-                let (vault, key) = (self.vault.clone(), path.clone());
+                let (workspace, key) = (self.workspace.clone(), path.clone());
                 let task = cx.spawn(async move |this, cx| {
                     let read_path = key.clone();
                     let result = cx
                         .background_spawn(async move {
                             let (bytes, stamp) =
-                                vault.read_bytes(&read_path).map_err(|e| format!("PDF 无法读取：{e}"))?;
+                                workspace.read_bytes(&read_path).map_err(|e| format!("PDF 无法读取：{e}"))?;
                             Ok::<_, String>(PdfInfo {
                                 pages: rich::pdf_dimensions(bytes)?,
                                 fingerprint: stamp.hash,
@@ -658,7 +658,7 @@ impl RenderService {
     }
 
     fn render(&self, request: Request, token: u64, cx: &mut Context<Self>) -> Task<()> {
-        let (vault, cache, key) = (self.vault.clone(), self.cache.clone(), request.clone());
+        let (workspace, cache, key) = (self.workspace.clone(), self.cache.clone(), request.clone());
         let text_system = cx.text_system().clone();
         let operation = crate::diagnostics::Operation::new(
             match request.kind {
@@ -675,7 +675,7 @@ impl RenderService {
             let produced = cx
                 .background_spawn(async move {
                     worker_operation.stage("running", crate::diagnostics::Facts { queue_us: queued.elapsed().as_micros() as u64, ..Default::default() });
-                    let result = worker_operation.scope(|| produce_with_text(&vault, &cache, &key, Some(text_system)));
+                    let result = worker_operation.scope(|| produce_with_text(&workspace, &cache, &key, Some(text_system)));
                     worker_operation.stage("produced", Default::default());
                     result
                 })
@@ -719,7 +719,7 @@ impl RenderService {
 
     /// 文件被改动 / 删除 / 改名 / 新导入：丢掉相关缓存并增量更新附件目录，下次显示重新渲染。
     /// 磁盘缓存按内容指纹存放，不会把旧图当成新图。失败项一律清掉——新文件可能正好补上了缺的附件。
-    pub fn invalidate(&mut self, paths: &[VaultPath], cx: &mut Context<Self>) {
+    pub fn invalidate(&mut self, paths: &[WorkspacePath], cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
@@ -734,7 +734,7 @@ impl RenderService {
         self.pixels.retain(|source, _| !source.file().is_some_and(|file| paths.contains(file)));
         for path in paths {
             if let Some(catalog) = &mut self.catalog {
-                catalog.update(path, aero_core::attachments::available(&self.vault, path));
+                catalog.update(path, aero_core::attachments::available(&self.workspace, path));
             }
         }
         cx.notify();
@@ -771,24 +771,24 @@ fn cache_file(cache: &Path, request: &Request, hash: u64) -> PathBuf {
 }
 
 #[cfg(test)]
-fn produce(vault: &Vault, cache: &Path, request: &Request) -> Result<Produced, String> {
-    produce_with_text(vault, cache, request, None)
+fn produce(workspace: &Workspace, cache: &Path, request: &Request) -> Result<Produced, String> {
+    produce_with_text(workspace, cache, request, None)
 }
 
 /// 磁盘命中解码缓存；PDF 仍校验元数据以可靠返回总页数。所有 I/O 和渲染都由后台调用。
 fn produce_with_text(
-    vault: &Vault,
+    workspace: &Workspace,
     cache: &Path,
     request: &Request,
     text: Option<Arc<TextSystem>>,
 ) -> Result<Produced, String> {
     let (mut bytes, hash) = match &request.source {
         Source::File(path) => {
-            let (bytes, stamp) = vault.read_bytes(path).map_err(|e| e.to_string())?;
+            let (bytes, stamp) = workspace.read_bytes(path).map_err(|e| e.to_string())?;
             (bytes, stamp.hash)
         }
         Source::Pdf { path, page } => {
-            let (bytes, stamp) = vault.read_bytes(path).map_err(|e| format!("PDF 无法读取：{e}"))?;
+            let (bytes, stamp) = workspace.read_bytes(path).map_err(|e| format!("PDF 无法读取：{e}"))?;
             let key =
                 serde_json::to_vec(&(rich::PDF_VERSION, stamp.hash, page)).map_err(|e| e.to_string())?;
             (bytes, aero_core::hash_bytes(&key))
@@ -870,7 +870,7 @@ mod tests {
         Attachment, Images, Kind, Math, Origin, PdfInfo, PdfInfoState, RenderService, Renderer as _, Request,
         Source, State, cache_file, produce, produced,
     };
-    use aero_core::{Vault, VaultPath};
+    use aero_core::{Workspace, WorkspacePath};
     use gpui_kit::{AppContext as _, size};
     use image::RgbaImage;
     use std::sync::Arc;
@@ -885,16 +885,16 @@ mod tests {
         out
     }
 
-    fn vault_with(bytes: &[u8], name: &str) -> (tempfile::TempDir, Vault, VaultPath) {
+    fn workspace_with(bytes: &[u8], name: &str) -> (tempfile::TempDir, Workspace, WorkspacePath) {
         let dir = tempfile::tempdir().unwrap();
-        let vault = Vault::open(dir.path()).unwrap();
-        let path = VaultPath::new(name).unwrap();
-        std::fs::create_dir_all(vault.fs_path(&path).parent().unwrap()).unwrap();
-        std::fs::write(vault.fs_path(&path), bytes).unwrap();
-        (dir, vault, path)
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let path = WorkspacePath::new(name).unwrap();
+        std::fs::create_dir_all(workspace.fs_path(&path).parent().unwrap()).unwrap();
+        std::fs::write(workspace.fs_path(&path), bytes).unwrap();
+        (dir, workspace, path)
     }
 
-    fn req(source: &VaultPath, size: u32, scale: u32) -> Request {
+    fn req(source: &WorkspacePath, size: u32, scale: u32) -> Request {
         Request { kind: Kind::Image, source: Source::File(source.clone()), size, scale }
     }
 
@@ -905,7 +905,7 @@ mod tests {
 
     #[test]
     fn rasterize_scales_down_to_device_pixels_and_never_upscales() {
-        let request = req(&VaultPath::new("a.png").unwrap(), 300, 100);
+        let request = req(&WorkspacePath::new("a.png").unwrap(), 300, 100);
         let wide = Images.rasterize(&request, &png(1000, 400, [1, 2, 3, 255]), 300).unwrap();
         assert_eq!((wide.width(), wide.height()), (300, 120));
         let small = Images.rasterize(&request, &png(80, 40, [1, 2, 3, 255]), 300).unwrap();
@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn rasterize_reports_unreadable_images_in_chinese() {
-        let request = req(&VaultPath::new("a.png").unwrap(), 100, 100);
+        let request = req(&WorkspacePath::new("a.png").unwrap(), 100, 100);
         let error = Images.rasterize(&request, b"not an image at all", 100).unwrap_err();
         assert!(error.starts_with("图片"), "{error}");
         assert!(
@@ -929,43 +929,44 @@ mod tests {
     /// 首次渲染写磁盘缓存，之后只解码缓存；缓存坏了要能自愈。
     #[test]
     fn produce_fills_then_reuses_the_disk_cache_and_recovers_from_a_corrupt_one() {
-        let (_dir, vault, path) = vault_with(&png(600, 300, [10, 20, 30, 255]), "note.assets/photo.png");
+        let (_dir, workspace, path) =
+            workspace_with(&png(600, 300, [10, 20, 30, 255]), "note.assets/photo.png");
         let cache = tempfile::tempdir().unwrap();
         let request = req(&path, 200, 200);
 
-        let first = produce(&vault, cache.path(), &request).unwrap();
+        let first = produce(&workspace, cache.path(), &request).unwrap();
         assert_eq!(first.origin, Origin::Rendered);
         assert_eq!(first.pixels, size(400, 200));
-        let hash = vault.read_bytes(&path).unwrap().1.hash;
+        let hash = workspace.read_bytes(&path).unwrap().1.hash;
         let file = cache_file(cache.path(), &request, hash);
         assert!(file.is_file(), "磁盘缓存应落在 {}", file.display());
         assert_eq!(file.parent().unwrap().file_name().unwrap(), "images");
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "不留临时文件");
 
-        let second = produce(&vault, cache.path(), &request).unwrap();
+        let second = produce(&workspace, cache.path(), &request).unwrap();
         assert_eq!(second.origin, Origin::Disk);
         assert_eq!(second.pixels, first.pixels);
 
         std::fs::write(&file, b"truncated").unwrap();
-        let third = produce(&vault, cache.path(), &request).unwrap();
+        let third = produce(&workspace, cache.path(), &request).unwrap();
         assert_eq!(third.origin, Origin::Rendered);
         assert_eq!(third.pixels, first.pixels);
 
         // 不同宽度 / 倍率是不同的缓存项，互不覆盖
         let retina = req(&path, 200, 400);
-        assert_eq!(produce(&vault, cache.path(), &retina).unwrap().pixels, size(600, 300));
+        assert_eq!(produce(&workspace, cache.path(), &retina).unwrap().pixels, size(600, 300));
         assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 2);
     }
 
     /// 内容一变指纹就变，旧缓存不会被当成新图。
     #[test]
     fn produce_keys_the_disk_cache_by_content_not_by_path() {
-        let (_dir, vault, path) = vault_with(&png(400, 200, [10, 20, 30, 255]), "a.png");
+        let (_dir, workspace, path) = workspace_with(&png(400, 200, [10, 20, 30, 255]), "a.png");
         let cache = tempfile::tempdir().unwrap();
         let request = req(&path, 100, 100);
-        assert_eq!(produce(&vault, cache.path(), &request).unwrap().pixels, size(100, 50));
-        std::fs::write(vault.fs_path(&path), png(400, 400, [10, 20, 30, 255])).unwrap();
-        let after = produce(&vault, cache.path(), &request).unwrap();
+        assert_eq!(produce(&workspace, cache.path(), &request).unwrap().pixels, size(100, 50));
+        std::fs::write(workspace.fs_path(&path), png(400, 400, [10, 20, 30, 255])).unwrap();
+        let after = produce(&workspace, cache.path(), &request).unwrap();
         assert_eq!(after.origin, Origin::Rendered);
         assert_eq!(after.pixels, size(100, 100));
         assert_eq!(std::fs::read_dir(cache.path().join("images")).unwrap().count(), 2);
@@ -973,10 +974,10 @@ mod tests {
 
     #[test]
     fn produce_reports_a_missing_file_instead_of_panicking() {
-        let (_dir, vault, _) = vault_with(b"x", "a.png");
+        let (_dir, workspace, _) = workspace_with(b"x", "a.png");
         let cache = tempfile::tempdir().unwrap();
-        let missing = VaultPath::new("gone.png").unwrap();
-        assert!(produce(&vault, cache.path(), &req(&missing, 100, 100)).is_err());
+        let missing = WorkspacePath::new("gone.png").unwrap();
+        assert!(produce(&workspace, cache.path(), &req(&missing, 100, 100)).is_err());
     }
 
     /// BGRA：GPUI 直接把字节丢给 GPU，通道顺序错了就是蓝红互换。
@@ -1003,7 +1004,7 @@ mod tests {
         let error = Math.rasterize(&bad, b"\\frac{", 32).unwrap_err();
         assert!(error.starts_with("公式"), "{error}");
         // 图片渲染器不接受公式源，反之亦然
-        assert!(Math.rasterize(&req(&VaultPath::new("a.png").unwrap(), 10, 100), b"x", 16).is_err());
+        assert!(Math.rasterize(&req(&WorkspacePath::new("a.png").unwrap(), 10, 100), b"x", 16).is_err());
     }
 
     /// 比正文列宽更长的公式要折成多行；`\\` 仍然是另起一行，不能被折行逻辑挤回同一行。
@@ -1026,30 +1027,30 @@ mod tests {
     /// 公式没有磁盘文件：磁盘缓存按源码 + 行间 / 行内 + 颜色的指纹命中。
     #[test]
     fn math_disk_cache_is_keyed_by_formula_style_and_color() {
-        let (_dir, vault, _) = vault_with(b"unused", "a.png");
+        let (_dir, workspace, _) = workspace_with(b"unused", "a.png");
         let cache = tempfile::tempdir().unwrap();
         let display = formula("a^2", true, 16);
-        let first = produce(&vault, cache.path(), &display).unwrap();
+        let first = produce(&workspace, cache.path(), &display).unwrap();
         assert_eq!(first.origin, Origin::Rendered);
-        assert_eq!(produce(&vault, cache.path(), &display).unwrap().origin, Origin::Disk);
+        assert_eq!(produce(&workspace, cache.path(), &display).unwrap().origin, Origin::Disk);
         // 行内样式、换颜色都是不同的缓存项
         let inline = formula("a^2", false, 16);
-        assert_eq!(produce(&vault, cache.path(), &inline).unwrap().origin, Origin::Rendered);
+        assert_eq!(produce(&workspace, cache.path(), &inline).unwrap().origin, Origin::Rendered);
         let Source::Formula { latex, display: d, .. } = &display.source else { unreachable!() };
         let other_color = Request {
             source: Source::Formula { latex: latex.clone(), display: *d, color: 0xffff_ffff },
             ..display.clone()
         };
-        assert_eq!(produce(&vault, cache.path(), &other_color).unwrap().origin, Origin::Rendered);
+        assert_eq!(produce(&workspace, cache.path(), &other_color).unwrap().origin, Origin::Rendered);
         assert_eq!(std::fs::read_dir(cache.path().join("math")).unwrap().count(), 3);
     }
 
     #[gpui_kit::test]
     fn service_placeholds_then_caches_and_invalidates_on_change(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(&png(800, 400, [9, 9, 9, 255]), "note.assets/photo.png");
+        let (_dir, workspace, path) = workspace_with(&png(800, 400, [9, 9, 9, 255]), "note.assets/photo.png");
         let cache = tempfile::tempdir().unwrap();
-        let vault = Arc::new(vault);
-        let service = cx.new(|_| RenderService::new(vault.clone(), cache.path().to_path_buf()));
+        let workspace = Arc::new(workspace);
+        let service = cx.new(|_| RenderService::new(workspace.clone(), cache.path().to_path_buf()));
 
         // 首帧：没有任何尺寸可用的占位
         let first = service.update(cx, |s, cx| s.image(path.clone(), 200, 2., cx));
@@ -1065,7 +1066,7 @@ mod tests {
         cx.run_until_parked();
 
         // 文件改了：缓存项丢弃，重新渲染出新尺寸
-        std::fs::write(vault.fs_path(&path), png(800, 800, [9, 9, 9, 255])).unwrap();
+        std::fs::write(workspace.fs_path(&path), png(800, 800, [9, 9, 9, 255])).unwrap();
         service.update(cx, |s, cx| s.invalidate(std::slice::from_ref(&path), cx));
         assert!(matches!(
             service.update(cx, |s, cx| s.image(path.clone(), 200, 2., cx)),
@@ -1079,9 +1080,9 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_render_image_widths_reuse_an_upward_bucket(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(&png(1000, 500, [1, 2, 3, 255]), "photo.png");
+        let (_dir, workspace, path) = workspace_with(&png(1000, 500, [1, 2, 3, 255]), "photo.png");
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         service.update(cx, |s, cx| s.image(path.clone(), 257, 2., cx));
         cx.run_until_parked();
         let State::Ready { image, pixels, .. } =
@@ -1101,12 +1102,12 @@ mod tests {
         assert_eq!(std::fs::read_dir(cache.path().join("images")).unwrap().count(), 1);
     }
 
-    fn image_paths(vault: &Vault, count: usize) -> Vec<VaultPath> {
+    fn image_paths(workspace: &Workspace, count: usize) -> Vec<WorkspacePath> {
         let bytes = png(8, 4, [1, 2, 3, 255]);
         (0..count)
             .map(|i| {
-                let path = VaultPath::new(&format!("image-{i}.png")).unwrap();
-                vault.create_bytes(&path, &bytes).unwrap();
+                let path = WorkspacePath::new(&format!("image-{i}.png")).unwrap();
+                workspace.create_bytes(&path, &bytes).unwrap();
                 path
             })
             .collect()
@@ -1114,12 +1115,12 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_render_non_pdf_lru_bounds_entries_and_pixels(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, _) = vault_with(b"unused", "a.txt");
-        let paths = image_paths(&vault, 80);
+        let (_dir, workspace, _) = workspace_with(b"unused", "a.txt");
+        let paths = image_paths(&workspace, 80);
         let cache = tempfile::tempdir().unwrap();
-        let vault = Arc::new(vault);
+        let workspace = Arc::new(workspace);
         for drain in [false, true] {
-            let service = cx.new(|_| RenderService::new(vault.clone(), cache.path().to_path_buf()));
+            let service = cx.new(|_| RenderService::new(workspace.clone(), cache.path().to_path_buf()));
             for path in &paths[..64] {
                 service.update(cx, |s, cx| s.image(path.clone(), 128, 1., cx));
                 if drain {
@@ -1151,9 +1152,9 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_render_byte_budget_is_shared_and_preserves_visible_images(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(&png(1, 1, [1, 2, 3, 255]), "photo.png");
+        let (_dir, workspace, path) = workspace_with(&png(1, 1, [1, 2, 3, 255]), "photo.png");
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         service.update(cx, |s, _| {
             let keys = [req(&path, 64, 100), req(&path, 128, 100), pdf_request(&path, 1, 100)];
             for (i, key) in keys.iter().enumerate() {
@@ -1179,10 +1180,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_render_protects_all_current_frame_images(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, _) = vault_with(b"unused", "a.txt");
-        let paths = image_paths(&vault, 80);
+        let (_dir, workspace, _) = workspace_with(b"unused", "a.txt");
+        let paths = image_paths(&workspace, 80);
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         service.update(cx, |s, cx| {
             for path in &paths {
                 s.image(path.clone(), 128, 1., cx);
@@ -1209,10 +1210,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_render_bounds_expensive_jobs_during_a_request_storm(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, _) = vault_with(b"unused", "a.txt");
-        let paths = image_paths(&vault, 100);
+        let (_dir, workspace, _) = workspace_with(b"unused", "a.txt");
+        let paths = image_paths(&workspace, 100);
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         for path in &paths {
             service.update(cx, |s, cx| s.image(path.clone(), 128, 1., cx));
             service.update(cx, |s, _| {
@@ -1232,10 +1233,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_render_prioritizes_latest_width_before_decoding_backlog(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(&png(8, 4, [1, 2, 3, 255]), "photo.png");
-        let hash = vault.read_bytes(&path).unwrap().1.hash;
+        let (_dir, workspace, path) = workspace_with(&png(8, 4, [1, 2, 3, 255]), "photo.png");
+        let hash = workspace.read_bytes(&path).unwrap().1.hash;
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         service.update(cx, |s, cx| {
             for width in (128..=12800).step_by(128) {
                 s.image(path.clone(), width, 1., cx);
@@ -1255,10 +1256,10 @@ mod tests {
     fn service_render_skips_superseded_widths_without_releasing_busy_slots(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let (_dir, vault, path) = vault_with(&png(8, 4, [1, 2, 3, 255]), "photo.png");
-        let hash = vault.read_bytes(&path).unwrap().1.hash;
+        let (_dir, workspace, path) = workspace_with(&png(8, 4, [1, 2, 3, 255]), "photo.png");
+        let hash = workspace.read_bytes(&path).unwrap().1.hash;
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         for width in (128..=12800).step_by(128) {
             service.update(cx, |s, cx| s.image(path.clone(), width, 1., cx));
             service.update(cx, |s, _| {
@@ -1280,9 +1281,9 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_render_invalidation_keeps_running_jobs_accounted_for(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(&png(8, 4, [1, 2, 3, 255]), "photo.png");
+        let (_dir, workspace, path) = workspace_with(&png(8, 4, [1, 2, 3, 255]), "photo.png");
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         for _ in 0..100 {
             service.update(cx, |s, cx| {
                 s.invalidate(std::slice::from_ref(&path), cx);
@@ -1301,10 +1302,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_render_budget_includes_math_diagrams_and_failures(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, _) = vault_with(b"unused", "a.txt");
-        let paths = image_paths(&vault, 80);
+        let (_dir, workspace, _) = workspace_with(b"unused", "a.txt");
+        let paths = image_paths(&workspace, 80);
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         for (i, path) in paths.iter().enumerate() {
             let request = match i % 3 {
                 0 => req(path, 128, 100),
@@ -1327,12 +1328,12 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_render_evicted_reply_cannot_revive_or_replace_an_image(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, _) = vault_with(b"unused", "a.txt");
-        let paths = image_paths(&vault, 65);
+        let (_dir, workspace, _) = workspace_with(b"unused", "a.txt");
+        let paths = image_paths(&workspace, 65);
         let cache = tempfile::tempdir().unwrap();
-        let vault = Arc::new(vault);
+        let workspace = Arc::new(workspace);
         for rerequest in [false, true] {
-            let service = cx.new(|_| RenderService::new(vault.clone(), cache.path().to_path_buf()));
+            let service = cx.new(|_| RenderService::new(workspace.clone(), cache.path().to_path_buf()));
             let request = req(&paths[0], 128, 100);
             service.update(cx, |s, cx| s.image(paths[0].clone(), 128, 1., cx));
             park_background_reply(cx);
@@ -1347,7 +1348,7 @@ mod tests {
             });
             service.update(cx, |s, _| assert!(!s.entries.contains_key(&request)));
             if rerequest {
-                std::fs::write(vault.fs_path(&paths[0]), png(8, 8, [9, 9, 9, 255])).unwrap();
+                std::fs::write(workspace.fs_path(&paths[0]), png(8, 8, [9, 9, 9, 255])).unwrap();
                 service.update(cx, |s, cx| s.image(paths[0].clone(), 128, 1., cx));
             }
             finish_obsolete(&obsolete, cx);
@@ -1364,42 +1365,45 @@ mod tests {
         }
     }
 
-    /// 解析走的是补全同一套规则；导入 / 删除只增量维护目录，不重扫整库。
+    /// 解析走的是补全同一套规则；导入 / 删除只增量维护目录，不重扫整个 Workspace。
     #[gpui_kit::test]
     fn service_resolves_attachments_like_completion_does(cx: &mut gpui_kit::TestAppContext) {
-        let (dir, vault, _) = vault_with(&png(10, 10, [1, 1, 1, 255]), "notes/a.assets/photo.png");
+        let (dir, workspace, _) = workspace_with(&png(10, 10, [1, 1, 1, 255]), "notes/a.assets/photo.png");
         for folder in ["assets", "other"] {
             std::fs::create_dir_all(dir.path().join(folder)).unwrap();
         }
         std::fs::write(dir.path().join("assets/shared.png"), png(10, 10, [2, 2, 2, 255])).unwrap();
         std::fs::write(dir.path().join("notes/dup.png"), png(10, 10, [3, 3, 3, 255])).unwrap();
         std::fs::write(dir.path().join("other/dup.png"), png(10, 10, [4, 4, 4, 255])).unwrap();
-        let note = VaultPath::new("other/note.md").unwrap();
+        let note = WorkspacePath::new("other/note.md").unwrap();
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
 
         // 目录还在后台枚举时是"加载中"，不能显示成"找不到附件"
         assert_eq!(service.update(cx, |s, cx| s.attachment("shared.png", &note, cx)), Attachment::Loading);
         cx.run_until_parked();
-        let resolve = |cx: &mut gpui_kit::TestAppContext, target: &str, source: &VaultPath| {
+        let resolve = |cx: &mut gpui_kit::TestAppContext, target: &str, source: &WorkspacePath| {
             let (target, source) = (target.to_owned(), source.clone());
             service.update(cx, |s, cx| s.attachment(&target, &source, cx))
         };
-        let found = |path: &str| Attachment::Found(VaultPath::new(path).unwrap());
-        // vault 内唯一文件名（根 assets/ 也是设计允许的附件位置）
+        let found = |path: &str| Attachment::Found(WorkspacePath::new(path).unwrap());
+        // workspace 内唯一文件名（根 assets/ 也是设计允许的附件位置）
         assert_eq!(resolve(cx, "shared.png", &note), found("assets/shared.png"));
         // 本篇 .assets/ 优先
-        let owned = VaultPath::new("notes/a.md").unwrap();
+        let owned = WorkspacePath::new("notes/a.md").unwrap();
         assert_eq!(resolve(cx, "photo.png", &owned), found("notes/a.assets/photo.png"));
         // 笔记同级优先于别处的同名文件；两边都不沾时不猜，让用户写限定路径
         assert_eq!(resolve(cx, "dup.png", &owned), found("notes/dup.png"));
         assert_eq!(resolve(cx, "dup.png", &note), found("other/dup.png"));
-        assert_eq!(resolve(cx, "dup.png", &VaultPath::new("third/note.md").unwrap()), Attachment::Ambiguous);
+        assert_eq!(
+            resolve(cx, "dup.png", &WorkspacePath::new("third/note.md").unwrap()),
+            Attachment::Ambiguous
+        );
         assert_eq!(resolve(cx, "missing.png", &note), Attachment::Missing);
         assert_eq!(resolve(cx, "a.md", &note), Attachment::Missing, "笔记不是附件");
 
         // 导入与删除只改一条记录
-        let imported = VaultPath::new("other/note.assets/new.png").unwrap();
+        let imported = WorkspacePath::new("other/note.assets/new.png").unwrap();
         std::fs::create_dir_all(dir.path().join("other/note.assets")).unwrap();
         std::fs::write(dir.path().join(imported.as_str()), png(4, 4, [5, 5, 5, 255])).unwrap();
         service.update(cx, |s, cx| s.invalidate(std::slice::from_ref(&imported), cx));
@@ -1409,7 +1413,7 @@ mod tests {
         assert_eq!(resolve(cx, "new.png", &note), Attachment::Missing);
     }
 
-    fn pdf_request(path: &VaultPath, page: u32, scale: u32) -> Request {
+    fn pdf_request(path: &WorkspacePath, page: u32, scale: u32) -> Request {
         Request { kind: Kind::Pdf, source: Source::Pdf { path: path.clone(), page }, size: 200, scale }
     }
 
@@ -1424,53 +1428,58 @@ mod tests {
 
     #[test]
     fn pdf_disk_cache_keeps_page_count_and_keys_content_page_and_density() {
-        let (_dir, vault, path) = vault_with(&super::two_page_pdf(), "pages.pdf");
+        let (_dir, workspace, path) = workspace_with(&super::two_page_pdf(), "pages.pdf");
         let cache = tempfile::tempdir().unwrap();
         let one = pdf_request(&path, 1, 100);
-        let first = produce(&vault, cache.path(), &one).unwrap();
+        let first = produce(&workspace, cache.path(), &one).unwrap();
         assert_eq!(first.pages, Some(2));
         assert_eq!(first.origin, Origin::Rendered);
         let fingerprint = aero_core::hash_bytes(
-            &serde_json::to_vec(&(super::rich::PDF_VERSION, vault.read_bytes(&path).unwrap().1.hash, 1u32))
-                .unwrap(),
+            &serde_json::to_vec(&(
+                super::rich::PDF_VERSION,
+                workspace.read_bytes(&path).unwrap().1.hash,
+                1u32,
+            ))
+            .unwrap(),
         );
         assert!(cache_file(cache.path(), &one, fingerprint).is_file(), "PDF 渲染版本与页码必须进入指纹");
-        let disk = produce(&vault, cache.path(), &one).unwrap();
+        let disk = produce(&workspace, cache.path(), &one).unwrap();
         assert_eq!(disk.origin, Origin::Disk);
         assert_eq!(disk.pages, Some(2), "新调用从磁盘命中时仍有总页数");
-        let second = produce(&vault, cache.path(), &pdf_request(&path, 2, 100)).unwrap();
+        let second = produce(&workspace, cache.path(), &pdf_request(&path, 2, 100)).unwrap();
         assert_eq!(second.origin, Origin::Rendered);
         assert_ne!(first.frame.buffer(), second.frame.buffer());
-        let retina = produce(&vault, cache.path(), &pdf_request(&path, 1, 200)).unwrap();
+        let retina = produce(&workspace, cache.path(), &pdf_request(&path, 1, 200)).unwrap();
         assert_eq!(retina.pixels, size(400, 200));
         assert_eq!(retina.pages, Some(2));
         assert_eq!(std::fs::read_dir(cache.path().join("pdf")).unwrap().count(), 3);
-        let renamed = VaultPath::new("renamed.pdf").unwrap();
-        std::fs::copy(vault.fs_path(&path), vault.fs_path(&renamed)).unwrap();
+        let renamed = WorkspacePath::new("renamed.pdf").unwrap();
+        std::fs::copy(workspace.fs_path(&path), workspace.fs_path(&renamed)).unwrap();
         assert_eq!(
-            produce(&vault, cache.path(), &pdf_request(&renamed, 1, 100)).unwrap().origin,
+            produce(&workspace, cache.path(), &pdf_request(&renamed, 1, 100)).unwrap().origin,
             Origin::Disk
         );
         // 修改页面内容后不能取旧像素；再损坏 PDF 也不能绕过元数据验证复用 PNG。
         let changed = String::from_utf8(super::two_page_pdf()).unwrap().replace("1 0 0 rg", "0 1 0 rg");
-        std::fs::write(vault.fs_path(&path), changed).unwrap();
-        let new = produce(&vault, cache.path(), &one).unwrap();
+        std::fs::write(workspace.fs_path(&path), changed).unwrap();
+        let new = produce(&workspace, cache.path(), &one).unwrap();
         assert_eq!(new.origin, Origin::Rendered);
         assert_ne!(new.frame.buffer(), first.frame.buffer());
-        std::fs::write(vault.fs_path(&path), b"broken PDF").unwrap();
-        assert!(produce(&vault, cache.path(), &one).is_err());
+        std::fs::write(workspace.fs_path(&path), b"broken PDF").unwrap();
+        assert!(produce(&workspace, cache.path(), &one).is_err());
         for page in [0, 3] {
-            assert!(produce(&vault, cache.path(), &pdf_request(&renamed, page, 100)).is_err());
+            assert!(produce(&workspace, cache.path(), &pdf_request(&renamed, page, 100)).is_err());
         }
     }
 
     #[gpui_kit::test]
     fn diagram_disk_cache_keys_source_theme_font_and_hidpi(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, _) = vault_with(b"unused", "a.txt");
+        let (_dir, workspace, _) = workspace_with(b"unused", "a.txt");
         let cache = tempfile::tempdir().unwrap();
         let request = diagram_request("flowchart LR\n A[中文] --> B[完成]", false, "PingFang SC", 100);
         let render = |request: &Request| {
-            super::produce_with_text(&vault, cache.path(), request, Some(cx.text_system().clone())).unwrap()
+            super::produce_with_text(&workspace, cache.path(), request, Some(cx.text_system().clone()))
+                .unwrap()
         };
         let first = render(&request);
         assert_eq!(first.origin, Origin::Rendered);
@@ -1511,10 +1520,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_pdf_info_is_background_cached_and_uses_source_fingerprint(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(&super::two_page_pdf(), "assets/pages.pdf");
-        let fingerprint = vault.read_bytes(&path).unwrap().1.hash;
+        let (_dir, workspace, path) = workspace_with(&super::two_page_pdf(), "assets/pages.pdf");
+        let fingerprint = workspace.read_bytes(&path).unwrap().1.hash;
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         for _ in 0..2 {
             assert!(matches!(
                 service.update(cx, |s, cx| s.pdf_info(path.clone(), cx)),
@@ -1533,12 +1542,12 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_pdf_info_invalidates_replacements_and_retries_failures(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(&super::two_page_pdf(), "assets/pages.pdf");
-        let other = VaultPath::new("other.pdf").unwrap();
-        std::fs::write(vault.fs_path(&other), super::two_page_pdf()).unwrap();
+        let (_dir, workspace, path) = workspace_with(&super::two_page_pdf(), "assets/pages.pdf");
+        let other = WorkspacePath::new("other.pdf").unwrap();
+        std::fs::write(workspace.fs_path(&other), super::two_page_pdf()).unwrap();
         let cache = tempfile::tempdir().unwrap();
-        let vault = Arc::new(vault);
-        let service = cx.new(|_| RenderService::new(vault.clone(), cache.path().to_path_buf()));
+        let workspace = Arc::new(workspace);
+        let service = cx.new(|_| RenderService::new(workspace.clone(), cache.path().to_path_buf()));
         for path in [&path, &other] {
             service.update(cx, |s, cx| s.pdf_info(path.clone(), cx));
         }
@@ -1546,7 +1555,7 @@ mod tests {
         let old = ready_info(service.update(cx, |s, cx| s.pdf_info(path.clone(), cx)));
         let untouched = ready_info(service.update(cx, |s, cx| s.pdf_info(other.clone(), cx)));
         let replacement = super::rich::pages_pdf(&["/MediaBox [0 0 300 700] /Rotate 90"]);
-        std::fs::write(vault.fs_path(&path), replacement).unwrap();
+        std::fs::write(workspace.fs_path(&path), replacement).unwrap();
         service.update(cx, |s, cx| s.invalidate(std::slice::from_ref(&path), cx));
         assert!(Arc::ptr_eq(
             &untouched,
@@ -1557,10 +1566,10 @@ mod tests {
         let updated = ready_info(service.update(cx, |s, cx| s.pdf_info(path.clone(), cx)));
         assert_eq!(updated.pages, vec![size(700., 300.)]);
         assert_ne!(updated.fingerprint, old.fingerprint);
-        assert_eq!(updated.fingerprint, vault.read_bytes(&path).unwrap().1.hash);
+        assert_eq!(updated.fingerprint, workspace.read_bytes(&path).unwrap().1.hash);
         assert!(!Arc::ptr_eq(&updated, &old));
         for broken in [b"broken PDF".to_vec(), super::rich::pages_pdf(&[])] {
-            std::fs::write(vault.fs_path(&path), broken).unwrap();
+            std::fs::write(workspace.fs_path(&path), broken).unwrap();
             service.update(cx, |s, cx| s.invalidate(std::slice::from_ref(&path), cx));
             assert!(matches!(
                 service.update(cx, |s, cx| s.pdf_info(path.clone(), cx)),
@@ -1572,7 +1581,7 @@ mod tests {
                 PdfInfoState::Failed(_)
             ));
         }
-        std::fs::write(vault.fs_path(&path), super::two_page_pdf()).unwrap();
+        std::fs::write(workspace.fs_path(&path), super::two_page_pdf()).unwrap();
         service.update(cx, |s, cx| s.retry(cx));
         for path in [&path, &other] {
             assert!(matches!(
@@ -1582,7 +1591,7 @@ mod tests {
         }
         cx.run_until_parked();
         assert_eq!(ready_info(service.update(cx, |s, cx| s.pdf_info(path.clone(), cx))).pages.len(), 2);
-        std::fs::remove_file(vault.fs_path(&path)).unwrap();
+        std::fs::remove_file(workspace.fs_path(&path)).unwrap();
         service.update(cx, |s, cx| s.invalidate(std::slice::from_ref(&path), cx));
         service.update(cx, |s, cx| s.pdf_info(path.clone(), cx));
         cx.run_until_parked();
@@ -1607,14 +1616,14 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_pdf_info_stale_reply_cannot_replace_a_new_task(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(&super::two_page_pdf(), "pages.pdf");
+        let (_dir, workspace, path) = workspace_with(&super::two_page_pdf(), "pages.pdf");
         let cache = tempfile::tempdir().unwrap();
-        let vault = Arc::new(vault);
-        let service = cx.new(|_| RenderService::new(vault.clone(), cache.path().to_path_buf()));
+        let workspace = Arc::new(workspace);
+        let service = cx.new(|_| RenderService::new(workspace.clone(), cache.path().to_path_buf()));
         for (retry, broken) in [(false, false), (true, false), (false, true), (true, true)] {
             service.update(cx, |s, cx| s.invalidate(std::slice::from_ref(&path), cx));
             let bytes = if broken { b"broken PDF".to_vec() } else { super::two_page_pdf() };
-            std::fs::write(vault.fs_path(&path), bytes).unwrap();
+            std::fs::write(workspace.fs_path(&path), bytes).unwrap();
             service.update(cx, |s, cx| s.pdf_info(path.clone(), cx));
             park_background_reply(cx);
             // 保留旧任务句柄模拟已无法取消的回调，失效仍走真实的公开接口。
@@ -1624,9 +1633,9 @@ mod tests {
                 };
                 std::mem::replace(_task, gpui_kit::Task::ready(()))
             });
-            std::fs::write(vault.fs_path(&path), super::rich::pages_pdf(&["/MediaBox [0 0 300 700]"]))
+            std::fs::write(workspace.fs_path(&path), super::rich::pages_pdf(&["/MediaBox [0 0 300 700]"]))
                 .unwrap();
-            let expected_hash = vault.read_bytes(&path).unwrap().1.hash;
+            let expected_hash = workspace.read_bytes(&path).unwrap().1.hash;
             service.update(cx, |s, cx| {
                 if retry {
                     s.retry(cx);
@@ -1651,16 +1660,19 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_pdf_lru_stale_reply_cannot_resurrect_or_replace_entries(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) =
-            vault_with(&super::rich::pages_pdf(&["/MediaBox [0 0 200 100]"; 26]), "pages.pdf");
+        let (_dir, workspace, path) =
+            workspace_with(&super::rich::pages_pdf(&["/MediaBox [0 0 200 100]"; 26]), "pages.pdf");
         let cache = tempfile::tempdir().unwrap();
-        let vault = Arc::new(vault);
-        let service = cx.new(|_| RenderService::new(vault.clone(), cache.path().to_path_buf()));
+        let workspace = Arc::new(workspace);
+        let service = cx.new(|_| RenderService::new(workspace.clone(), cache.path().to_path_buf()));
         let request = pdf_request(&path, 1, 100);
         for rerequest in [false, true] {
             service.update(cx, |s, cx| s.invalidate(std::slice::from_ref(&path), cx));
-            std::fs::write(vault.fs_path(&path), super::rich::pages_pdf(&["/MediaBox [0 0 200 100]"; 26]))
-                .unwrap();
+            std::fs::write(
+                workspace.fs_path(&path),
+                super::rich::pages_pdf(&["/MediaBox [0 0 200 100]"; 26]),
+            )
+            .unwrap();
             service.update(cx, |s, cx| s.pdf(path.clone(), 1, 200, 1., cx));
             park_background_reply(cx);
             let obsolete = service.update(cx, |s, _| {
@@ -1675,7 +1687,7 @@ mod tests {
             service.update(cx, |s, _| assert!(!s.entries.contains_key(&request)));
             if rerequest {
                 std::fs::write(
-                    vault.fs_path(&path),
+                    workspace.fs_path(&path),
                     super::rich::pages_pdf(&["/MediaBox [0 0 200 300]"; 26]),
                 )
                 .unwrap();
@@ -1699,11 +1711,11 @@ mod tests {
     #[gpui_kit::test]
     fn service_pdf_keeps_simultaneously_visible_pages_across_documents(cx: &mut gpui_kit::TestAppContext) {
         let bytes = super::rich::pages_pdf(&["/MediaBox [0 0 200 100]"; 7]);
-        let (_dir, vault, a) = vault_with(&bytes, "a.pdf");
-        let b = VaultPath::new("b.pdf").unwrap();
-        vault.create_bytes(&b, &bytes).unwrap();
+        let (_dir, workspace, a) = workspace_with(&bytes, "a.pdf");
+        let b = WorkspacePath::new("b.pdf").unwrap();
+        workspace.create_bytes(&b, &bytes).unwrap();
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         service.update(cx, |s, cx| {
             for path in [&a, &b] {
                 for page in 1..=7 {
@@ -1734,10 +1746,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_pdf_lru_bounds_pending_without_evicting_other_kinds(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) =
-            vault_with(&super::rich::pages_pdf(&["/MediaBox [0 0 200 100]"; 26]), "pages.pdf");
+        let (_dir, workspace, path) =
+            workspace_with(&super::rich::pages_pdf(&["/MediaBox [0 0 200 100]"; 26]), "pages.pdf");
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         service.update(cx, |s, cx| {
             s.image(path.clone(), 200, 1., cx);
             s.math("a", false, 16., 1., gpui_kit::black(), cx);
@@ -1763,11 +1775,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_pdf_lru_updates_hits_prunes_pixels_and_keeps_disk_cache(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) =
-            vault_with(&super::rich::pages_pdf(&["/MediaBox [0 0 200 100]"; 26]), "pages.pdf");
+        let (_dir, workspace, path) =
+            workspace_with(&super::rich::pages_pdf(&["/MediaBox [0 0 200 100]"; 26]), "pages.pdf");
         let cache = tempfile::tempdir().unwrap();
-        let vault = Arc::new(vault);
-        let service = cx.new(|_| RenderService::new(vault.clone(), cache.path().to_path_buf()));
+        let workspace = Arc::new(workspace);
+        let service = cx.new(|_| RenderService::new(workspace.clone(), cache.path().to_path_buf()));
         for page in 1..=12 {
             service.update(cx, |s, cx| s.pdf(path.clone(), page, 200, 1., cx));
         }
@@ -1790,7 +1802,10 @@ mod tests {
             assert_eq!(s.entries.len(), 12);
             assert_eq!(s.pixels.len(), 12);
         });
-        assert_eq!(produce(&vault, cache.path(), &pdf_request(&path, 2, 100)).unwrap().origin, Origin::Disk);
+        assert_eq!(
+            produce(&workspace, cache.path(), &pdf_request(&path, 2, 100)).unwrap().origin,
+            Origin::Disk
+        );
         assert!(matches!(
             service.update(cx, |s, cx| s.pdf(path.clone(), 2, 200, 1., cx)),
             State::Pending { pixels: None }
@@ -1804,10 +1819,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_pdf_caches_and_invalidates_every_page_and_placeholder(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(&super::two_page_pdf(), "pages.pdf");
+        let (_dir, workspace, path) = workspace_with(&super::two_page_pdf(), "pages.pdf");
         let cache = tempfile::tempdir().unwrap();
-        let vault = Arc::new(vault);
-        let service = cx.new(|_| RenderService::new(vault.clone(), cache.path().to_path_buf()));
+        let workspace = Arc::new(workspace);
+        let service = cx.new(|_| RenderService::new(workspace.clone(), cache.path().to_path_buf()));
         for page in [1, 2] {
             assert!(matches!(
                 service.update(cx, |s, cx| s.pdf(path.clone(), page, 200, 1., cx)),
@@ -1829,7 +1844,7 @@ mod tests {
             ));
         }
         cx.run_until_parked();
-        std::fs::remove_file(vault.fs_path(&path)).unwrap();
+        std::fs::remove_file(workspace.fs_path(&path)).unwrap();
         service.update(cx, |s, cx| s.invalidate(std::slice::from_ref(&path), cx));
         service.update(cx, |s, cx| s.pdf(path.clone(), 1, 200, 1., cx));
         cx.run_until_parked();
@@ -1838,9 +1853,9 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_pdf_rejects_invalid_pages_without_clamping_or_caching(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(&super::two_page_pdf(), "pages.pdf");
+        let (_dir, workspace, path) = workspace_with(&super::two_page_pdf(), "pages.pdf");
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         for page in [0, 3, u32::MAX] {
             service.update(cx, |s, cx| s.pdf(path.clone(), page, 200, 1., cx));
         }
@@ -1854,9 +1869,9 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_diagram_reacts_to_live_source_and_reports_errors(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, _) = vault_with(b"unused", "a.txt");
+        let (_dir, workspace, _) = workspace_with(b"unused", "a.txt");
         let cache = tempfile::tempdir().unwrap();
-        let service = cx.new(|_| RenderService::new(Arc::new(vault), cache.path().to_path_buf()));
+        let service = cx.new(|_| RenderService::new(Arc::new(workspace), cache.path().to_path_buf()));
         let source = "flowchart LR\n A --> B";
         assert!(matches!(
             service.update(cx, |s, cx| s.diagram(source, 200, 2., false, "Arial", cx)),
@@ -1882,10 +1897,10 @@ mod tests {
 
     #[gpui_kit::test]
     fn service_surfaces_failures_and_retries_on_demand(cx: &mut gpui_kit::TestAppContext) {
-        let (_dir, vault, path) = vault_with(b"still not an image", "broken.png");
+        let (_dir, workspace, path) = workspace_with(b"still not an image", "broken.png");
         let cache = tempfile::tempdir().unwrap();
-        let vault = Arc::new(vault);
-        let service = cx.new(|_| RenderService::new(vault.clone(), cache.path().to_path_buf()));
+        let workspace = Arc::new(workspace);
+        let service = cx.new(|_| RenderService::new(workspace.clone(), cache.path().to_path_buf()));
         service.update(cx, |s, cx| s.image(path.clone(), 200, 1., cx));
         cx.run_until_parked();
         let failed = service.update(cx, |s, cx| s.image(path.clone(), 200, 1., cx));
@@ -1893,7 +1908,7 @@ mod tests {
         assert!(!cache.path().join("images").exists(), "失败不写缓存");
 
         // 修好文件后「重试」：不需要重开笔记
-        std::fs::write(vault.fs_path(&path), png(100, 50, [1, 1, 1, 255])).unwrap();
+        std::fs::write(workspace.fs_path(&path), png(100, 50, [1, 1, 1, 255])).unwrap();
         service.update(cx, |s, cx| s.retry(cx));
         service.update(cx, |s, cx| s.image(path.clone(), 200, 1., cx));
         cx.run_until_parked();

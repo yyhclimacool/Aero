@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use aero_core::Vault;
+use aero_core::Workspace;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -31,7 +31,7 @@ struct Row {
 }
 
 pub struct TagsView {
-    vault: Arc<Vault>,
+    workspace: Arc<Workspace>,
     service: Entity<SearchService>,
     nodes: Vec<Node>,
     collapsed: HashSet<String>,
@@ -42,14 +42,14 @@ pub struct TagsView {
 }
 
 impl TagsView {
-    pub fn new(service: Entity<SearchService>, vault: Arc<Vault>, cx: &mut Context<Self>) -> Self {
+    pub fn new(service: Entity<SearchService>, workspace: Arc<Workspace>, cx: &mut Context<Self>) -> Self {
         let service_sub = cx.observe(&service, |this, service, cx| {
             if matches!(service.read(cx).phase(), Phase::Idle | Phase::Failed(_)) {
                 this.reload(cx);
             }
         });
         let mut view = TagsView {
-            vault,
+            workspace,
             service,
             nodes: Vec::new(),
             collapsed: HashSet::new(),
@@ -66,7 +66,7 @@ impl TagsView {
         self.generation += 1;
         let generation = self.generation;
         self.loading = self.nodes.is_empty();
-        let task = self.service.read(cx).vault_tags(self.vault.clone(), cx);
+        let task = self.service.read(cx).workspace_tags(self.workspace.clone(), cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {

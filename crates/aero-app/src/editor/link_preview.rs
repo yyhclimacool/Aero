@@ -38,7 +38,7 @@ pub(super) struct LinkPreview {
     /// 最近一次见到的 ⌘ 状态。按住 ⌘ 才预览时，目录刷新不能在没按键时把浮层打开。
     platform_down: bool,
     /// 跨篇片段的已完成结果；刷新期间保留，避免虚线随后台任务闪烁。
-    fragments: HashMap<(VaultPath, String), FragmentMark>,
+    fragments: HashMap<(WorkspacePath, String), FragmentMark>,
     fragment_request: Option<FragmentRequest>,
     fragment_generation: u64,
     fragment_cancel: Option<CancelFragmentScan>,
@@ -75,10 +75,10 @@ struct FragmentMark {
 fn load_fragment_marks(
     source: &str,
     resolver: &Resolver,
-    current_path: &VaultPath,
+    current_path: &WorkspacePath,
     cancelled: &AtomicBool,
-    mut read: impl FnMut(&VaultPath) -> Option<Document>,
-) -> Option<HashMap<(VaultPath, String), FragmentMark>> {
+    mut read: impl FnMut(&WorkspacePath) -> Option<Document>,
+) -> Option<HashMap<(WorkspacePath, String), FragmentMark>> {
     if cancelled.load(Ordering::Acquire) {
         return None;
     }
@@ -128,7 +128,7 @@ struct Popup {
     /// 笔记片段是 Markdown 源码（浮层按预览渲染）；错误、外部链接、歧义是纯文本。
     body: String,
     rich: bool,
-    origin: Option<VaultPath>,
+    origin: Option<WorkspacePath>,
     bounds: Bounds<Pixels>,
 }
 
@@ -278,7 +278,7 @@ impl Editor {
         self.link_preview.scroll_at_hover = scroll_at_hover;
         self.link_preview.resolver_generation += 1;
         let generation = self.link_preview.resolver_generation;
-        let task = service.read(cx).link_resolver(self.vault.clone(), cx);
+        let task = service.read(cx).link_resolver(self.workspace.clone(), cx);
         self.link_preview.resolver_task = Some(cx.spawn(async move |this, cx| {
             let resolver = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -315,7 +315,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn repath_link_preview(&mut self, old_path: &VaultPath, cx: &mut Context<Self>) {
+    pub(super) fn repath_link_preview(&mut self, old_path: &WorkspacePath, cx: &mut Context<Self>) {
         self.embeds.clear_content();
         self.cancel_link_preview(cx);
         self.link_preview.resolver_generation += 1;
@@ -345,7 +345,7 @@ impl Editor {
     fn finish_fragment_marks(
         &mut self,
         request: FragmentRequest,
-        marks: HashMap<(VaultPath, String), FragmentMark>,
+        marks: HashMap<(WorkspacePath, String), FragmentMark>,
     ) -> bool {
         if self.is_deleted()
             || self.fragment_request() != request
@@ -376,7 +376,7 @@ impl Editor {
         self.link_preview.fragment_cancel = Some(cancel);
         let source = self.doc.snapshot();
         let path = self.path.clone();
-        let vault = self.vault.clone();
+        let workspace = self.workspace.clone();
         #[cfg(test)]
         let (reads, scans) =
             (self.link_preview.fragment_reads.clone(), self.link_preview.fragment_scans.clone());
@@ -391,7 +391,7 @@ impl Editor {
                     load_fragment_marks(&String::from(source.text()), &resolver, &path, &cancelled, |path| {
                         #[cfg(test)]
                         reads.fetch_add(1, Ordering::SeqCst);
-                        vault.read(path).ok().map(|(doc, _)| doc)
+                        workspace.read(path).ok().map(|(doc, _)| doc)
                     })
                 })
                 .await
@@ -407,10 +407,10 @@ impl Editor {
     }
 
     pub(super) fn preview_link_style(&self, url: &str, cx: &App) -> LinkStyle {
-        if let Some((path, _)) = aero_core::links::decode_vault_url(url) {
+        if let Some((path, _)) = aero_core::links::decode_workspace_url(url) {
             let exists = aero_core::links::resolve_relative(self.path.parent(), &path)
-                .and_then(|full| aero_core::VaultPath::new(&full).ok())
-                .is_some_and(|path| self.vault.fs_path(&path).is_file());
+                .and_then(|full| aero_core::WorkspacePath::new(&full).ok())
+                .is_some_and(|path| self.workspace.fs_path(&path).is_file());
             return if exists {
                 LinkStyle { color: Some(cx.theme().link), underline: LinkUnderline::Solid }
             } else {
@@ -585,7 +585,7 @@ impl Editor {
     pub(super) fn install_test_resolver(&mut self, notes: &[(&str, Option<&str>)], cx: &mut Context<Self>) {
         let mut resolver = Resolver::new();
         for (path, title) in notes {
-            resolver.insert(VaultPath::new(path).unwrap(), *title, &[]);
+            resolver.insert(WorkspacePath::new(path).unwrap(), *title, &[]);
         }
         self.invalidate_fragment_marks();
         self.link_preview.resolver_generation += 1;
@@ -596,7 +596,7 @@ impl Editor {
     }
 
     fn load_link_preview(&self, url: SharedString, bounds: Bounds<Pixels>, cx: &App) -> Task<Popup> {
-        if let Some((path, fragment)) = aero_core::links::decode_vault_url(&url) {
+        if let Some((path, fragment)) = aero_core::links::decode_workspace_url(&url) {
             let title = match &fragment {
                 Some(fragment) => format!("{path}#{fragment}"),
                 None => path,
@@ -604,7 +604,7 @@ impl Editor {
             return cx.background_spawn(async move {
                 Popup {
                     title,
-                    body: "库内链接。单击打开笔记，或在访达中定位文件。".into(),
+                    body: "Workspace 内链接。单击打开笔记，或在访达中定位文件。".into(),
                     rich: false,
                     origin: None,
                     bounds,
@@ -639,9 +639,9 @@ impl Editor {
                 cx.background_spawn(async move { Popup { title, body, rich, origin: Some(path), bounds } })
             }
             Resolution::Resolved { path, fragment } => {
-                let vault = self.vault.clone();
+                let workspace = self.workspace.clone();
                 cx.background_spawn(async move {
-                    match vault.read(&path) {
+                    match workspace.read(&path) {
                         Ok((doc, _)) => {
                             let title = doc.title_or(path.stem());
                             let (body, rich) = match excerpt(&doc, fragment.as_deref()) {
@@ -674,7 +674,7 @@ impl Editor {
                     title: format!("歧义链接：{target}"),
                     body: format!(
                         "请使用完整路径消歧：\n{}",
-                        candidates.iter().map(VaultPath::as_str).collect::<Vec<_>>().join("\n")
+                        candidates.iter().map(WorkspacePath::as_str).collect::<Vec<_>>().join("\n")
                     ),
                     rich: false,
                     origin: None,
@@ -731,7 +731,7 @@ impl Editor {
         &self,
         body: &str,
         rich: bool,
-        origin: Option<VaultPath>,
+        origin: Option<WorkspacePath>,
         max_h: Pixels,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -833,10 +833,10 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), source).unwrap();
-        let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-        let path = aero_core::VaultPath::new("a.md").unwrap();
-        let (doc, stamp) = vault.read(&path).unwrap();
-        let editor = cx.new(|cx| Editor::new(vault, path, doc, stamp, cx));
+        let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+        let path = aero_core::WorkspacePath::new("a.md").unwrap();
+        let (doc, stamp) = workspace.read(&path).unwrap();
+        let editor = cx.new(|cx| Editor::new(workspace, path, doc, stamp, cx));
         editor.update(cx, |e, cx| e.install_test_resolver(&[("a.md", None), ("b.md", None)], cx));
         (dir, editor)
     }
@@ -915,7 +915,7 @@ mod tests {
             cx.run_until_parked();
             editor.update(cx, |e, _| {
                 let fragment = if action == "resolver" { "Old" } else { "New" };
-                let key = (aero_core::VaultPath::new("b.md").unwrap(), fragment.into());
+                let key = (aero_core::WorkspacePath::new("b.md").unwrap(), fragment.into());
                 assert_eq!(e.link_preview.fragments.len(), 1, "{action}: only latest marks survive");
                 assert_eq!(e.link_preview.fragments[&key].exists, action != "resolver");
                 assert!(e.link_preview.fragment_task.is_none(), "{action}: latest request must finish");
@@ -930,10 +930,10 @@ mod tests {
         let cancel = super::CancelFragmentScan::default();
         let cancelled = cancel.0.clone();
         drop(cancel);
-        let path = aero_core::VaultPath::new("a.md").unwrap();
+        let path = aero_core::WorkspacePath::new("a.md").unwrap();
         let resolver = aero_core::links::Resolver::from_notes([
             path.clone(),
-            aero_core::VaultPath::new("b.md").unwrap(),
+            aero_core::WorkspacePath::new("b.md").unwrap(),
         ]);
         let marks = super::load_fragment_marks("[[b#Old]]\n", &resolver, &path, &cancelled, |_| {
             panic!("a cancelled scan must not read any targets")
@@ -995,7 +995,7 @@ mod tests {
             assert_eq!(e.link_preview.fragment_reads.load(Ordering::SeqCst), 1);
             assert_eq!(e.link_preview.fragment_scans.load(Ordering::SeqCst), 1);
             assert_eq!(e.link_preview.fragments.len(), 1);
-            let key = (aero_core::VaultPath::new("b.md").unwrap(), "Latest19".into());
+            let key = (aero_core::WorkspacePath::new("b.md").unwrap(), "Latest19".into());
             assert!(e.link_preview.fragments[&key].exists);
             assert!(e.link_preview.fragment_task.is_none());
             assert!(e.link_preview.fragment_cancel.is_none());
@@ -1062,7 +1062,7 @@ mod tests {
                 "one read/parse per target, not per fragment"
             );
             assert_eq!(e.link_preview.fragments.len(), 3);
-            let path = aero_core::VaultPath::new("b.md").unwrap();
+            let path = aero_core::WorkspacePath::new("b.md").unwrap();
             for (fragment, exists) in [("Present", true), ("Missing", false), ("^block", true)] {
                 assert_eq!(e.link_preview.fragments[&(path.clone(), fragment.into())].exists, exists);
             }
@@ -1072,7 +1072,7 @@ mod tests {
     #[gpui_kit::test]
     fn fragment_missing_target_recovers_after_resolver_refresh(cx: &mut TestAppContext) {
         let (dir, editor) = fragment_editor(cx, "[[b#Present]]\n");
-        let key = (aero_core::VaultPath::new("b.md").unwrap(), "Present".into());
+        let key = (aero_core::WorkspacePath::new("b.md").unwrap(), "Present".into());
         editor.update(cx, |e, cx| e.refresh_fragment_marks(cx));
         cx.run_until_parked();
         editor.update(cx, |e, _| assert!(!e.link_preview.fragments[&key].exists));
@@ -1095,8 +1095,8 @@ mod tests {
         std::fs::write(dir.path().join("b.md"), "# Old\n\n# New\n").unwrap();
         editor.update(cx, |e, cx| e.refresh_fragment_marks(cx));
         cx.run_until_parked();
-        let old = (aero_core::VaultPath::new("b.md").unwrap(), "Old".into());
-        let new = (aero_core::VaultPath::new("b.md").unwrap(), "New".into());
+        let old = (aero_core::WorkspacePath::new("b.md").unwrap(), "Old".into());
+        let new = (aero_core::WorkspacePath::new("b.md").unwrap(), "New".into());
         editor.update(cx, |e, cx| {
             e.doc.edit(aero_core::Edit::replace(0..e.doc.len(), "[[b#New]]\n")).unwrap();
             e.after_doc_change(cx);
@@ -1119,7 +1119,7 @@ mod tests {
     fn fragment_late_completion_is_ignored_after_invalidation(cx: &mut TestAppContext) {
         for action in ["edit", "reload", "rename", "delete", "resolver", "cancel"] {
             let (_dir, editor) = fragment_editor(cx, "[[b#Present]]\n");
-            let key = (aero_core::VaultPath::new("b.md").unwrap(), "Present".into());
+            let key = (aero_core::WorkspacePath::new("b.md").unwrap(), "Present".into());
             let request = editor.update(cx, |e, cx| {
                 e.refresh_fragment_marks(cx);
                 e.link_preview.fragment_request.unwrap()
@@ -1134,7 +1134,7 @@ mod tests {
                     }
                     // A replacement Document restarts at version zero.
                     "reload" => e.reload(b"replacement\n", e.stamp, cx),
-                    "rename" => e.set_path(aero_core::VaultPath::new("renamed.md").unwrap(), cx),
+                    "rename" => e.set_path(aero_core::WorkspacePath::new("renamed.md").unwrap(), cx),
                     "delete" => e.mark_deleted(cx),
                     "resolver" => e.install_test_resolver(&[("a.md", None), ("b.md", None)], cx),
                     "cancel" => e.invalidate_fragment_marks(),
@@ -1157,7 +1157,7 @@ mod tests {
             e.install_test_resolver(&[("a.md", None), ("b.md", None)], cx);
             e.refresh_fragment_marks(cx);
             let current = e.link_preview.fragment_request.unwrap();
-            let key = (aero_core::VaultPath::new("b.md").unwrap(), "Present".into());
+            let key = (aero_core::WorkspacePath::new("b.md").unwrap(), "Present".into());
             assert_ne!(old, current);
             let result =
                 |exists| std::collections::HashMap::from([(key.clone(), super::FragmentMark { exists })]);
@@ -1180,13 +1180,13 @@ mod tests {
         let (dir, editor) = fragment_editor(cx, "[[b#Present]]\n");
         std::fs::write(dir.path().join("b.md"), "# Missing\n").unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = editor.update(cx, |e, _| e.vault.clone());
-        let service = cx.new(|cx| super::SearchService::new(vault, data.path().into(), cx));
+        let workspace = editor.update(cx, |e, _| e.workspace.clone());
+        let service = cx.new(|cx| super::SearchService::new(workspace, data.path().into(), cx));
         // Join the OS startup thread; exercise the real observer/resolver with its disk fallback.
         cx.update(|cx| service.read(cx).close_blocking());
         editor.update(cx, |e, cx| e.connect_link_preview(service.clone(), cx));
         cx.run_until_parked();
-        let key = (aero_core::VaultPath::new("b.md").unwrap(), "Present".into());
+        let key = (aero_core::WorkspacePath::new("b.md").unwrap(), "Present".into());
         editor.update(cx, |e, _| assert!(!e.link_preview.fragments[&key].exists));
         let generation = editor.update(cx, |e, _| e.link_preview.resolver_generation);
         for _ in 0..20 {
@@ -1208,7 +1208,7 @@ mod tests {
             }
             // SearchService's save/watch/index completion calls notify, not a source edit.
             service.update(cx, |s, cx| {
-                s.catalog.touch([aero_core::VaultPath::new("b.md").unwrap()]);
+                s.catalog.touch([aero_core::WorkspacePath::new("b.md").unwrap()]);
                 cx.notify();
             });
             cx.run_until_parked();
@@ -1250,7 +1250,7 @@ mod tests {
         editor.update(cx, |e, _| {
             assert_eq!(e.doc.version(), 0);
             assert_eq!(e.link_preview.fragments.len(), 1);
-            let key = (aero_core::VaultPath::new("c.md").unwrap(), "Present".into());
+            let key = (aero_core::WorkspacePath::new("c.md").unwrap(), "Present".into());
             assert!(e.link_preview.fragments[&key].exists);
             assert_eq!(e.link_preview.fragment_reads.load(Ordering::SeqCst), 2);
         });
@@ -1279,10 +1279,10 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "body\n").unwrap();
-        let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-        let path = aero_core::VaultPath::new("a.md").unwrap();
-        let (doc, stamp) = vault.read(&path).unwrap();
-        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+        let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+        let path = aero_core::WorkspacePath::new("a.md").unwrap();
+        let (doc, stamp) = workspace.read(&path).unwrap();
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
         let bounds = Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(45.)));
         let url = aero_core::links::encode_note_url("", None).into();
         cx.update(|window, cx| editor.update(cx, |e, cx| e.hover_link(&url, true, bounds, window, cx)));
@@ -1319,18 +1319,18 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("b.md"), "# 存在\n\n正文\n").unwrap();
-        let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
+        let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
         let dashed = |cx: &mut TestAppContext, source: &str| {
             std::fs::write(dir.path().join("a.md"), source).unwrap();
-            let path = aero_core::VaultPath::new("a.md").unwrap();
-            let (doc, stamp) = vault.read(&path).unwrap();
+            let path = aero_core::WorkspacePath::new("a.md").unwrap();
+            let (doc, stamp) = workspace.read(&path).unwrap();
             let (editor, visual) =
-                cx.add_window_view(|_, cx| Editor::new(vault.clone(), path, doc, stamp, cx));
+                cx.add_window_view(|_, cx| Editor::new(workspace.clone(), path, doc, stamp, cx));
             visual.update(|_, cx| {
                 editor.update(cx, |e, cx| {
                     e.link_preview.resolver = Some(aero_core::links::Resolver::from_notes([
-                        aero_core::VaultPath::new("a.md").unwrap(),
-                        aero_core::VaultPath::new("b.md").unwrap(),
+                        aero_core::WorkspacePath::new("a.md").unwrap(),
+                        aero_core::WorkspacePath::new("b.md").unwrap(),
                     ]));
                     cx.notify();
                 })
@@ -1367,10 +1367,10 @@ mod tests {
             cx.update(gpui_kit::init);
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("a.md"), source).unwrap();
-            let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-            let path = aero_core::VaultPath::new("a.md").unwrap();
-            let (doc, stamp) = vault.read(&path).unwrap();
-            let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+            let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+            let path = aero_core::WorkspacePath::new("a.md").unwrap();
+            let (doc, stamp) = workspace.read(&path).unwrap();
+            let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
             visual.update(|_, cx| {
                 editor.update(cx, |e, cx| {
                     e.link_preview.resolver = Some(aero_core::links::Resolver::default());
@@ -1406,10 +1406,10 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "disk body\n").unwrap();
-        let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-        let path = aero_core::VaultPath::new("a.md").unwrap();
-        let (doc, stamp) = vault.read(&path).unwrap();
-        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+        let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+        let path = aero_core::WorkspacePath::new("a.md").unwrap();
+        let (doc, stamp) = workspace.read(&path).unwrap();
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
         let bounds = Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(45.)));
         let url = aero_core::links::encode_note_url("", None).into();
         cx.update(|window, cx| {
@@ -1447,10 +1447,10 @@ mod tests {
             cx.update(gpui_kit::init);
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("a.md"), "---\naliases: original\n---\n\nbody\n").unwrap();
-            let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-            let path = aero_core::VaultPath::new("a.md").unwrap();
-            let (doc, stamp) = vault.read(&path).unwrap();
-            let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+            let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+            let path = aero_core::WorkspacePath::new("a.md").unwrap();
+            let (doc, stamp) = workspace.read(&path).unwrap();
+            let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
             let bounds = Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(45.)));
             let url = aero_core::links::encode_note_url("", None).into();
             visual.update(|window, cx| editor.update(cx, |e, cx| {
@@ -1466,7 +1466,7 @@ mod tests {
                         assert!(matches!(resolver.resolve("replacement", None, ""), aero_core::links::Resolution::Resolved { .. }));
                     }
                     "rename" => {
-                        e.set_path(aero_core::VaultPath::new("new.md").unwrap(), cx);
+                        e.set_path(aero_core::WorkspacePath::new("new.md").unwrap(), cx);
                         let resolver = e.link_preview.resolver.as_ref().unwrap();
                         assert!(matches!(resolver.resolve("a", None, ""), aero_core::links::Resolution::Unresolved));
                         assert!(matches!(resolver.resolve("original", None, ""), aero_core::links::Resolution::Resolved { path, .. } if path.as_str() == "new.md"));
@@ -1494,10 +1494,10 @@ mod tests {
             cx.update(gpui_kit::init);
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("a.md"), "paragraph\n\n".repeat(80)).unwrap();
-            let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-            let path = aero_core::VaultPath::new("a.md").unwrap();
-            let (doc, stamp) = vault.read(&path).unwrap();
-            let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+            let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+            let path = aero_core::WorkspacePath::new("a.md").unwrap();
+            let (doc, stamp) = workspace.read(&path).unwrap();
+            let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
             visual.update(|window, cx| {
                 window.activate_window();
                 window.draw(cx).clear(cx);
@@ -1542,10 +1542,10 @@ mod tests {
         let original = dir.path().join("a.md");
         let parked = dir.path().join("parked");
         std::fs::write(&original, "---\naliases: local-name\n---\n\nbody\n").unwrap();
-        let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-        let path = aero_core::VaultPath::new("a.md").unwrap();
-        let (doc, stamp) = vault.read(&path).unwrap();
-        let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+        let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+        let path = aero_core::WorkspacePath::new("a.md").unwrap();
+        let (doc, stamp) = workspace.read(&path).unwrap();
+        let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
         visual.update(|_, cx| {
             editor.update(cx, |e, _| {
                 e.link_preview.resolver = Some(Resolver::new());
@@ -1576,7 +1576,7 @@ mod tests {
         visual.run_until_parked();
         visual.update(|_, cx| editor.update(cx, |e, cx| {
             assert!(e.is_deleted());
-            e.save_as(aero_core::VaultPath::new("recovered.md").unwrap(), cx).unwrap();
+            e.save_as(aero_core::WorkspacePath::new("recovered.md").unwrap(), cx).unwrap();
             let resolver = e.link_preview.resolver.as_ref().unwrap();
             assert!(matches!(resolver.resolve("a", None, ""), Resolution::Unresolved));
             assert!(matches!(resolver.resolve("local-name", None, ""), Resolution::Resolved { path, .. } if path.as_str() == "recovered.md"));
@@ -1603,10 +1603,10 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "## First\nold body\n\n## Second\nnew body\n").unwrap();
-        let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-        let path = aero_core::VaultPath::new("a.md").unwrap();
-        let (doc, stamp) = vault.read(&path).unwrap();
-        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+        let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+        let path = aero_core::WorkspacePath::new("a.md").unwrap();
+        let (doc, stamp) = workspace.read(&path).unwrap();
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
         let bounds = Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(45.)));
         let first = aero_core::links::encode_note_url("", Some("First")).into();
         let second = aero_core::links::encode_note_url("", Some("Second")).into();
@@ -1644,14 +1644,15 @@ mod tests {
             std::fs::write(dir.path().join(format!("{name}.md")), "---\naliases: shared\n---\n\nbody\n")
                 .unwrap();
         }
-        let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-        let path = aero_core::VaultPath::new("a.md").unwrap();
-        let (doc, stamp) = vault.read(&path).unwrap();
+        let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+        let path = aero_core::WorkspacePath::new("a.md").unwrap();
+        let (doc, stamp) = workspace.read(&path).unwrap();
         let mut resolver = Resolver::new();
-        for path in vault.notes().unwrap() {
+        for path in workspace.notes().unwrap() {
             resolver.insert(path, None, &["shared".into()]);
         }
-        let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(vault.clone(), path, doc, stamp, cx));
+        let (editor, visual) =
+            cx.add_window_view(|_, cx| Editor::new(workspace.clone(), path, doc, stamp, cx));
         visual.update(|_, cx| editor.update(cx, |e, _| e.link_preview.resolver = Some(resolver)));
         let bounds = Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(45.)));
         for (target, expected) in [("missing", "不存在"), ("shared", "完整路径消歧"), ("a", "body")]
@@ -1682,7 +1683,7 @@ mod tests {
                 assert!(editor.read(cx).link_preview.popup.as_ref().unwrap().body.contains(expected))
             });
         }
-        assert_eq!(vault.notes().unwrap().len(), 2);
+        assert_eq!(workspace.notes().unwrap().len(), 2);
     }
 
     #[gpui_kit::test]
@@ -1691,10 +1692,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "见 [[other]]\n").unwrap();
         std::fs::write(dir.path().join("other.md"), "> [!note] Hi\n> **inside**\n").unwrap();
-        let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-        let path = aero_core::VaultPath::new("a.md").unwrap();
-        let (doc, stamp) = vault.read(&path).unwrap();
-        let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+        let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+        let path = aero_core::WorkspacePath::new("a.md").unwrap();
+        let (doc, stamp) = workspace.read(&path).unwrap();
+        let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
         let bounds = Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(45.)));
         let url = aero_core::links::encode_note_url("other", None).into();
         visual.update(|window, cx| {
@@ -1726,10 +1727,10 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.md"), "body\n").unwrap();
-        let vault = Arc::new(aero_core::Vault::open(dir.path()).unwrap());
-        let path = aero_core::VaultPath::new("a.md").unwrap();
-        let (doc, stamp) = vault.read(&path).unwrap();
-        let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+        let workspace = Arc::new(aero_core::Workspace::open(dir.path()).unwrap());
+        let path = aero_core::WorkspacePath::new("a.md").unwrap();
+        let (doc, stamp) = workspace.read(&path).unwrap();
+        let (editor, visual) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
         let bounds = Bounds::from_corners(point(px(20.), px(20.)), point(px(100.), px(45.)));
         let url = aero_core::links::encode_note_url("", None).into();
         let held = Modifiers { platform: true, control: false, alt: false, shift: false, function: false };

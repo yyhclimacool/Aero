@@ -4,12 +4,12 @@
 use std::path::PathBuf;
 
 use crate::links::{self, Resolution, Resolver};
-use crate::{Document, FileStamp, Vault, VaultError, VaultPath};
+use crate::{Document, FileStamp, Workspace, WorkspaceError, WorkspacePath};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RenameError {
     #[error(transparent)]
-    Vault(#[from] VaultError),
+    Workspace(#[from] WorkspaceError),
     #[error("{0}")]
     Invalid(String),
     #[error("文件在准备重命名后发生变化，请重试：{0}")]
@@ -19,70 +19,82 @@ pub enum RenameError {
 }
 
 struct Change {
-    path: VaultPath,
+    path: WorkspacePath,
     before: Vec<u8>,
     after: Vec<u8>,
 }
 
 pub struct RenamePlan {
-    vault: Vault,
-    from: VaultPath,
-    to: VaultPath,
+    workspace: Workspace,
+    from: WorkspacePath,
+    to: WorkspacePath,
     directory: bool,
-    files: Vec<VaultPath>,
-    folders: Vec<VaultPath>,
-    observed: Vec<(VaultPath, FileStamp)>,
+    files: Vec<WorkspacePath>,
+    folders: Vec<WorkspacePath>,
+    observed: Vec<(WorkspacePath, FileStamp)>,
     changes: Vec<Change>,
     links_changed: usize,
     source_stamp: Option<FileStamp>,
 }
 
 pub struct RenameReport {
-    pub from: VaultPath,
-    pub to: VaultPath,
+    pub from: WorkspacePath,
+    pub to: WorkspacePath,
     pub directory: bool,
     /// 已修改链接文本的笔记（含重命名后的自身路径）。
-    pub updated: Vec<VaultPath>,
+    pub updated: Vec<WorkspacePath>,
     pub links_changed: usize,
 }
 
 impl RenamePlan {
-    pub fn prepare_title(vault: &Vault, path: VaultPath, title: String) -> Result<Self, RenameError> {
+    pub fn prepare_title(
+        workspace: &Workspace,
+        path: WorkspacePath,
+        title: String,
+    ) -> Result<Self, RenameError> {
         if title.trim().is_empty() || title.chars().any(char::is_control) {
             return Err(RenameError::Invalid("标题不能为空或包含控制字符".into()));
         }
-        Self::prepare_inner(vault, path.clone(), path, Some(title.trim()), false)
+        Self::prepare_inner(workspace, path.clone(), path, Some(title.trim()), false)
     }
 
-    pub fn prepare(vault: &Vault, from: VaultPath, to: VaultPath) -> Result<Self, RenameError> {
-        Self::prepare_inner(vault, from, to, None, false)
+    pub fn prepare(
+        workspace: &Workspace,
+        from: WorkspacePath,
+        to: WorkspacePath,
+    ) -> Result<Self, RenameError> {
+        Self::prepare_inner(workspace, from, to, None, false)
     }
 
     /// Attachment moves use the same validation, recovery copies and rollback
     /// as note moves. Link destinations are resolved against both catalogs.
-    pub fn prepare_attachment(vault: &Vault, from: VaultPath, to: VaultPath) -> Result<Self, RenameError> {
+    pub fn prepare_attachment(
+        workspace: &Workspace,
+        from: WorkspacePath,
+        to: WorkspacePath,
+    ) -> Result<Self, RenameError> {
         if crate::attachments::Kind::for_path(from.as_str()).is_none()
             || crate::attachments::Kind::for_path(from.as_str())
                 != crate::attachments::Kind::for_path(to.as_str())
         {
             return Err(RenameError::Invalid("请选择相同类型的附件路径".into()));
         }
-        Self::prepare_inner(vault, from, to, None, true)
+        Self::prepare_inner(workspace, from, to, None, true)
     }
 
     fn prepare_inner(
-        vault: &Vault,
-        from: VaultPath,
-        to: VaultPath,
+        workspace: &Workspace,
+        from: WorkspacePath,
+        to: WorkspacePath,
         new_title: Option<&str>,
         attachment: bool,
     ) -> Result<Self, RenameError> {
         if new_title.is_none() {
-            vault.validate_rename(&from, &to)?;
+            workspace.validate_rename(&from, &to)?;
         } else {
-            vault.validate_local_path(&from)?;
+            workspace.validate_local_path(&from)?;
         }
-        let directory = vault.fs_path(&from).is_dir();
+        let directory = workspace.fs_path(&from).is_dir();
         if (from == to && new_title.is_none())
             || (directory && new_title.is_some())
             || (!attachment && !directory && (!from.is_note() || !to.is_note()))
@@ -93,16 +105,16 @@ impl RenamePlan {
         {
             return Err(RenameError::Invalid("请选择不同的笔记路径或文件夹，不能移入隐藏或附件目录".into()));
         }
-        let paths = vault.notes()?;
+        let paths = workspace.notes()?;
         if !attachment && !directory && !paths.contains(&from) {
             return Err(RenameError::Invalid("被忽略的笔记不能参与全库链接更新".into()));
         }
-        let source_stamp = if attachment { Some(vault.read_bytes(&from)?.1) } else { None };
-        let files = file_catalog(vault)?;
+        let source_stamp = if attachment { Some(workspace.read_bytes(&from)?.1) } else { None };
+        let files = file_catalog(workspace)?;
         if attachment && !files.contains(&from) {
             return Err(RenameError::Invalid("被忽略的附件不能参与链接更新".into()));
         }
-        let folders = vault.folders()?;
+        let folders = workspace.folders()?;
         if directory && !folders.contains(&from) {
             return Err(RenameError::Invalid("被忽略的目录不能移动".into()));
         }
@@ -110,9 +122,9 @@ impl RenamePlan {
         let mut after = Resolver::new();
         let mut observed = Vec::with_capacity(paths.len());
         for path in paths {
-            let (bytes, stamp) = vault.read_bytes(&path)?;
-            let doc =
-                Document::from_bytes(&bytes).map_err(|_| VaultError::Utf8 { path: vault.fs_path(&path) })?;
+            let (bytes, stamp) = workspace.read_bytes(&path)?;
+            let doc = Document::from_bytes(&bytes)
+                .map_err(|_| WorkspaceError::Utf8 { path: workspace.fs_path(&path) })?;
             let title = doc.front_matter_title().map(|(_, title)| title);
             let aliases = doc.front_matter_aliases();
             before.insert(path.clone(), title.as_deref(), &aliases);
@@ -136,7 +148,7 @@ impl RenamePlan {
         let mut changes = Vec::new();
         let mut links_changed = 0;
         for (path, stamp) in &observed {
-            let (bytes, current) = vault.read_bytes(path)?;
+            let (bytes, current) = workspace.read_bytes(path)?;
             if current.hash != stamp.hash {
                 return Err(RenameError::Changed(path.to_string()));
             }
@@ -152,7 +164,7 @@ impl RenamePlan {
             }
         }
         Ok(Self {
-            vault: vault.clone(),
+            workspace: workspace.clone(),
             from,
             to,
             directory,
@@ -175,57 +187,59 @@ impl RenamePlan {
 
     fn validate(&self) -> Result<(), RenameError> {
         if self.from != self.to {
-            self.vault.validate_rename(&self.from, &self.to)?;
+            self.workspace.validate_rename(&self.from, &self.to)?;
         } else {
-            self.vault.validate_local_path(&self.from)?;
+            self.workspace.validate_local_path(&self.from)?;
         }
         if let Some(stamp) = self.source_stamp
-            && self.vault.read_bytes(&self.from)?.1.hash != stamp.hash
+            && self.workspace.read_bytes(&self.from)?.1.hash != stamp.hash
         {
             return Err(RenameError::Changed(self.from.to_string()));
         }
         let paths: Vec<_> = self.observed.iter().map(|(p, _)| p.clone()).collect();
-        self.vault.validate_local_path(&VaultPath::new(".aero")?)?;
-        if self.vault.notes()? != paths
-            || file_catalog(&self.vault)? != self.files
-            || self.vault.folders()? != self.folders
+        self.workspace.validate_local_path(&WorkspacePath::new(".aero")?)?;
+        if self.workspace.notes()? != paths
+            || file_catalog(&self.workspace)? != self.files
+            || self.workspace.folders()? != self.folders
         {
             return Err(RenameError::Changed("笔记或附件列表".into()));
         }
         // 名字或标题可能改变解析结果；未改写笔记也检查元数据。
         for (path, stamp) in &self.observed {
-            self.vault.validate_local_path(path)?;
-            if self.vault.read_bytes(path)?.1.hash != stamp.hash {
+            self.workspace.validate_local_path(path)?;
+            if self.workspace.read_bytes(path)?.1.hash != stamp.hash {
                 return Err(RenameError::Changed(path.to_string()));
             }
         }
         for change in &self.changes {
-            if self.vault.read_bytes(&change.path)?.0 != change.before {
+            if self.workspace.read_bytes(&change.path)?.0 != change.before {
                 return Err(RenameError::Changed(change.path.to_string()));
             }
         }
         Ok(())
     }
 
-    fn actual_path(&self, change: &Change) -> VaultPath {
+    fn actual_path(&self, change: &Change) -> WorkspacePath {
         relocated(&change.path, &self.from, &self.to, self.directory)
     }
 
     fn execute_with(
         self,
-        mut before_write: impl FnMut(&VaultPath) -> Result<(), RenameError>,
+        mut before_write: impl FnMut(&WorkspacePath) -> Result<(), RenameError>,
     ) -> Result<RenameReport, RenameError> {
         self.validate()?;
         // 所有原件先落盘：普通 I/O 错误可回滚，进程中止后也能按 manifest 手工恢复。
         let recovery = format!(".aero/rename-{}", ulid::Ulid::generate());
-        let recovery_path = self.vault.fs_path(&VaultPath::new(&recovery)?);
+        let recovery_path = self.workspace.fs_path(&WorkspacePath::new(&recovery)?);
         let mut directory = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
             directory.mode(0o700);
         }
-        directory.create(&recovery_path).map_err(|source| VaultError::Io { path: recovery_path, source })?;
+        directory
+            .create(&recovery_path)
+            .map_err(|source| WorkspaceError::Io { path: recovery_path, source })?;
         #[derive(serde::Serialize)]
         struct Manifest<'a> {
             from: &'a str,
@@ -239,21 +253,22 @@ impl RenamePlan {
         }
         let mut files = Vec::new();
         for (i, change) in self.changes.iter().enumerate() {
-            self.vault.create_bytes(&VaultPath::new(&format!("{recovery}/{i}.md"))?, &change.before)?;
+            self.workspace
+                .create_bytes(&WorkspacePath::new(&format!("{recovery}/{i}.md"))?, &change.before)?;
             files.push(RecoveryFile { original: change.path.as_str(), backup: format!("{i}.md") });
         }
         let manifest = toml::to_string(&Manifest { from: self.from.as_str(), to: self.to.as_str(), files })
             .map_err(|e| RenameError::Invalid(e.to_string()))?;
-        self.vault
-            .create_bytes(&VaultPath::new(&format!("{recovery}/manifest.toml"))?, manifest.as_bytes())?;
-        let recovery = self.vault.fs_path(&VaultPath::new(&recovery)?);
+        self.workspace
+            .create_bytes(&WorkspacePath::new(&format!("{recovery}/manifest.toml"))?, manifest.as_bytes())?;
+        let recovery = self.workspace.fs_path(&WorkspacePath::new(&recovery)?);
         // 备份期间仍可能被外部程序改动，再校验一次才开始修改。
         self.validate()?;
         let mut renamed = false;
         let mut written = Vec::new();
         let result = (|| {
             if self.from != self.to {
-                self.vault.rename(&self.from, &self.to)?;
+                self.workspace.rename(&self.from, &self.to)?;
                 renamed = true;
                 let mut expected: Vec<_> = self
                     .observed
@@ -267,9 +282,9 @@ impl RenamePlan {
                     .map(|path| relocated(path, &self.from, &self.to, self.directory))
                     .collect();
                 expected_files.sort();
-                if self.vault.notes()? != expected
-                    || file_catalog(&self.vault)? != expected_files
-                    || (self.directory && !self.vault.folders()?.contains(&self.to))
+                if self.workspace.notes()? != expected
+                    || file_catalog(&self.workspace)? != expected_files
+                    || (self.directory && !self.workspace.folders()?.contains(&self.to))
                 {
                     return Err(RenameError::Invalid(
                         "目标目录的忽略规则改变了笔记可见性，已停止移动".into(),
@@ -282,41 +297,41 @@ impl RenamePlan {
                 }
                 let path = self.actual_path(change);
                 before_write(&path)?;
-                self.vault.validate_local_path(&path)?;
-                if self.vault.read_bytes(&path)?.0 != change.before {
+                self.workspace.validate_local_path(&path)?;
+                if self.workspace.read_bytes(&path)?.0 != change.before {
                     return Err(RenameError::Changed(path.to_string()));
                 }
                 // 即使写后 stat 失败，文件也可能已经发布；回滚要涵盖本次尝试。
                 written.push(i);
-                self.vault.write_bytes(&path, &change.after)?;
+                self.workspace.write_bytes(&path, &change.after)?;
             }
             Ok::<_, RenameError>(())
         })();
         if let Err(error) = result {
             let mut failures = Vec::new();
-            if self.from != self.to && !renamed && self.vault.exists(&self.to) {
+            if self.from != self.to && !renamed && self.workspace.exists(&self.to) {
                 failures.push("新路径仍然存在，请检查新旧笔记及附件目录".into());
             }
             for &i in written.iter().rev() {
                 let change = &self.changes[i];
                 let path = self.actual_path(change);
                 let restored = (|| {
-                    self.vault.validate_local_path(&path)?;
-                    let (bytes, _) = self.vault.read_bytes(&path)?;
+                    self.workspace.validate_local_path(&path)?;
+                    let (bytes, _) = self.workspace.read_bytes(&path)?;
                     if bytes == change.before {
                         return Ok(());
                     }
                     if bytes != change.after {
                         return Err(RenameError::Changed(path.to_string()));
                     }
-                    self.vault.write_bytes(&path, &change.before)?;
+                    self.workspace.write_bytes(&path, &change.before)?;
                     Ok::<_, RenameError>(())
                 })();
                 if let Err(e) = restored {
                     failures.push(e.to_string());
                 }
             }
-            if renamed && let Err(e) = self.vault.rename(&self.to, &self.from) {
+            if renamed && let Err(e) = self.workspace.rename(&self.to, &self.from) {
                 failures.push(e.to_string());
             }
             return Err(RenameError::Commit {
@@ -342,14 +357,14 @@ impl RenamePlan {
     }
 }
 
-fn resolves_to(resolver: &Resolver, target: &str, dir: &str, path: &VaultPath) -> bool {
+fn resolves_to(resolver: &Resolver, target: &str, dir: &str, path: &WorkspacePath) -> bool {
     matches!(resolver.resolve(target, None, dir), Resolution::Resolved { path: p, .. } if &p == path)
 }
 
 fn replacement(
     target: &str,
     dir: &str,
-    to: &VaultPath,
+    to: &WorkspacePath,
     after: &Resolver,
     embed: bool,
 ) -> Result<String, RenameError> {
@@ -400,7 +415,12 @@ fn retitled(bytes: &[u8], title: &str) -> Result<Vec<u8>, RenameError> {
     Ok(result)
 }
 
-fn relocated(path: &VaultPath, from: &VaultPath, to: &VaultPath, directory: bool) -> VaultPath {
+fn relocated(
+    path: &WorkspacePath,
+    from: &WorkspacePath,
+    to: &WorkspacePath,
+    directory: bool,
+) -> WorkspacePath {
     if path == from {
         return to.clone();
     }
@@ -409,15 +429,15 @@ fn relocated(path: &VaultPath, from: &VaultPath, to: &VaultPath, directory: bool
     if let Some((old, new)) = roots
         && let Some(rest) = path.as_str().strip_prefix(&format!("{old}/"))
     {
-        return VaultPath::new(&format!("{new}/{rest}")).expect("mapped vault path");
+        return WorkspacePath::new(&format!("{new}/{rest}")).expect("mapped workspace path");
     }
     path.clone()
 }
 
-pub(crate) fn file_catalog(vault: &Vault) -> Result<Vec<VaultPath>, RenameError> {
-    let mut walk = ignore::WalkBuilder::new(vault.root());
+pub(crate) fn file_catalog(workspace: &Workspace) -> Result<Vec<WorkspacePath>, RenameError> {
+    let mut walk = ignore::WalkBuilder::new(workspace.root());
     walk.hidden(true).git_ignore(true).require_git(false).follow_links(false);
-    let ignore = vault.root().join(".aero/ignore");
+    let ignore = workspace.root().join(".aero/ignore");
     if ignore.is_file()
         && let Some(error) = walk.add_ignore(ignore)
     {
@@ -427,7 +447,7 @@ pub(crate) fn file_catalog(vault: &Vault) -> Result<Vec<VaultPath>, RenameError>
     for entry in walk.build() {
         let entry = entry.map_err(|e| RenameError::Invalid(e.to_string()))?;
         if entry.file_type().is_some_and(|t| t.is_file()) {
-            files.push(VaultPath::from_fs(vault.root(), entry.path())?);
+            files.push(WorkspacePath::from_fs(workspace.root(), entry.path())?);
         }
     }
     files.sort();
@@ -435,20 +455,20 @@ pub(crate) fn file_catalog(vault: &Vault) -> Result<Vec<VaultPath>, RenameError>
 }
 
 struct RewriteContext<'a> {
-    from: &'a VaultPath,
-    to: &'a VaultPath,
+    from: &'a WorkspacePath,
+    to: &'a WorkspacePath,
     directory: bool,
     new_title: Option<&'a str>,
     before: &'a Resolver,
     after: &'a Resolver,
-    files: &'a [VaultPath],
-    after_files: &'a [VaultPath],
+    files: &'a [WorkspacePath],
+    after_files: &'a [WorkspacePath],
     attachments: crate::attachments::Catalog,
     after_attachments: crate::attachments::Catalog,
 }
 
 impl RewriteContext<'_> {
-    fn rewrite(&self, bytes: &[u8], source: &VaultPath) -> Result<(Vec<u8>, usize), RenameError> {
+    fn rewrite(&self, bytes: &[u8], source: &WorkspacePath) -> Result<(Vec<u8>, usize), RenameError> {
         let bom = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
         let text = std::str::from_utf8(&bytes[bom..])
             .map_err(|_| RenameError::Invalid(format!("{source}: 非 UTF-8")))?;
@@ -593,10 +613,10 @@ fn relative_path(directory: &str, target: &str) -> String {
         .join("/")
 }
 
-fn resolve_note_path(target: &str, directory: &str, files: &[VaultPath]) -> Option<VaultPath> {
+fn resolve_note_path(target: &str, directory: &str, files: &[WorkspacePath]) -> Option<WorkspacePath> {
     for dir in [directory, ""] {
         for candidate in [target.to_owned(), format!("{target}.md")] {
-            if let Some(path) = resolve_file(&candidate, dir, files).filter(VaultPath::is_note) {
+            if let Some(path) = resolve_file(&candidate, dir, files).filter(WorkspacePath::is_note) {
                 return Some(path);
             }
         }
@@ -604,7 +624,7 @@ fn resolve_note_path(target: &str, directory: &str, files: &[VaultPath]) -> Opti
     None
 }
 
-pub(crate) fn resolve_file(target: &str, directory: &str, files: &[VaultPath]) -> Option<VaultPath> {
+pub(crate) fn resolve_file(target: &str, directory: &str, files: &[WorkspacePath]) -> Option<WorkspacePath> {
     let mut parts: Vec<&str> = if target.starts_with('/') {
         Vec::new()
     } else {
@@ -658,30 +678,30 @@ pub(crate) fn encode_path(path: &str) -> String {
 mod tests {
     use super::*;
 
-    fn path(s: &str) -> VaultPath {
-        VaultPath::new(s).unwrap()
+    fn path(s: &str) -> WorkspacePath {
+        WorkspacePath::new(s).unwrap()
     }
 
-    fn setup(files: &[(&str, &str)]) -> (tempfile::TempDir, Vault) {
+    fn setup(files: &[(&str, &str)]) -> (tempfile::TempDir, Workspace) {
         let dir = tempfile::tempdir().unwrap();
         for (name, body) in files {
             let p = dir.path().join(name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, body).unwrap();
         }
-        let vault = Vault::open(dir.path()).unwrap();
-        (dir, vault)
+        let workspace = Workspace::open(dir.path()).unwrap();
+        (dir, workspace)
     }
 
     #[test]
     fn move_refuses_ignored_destination_and_stale_directory_contents() {
-        let (dir, vault) = setup(&[("group/a.md", "body\n"), (".gitignore", "ignored/\n")]);
+        let (dir, workspace) = setup(&[("group/a.md", "body\n"), (".gitignore", "ignored/\n")]);
         std::fs::create_dir(dir.path().join("ignored")).unwrap();
-        let result =
-            RenamePlan::prepare(&vault, path("group"), path("ignored/group")).and_then(RenamePlan::execute);
+        let result = RenamePlan::prepare(&workspace, path("group"), path("ignored/group"))
+            .and_then(RenamePlan::execute);
         assert!(result.is_err());
         assert!(dir.path().join("group/a.md").is_file());
-        let plan = RenamePlan::prepare(&vault, path("group"), path("new")).unwrap();
+        let plan = RenamePlan::prepare(&workspace, path("group"), path("new")).unwrap();
         std::fs::create_dir(dir.path().join("group/new-empty")).unwrap();
         assert!(plan.execute().is_err(), "changed directories must invalidate the plan");
     }
@@ -689,8 +709,8 @@ mod tests {
     #[test]
     fn rename_preserves_entity_encoded_fragment_and_query() {
         let source = "[a](old.md&#35;Heading) [b](old.md?x=1&amp;y=2#part)\n";
-        let (dir, vault) = setup(&[("old.md", "body\n"), ("source.md", source)]);
-        RenamePlan::prepare(&vault, path("old.md"), path("new.md")).unwrap().execute().unwrap();
+        let (dir, workspace) = setup(&[("old.md", "body\n"), ("source.md", source)]);
+        RenamePlan::prepare(&workspace, path("old.md"), path("new.md")).unwrap().execute().unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("source.md")).unwrap(),
             source.replace("old.md", "new.md")
@@ -701,24 +721,26 @@ mod tests {
     #[test]
     fn move_refuses_symlinked_recovery_directory_and_changed_link_source() {
         use std::os::unix::fs::symlink;
-        let (dir, vault) = setup(&[("a.md", "body\n"), ("b.md", "[[a]]\n")]);
+        let (dir, workspace) = setup(&[("a.md", "body\n"), ("b.md", "[[a]]\n")]);
         let outside = tempfile::tempdir().unwrap();
         std::fs::rename(dir.path().join(".aero"), dir.path().join("parked-config")).unwrap();
         symlink(outside.path(), dir.path().join(".aero")).unwrap();
         assert!(
-            RenamePlan::prepare(&vault, path("a.md"), path("new.md")).and_then(RenamePlan::execute).is_err()
+            RenamePlan::prepare(&workspace, path("a.md"), path("new.md"))
+                .and_then(RenamePlan::execute)
+                .is_err()
         );
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn move_preserves_absolute_parent_and_encoded_paths_and_only_counts_rewrites() {
-        let (dir, vault) = setup(&[
+        let (dir, workspace) = setup(&[
             ("group/a.md", "[root](/target.md#p) [outside](../target.md)\n"),
             ("group/b.md", "unchanged\n"),
             ("target.md", "[back](group/a.md?raw=1)\n"),
         ]);
-        let plan = RenamePlan::prepare(&vault, path("group"), path("moved")).unwrap();
+        let plan = RenamePlan::prepare(&workspace, path("group"), path("moved")).unwrap();
         assert_eq!(plan.other_files_changed(), 1, "unchanged moved files do not count as link rewrites");
         plan.execute().unwrap();
         assert_eq!(
@@ -729,13 +751,13 @@ mod tests {
 
     #[test]
     fn move_refuses_newly_ignored_attachment_paths() {
-        let (dir, vault) =
+        let (dir, workspace) =
             setup(&[("a.md", "![image](a.assets/x.png)\n"), (".gitignore", "dest/*.assets/\n")]);
         std::fs::create_dir(dir.path().join("dest")).unwrap();
         std::fs::create_dir(dir.path().join("a.assets")).unwrap();
         std::fs::write(dir.path().join("a.assets/x.png"), b"image").unwrap();
         assert!(
-            RenamePlan::prepare(&vault, path("a.md"), path("dest/a.md"))
+            RenamePlan::prepare(&workspace, path("a.md"), path("dest/a.md"))
                 .and_then(RenamePlan::execute)
                 .is_err()
         );
@@ -745,11 +767,11 @@ mod tests {
 
     #[test]
     fn move_empty_directory_cannot_disappear_into_ignored_tree() {
-        let (dir, vault) = setup(&[(".gitignore", "ignored/\n")]);
+        let (dir, workspace) = setup(&[(".gitignore", "ignored/\n")]);
         std::fs::create_dir(dir.path().join("empty")).unwrap();
         std::fs::create_dir(dir.path().join("ignored")).unwrap();
         assert!(
-            RenamePlan::prepare(&vault, path("empty"), path("ignored/empty"))
+            RenamePlan::prepare(&workspace, path("empty"), path("ignored/empty"))
                 .and_then(RenamePlan::execute)
                 .is_err()
         );
@@ -758,9 +780,13 @@ mod tests {
 
     #[test]
     fn retitle_does_not_turn_note_embeds_into_attachment_embeds() {
-        let (dir, vault) = setup(&[("note.md", "---\ntitle: Old\n---\nbody\n"), ("source.md", "![[Old]]\n")]);
+        let (dir, workspace) =
+            setup(&[("note.md", "---\ntitle: Old\n---\nbody\n"), ("source.md", "![[Old]]\n")]);
         std::fs::write(dir.path().join("Photo.png"), b"image").unwrap();
-        RenamePlan::prepare_title(&vault, path("note.md"), "Photo.png".into()).unwrap().execute().unwrap();
+        RenamePlan::prepare_title(&workspace, path("note.md"), "Photo.png".into())
+            .unwrap()
+            .execute()
+            .unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("source.md")).unwrap(), "![[note]]\n");
     }
 
@@ -768,8 +794,11 @@ mod tests {
     fn retitle_updates_only_lost_title_targets_and_preserves_yaml_bytes() {
         let original = "\u{feff}---\r\ntitle: 'Old title' # keep\r\naliases: [Stable]\ncustom: untouched\r\n---\r\n\r\nbody\n";
         let source = "[[Old title#Heading|label]] ![[Old title#^id]] [[Stable]] [[note]] [md](note.md)\n";
-        let (dir, vault) = setup(&[("note.md", original), ("source.md", source)]);
-        RenamePlan::prepare_title(&vault, path("note.md"), "New title".into()).unwrap().execute().unwrap();
+        let (dir, workspace) = setup(&[("note.md", original), ("source.md", source)]);
+        RenamePlan::prepare_title(&workspace, path("note.md"), "New title".into())
+            .unwrap()
+            .execute()
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
             original.replace("'Old title'", "\"New title\"")
@@ -783,12 +812,12 @@ mod tests {
 
     #[test]
     fn retitle_collision_uses_safe_path_and_rolls_back_title_on_failure() {
-        let (dir, vault) = setup(&[
+        let (dir, workspace) = setup(&[
             ("note.md", "---\ntitle: Old title\n---\nbody\n"),
             ("other.md", "---\ntitle: New title\n---\n"),
             ("source.md", "[[Old title]]\n"),
         ]);
-        let plan = RenamePlan::prepare_title(&vault, path("note.md"), "New title".into()).unwrap();
+        let plan = RenamePlan::prepare_title(&workspace, path("note.md"), "New title".into()).unwrap();
         let result = plan.execute_with(|p| {
             if p.as_str() == "source.md" {
                 Err(RenameError::Invalid("simulated failure".into()))
@@ -801,14 +830,17 @@ mod tests {
             std::fs::read_to_string(dir.path().join("note.md")).unwrap(),
             "---\ntitle: Old title\n---\nbody\n"
         );
-        RenamePlan::prepare_title(&vault, path("note.md"), "New title".into()).unwrap().execute().unwrap();
+        RenamePlan::prepare_title(&workspace, path("note.md"), "New title".into())
+            .unwrap()
+            .execute()
+            .unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("source.md")).unwrap(), "[[note]]\n");
     }
 
     #[test]
     fn move_note_rebases_incoming_outgoing_and_attachment_paths() {
         let original = "\u{feff}[[peer]] [peer](peer.md#part) ![image](A.assets/x%20y.png)\r\n![[A.assets/x y.png|240]]\n";
-        let (dir, vault) = setup(&[
+        let (dir, workspace) = setup(&[
             ("old/A.md", original),
             ("old/peer.md", "old peer\n"),
             ("dest/peer.md", "different peer\n"),
@@ -819,7 +851,7 @@ mod tests {
         ]);
         std::fs::create_dir(dir.path().join("old/A.assets")).unwrap();
         std::fs::write(dir.path().join("old/A.assets/x y.png"), b"image").unwrap();
-        RenamePlan::prepare(&vault, path("old/A.md"), path("dest/B.md")).unwrap().execute().unwrap();
+        RenamePlan::prepare(&workspace, path("old/A.md"), path("dest/B.md")).unwrap().execute().unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("dest/B.md")).unwrap(),
             "\u{feff}[[old/peer]] [peer](../old/peer.md#part) ![image](B.assets/x%20y.png)\r\n![[B.assets/x y.png|240]]\n"
@@ -834,7 +866,7 @@ mod tests {
 
     #[test]
     fn move_directory_preserves_internal_paths_and_rebases_external_paths() {
-        let (dir, vault) = setup(&[
+        let (dir, workspace) = setup(&[
             ("group/a.md", "[b](b.md) [outside](../outside.md) [[group/b]]\n"),
             ("group/b.md", "body\n"),
             ("outside.md", "[a](group/a.md) [[group/b]]\n"),
@@ -842,7 +874,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("dest")).unwrap();
         std::fs::create_dir_all(dir.path().join("group/empty")).unwrap();
         std::fs::write(dir.path().join("group/blob.bin"), b"unchanged").unwrap();
-        RenamePlan::prepare(&vault, path("group"), path("dest/moved")).unwrap().execute().unwrap();
+        RenamePlan::prepare(&workspace, path("group"), path("dest/moved")).unwrap().execute().unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("dest/moved/a.md")).unwrap(),
             "[b](b.md) [outside](../../outside.md) [[dest/moved/b]]\n"
@@ -859,10 +891,10 @@ mod tests {
     #[test]
     fn rename_markdown_links_preserve_labels_titles_and_unrelated_bytes() {
         let source = "\u{feff}[中文](old.md#标题 \"留着\") ![图片](old.assets/photo.png)\r\n[ref][n]\n\n[n]: <old.md#part> 'title'\r\n\n`[no](old.md)` [remote](https://example.com/old.md) [missing](missing.md)\n";
-        let (dir, vault) = setup(&[("old.md", "body\n"), ("source.md", source)]);
+        let (dir, workspace) = setup(&[("old.md", "body\n"), ("source.md", source)]);
         std::fs::create_dir(dir.path().join("old.assets")).unwrap();
         std::fs::write(dir.path().join("old.assets/photo.png"), b"photo").unwrap();
-        RenamePlan::prepare(&vault, path("old.md"), path("new.md")).unwrap().execute().unwrap();
+        RenamePlan::prepare(&workspace, path("old.md"), path("new.md")).unwrap().execute().unwrap();
         let expected = source
             .replace("(old.md#", "(new.md#")
             .replace("(old.assets/", "(new.assets/")
@@ -872,9 +904,9 @@ mod tests {
 
     #[test]
     fn directory_move_rolls_back_all_rewrites_and_preserves_external_changes() {
-        let (dir, vault) =
+        let (dir, workspace) =
             setup(&[("group/a.md", "[b](../b.md)\n"), ("b.md", "[[group/a]]\n"), ("c.md", "[[group/a]]\n")]);
-        let plan = RenamePlan::prepare(&vault, path("group"), path("moved")).unwrap();
+        let plan = RenamePlan::prepare(&workspace, path("group"), path("moved")).unwrap();
         let result = plan.execute_with(|p| {
             if p.as_str() == "c.md" {
                 std::fs::write(dir.path().join("b.md"), "external\n").unwrap();
@@ -891,7 +923,7 @@ mod tests {
     #[test]
     fn rename_rewrites_only_resolved_targets_and_preserves_original_bytes() {
         let source = "\u{feff}---\r\ncustom: '留着'\r\n---\r\n\r\n中文 [[ old #标题 | 别名 ]]、[[old.md#^块]]\r\n\n| 列 |\r\n| --- |\r\n| [[old\\|表格别名]] |\r\n\r\n![[old#标题]]\n`[[old]]` \\[[old]] [[missing]] [[#标题]]\n\n```\n[[old]]\n```\n\n$$\n[[old]]\n$$\n";
-        let (dir, vault) = setup(&[
+        let (dir, workspace) = setup(&[
             ("notes/old.md", "# 内容\n\n自己 [[old]]\n"),
             ("notes/source.md", source),
             ("else/source.md", "[[notes/old]] [[notes/old.md|alias]]\n"),
@@ -902,7 +934,7 @@ mod tests {
         ]);
         std::fs::create_dir(dir.path().join("notes/old.assets")).unwrap();
         std::fs::write(dir.path().join("notes/old.assets/image.png"), b"image").unwrap();
-        let plan = RenamePlan::prepare(&vault, path("notes/old.md"), path("notes/new.md")).unwrap();
+        let plan = RenamePlan::prepare(&workspace, path("notes/old.md"), path("notes/new.md")).unwrap();
         assert_eq!(plan.other_files_changed(), 2);
         let report = plan.execute().unwrap();
         assert_eq!(report.updated.len(), 3);
@@ -926,7 +958,7 @@ mod tests {
             std::fs::read_to_string(dir.path().join("notes/new.md")).unwrap(),
             "# 内容\n\n自己 [[new]]\n"
         );
-        assert!(!vault.exists(&path("notes/old.md")));
+        assert!(!workspace.exists(&path("notes/old.md")));
         assert_eq!(std::fs::read(dir.path().join("notes/new.assets/image.png")).unwrap(), b"image");
         assert!(!dir.path().join("notes/old.assets").exists());
     }
@@ -939,16 +971,16 @@ mod tests {
             );
             let original = format!("photo.{extension}.md");
             let renamed = format!("new.{extension}.md");
-            let (dir, vault) = setup(&[(original.as_str(), "# 标题\n"), ("source.md", &source)]);
+            let (dir, workspace) = setup(&[(original.as_str(), "# 标题\n"), ("source.md", &source)]);
             std::fs::write(dir.path().join(format!("photo.{extension}")), b"attachment").unwrap();
             let report =
-                RenamePlan::prepare(&vault, path(&original), path("old.md")).unwrap().execute().unwrap();
+                RenamePlan::prepare(&workspace, path(&original), path("old.md")).unwrap().execute().unwrap();
             assert_eq!(report.links_changed, 2);
             assert_eq!(
                 std::fs::read_to_string(dir.path().join("source.md")).unwrap(),
                 format!("![[photo.{extension}|400]] ![[old.md#标题]] [[old]] ![[old#标题]]\n")
             );
-            RenamePlan::prepare(&vault, path("old.md"), path(&renamed)).unwrap().execute().unwrap();
+            RenamePlan::prepare(&workspace, path("old.md"), path(&renamed)).unwrap().execute().unwrap();
             assert_eq!(
                 std::fs::read_to_string(dir.path().join("source.md")).unwrap(),
                 format!(
@@ -963,8 +995,9 @@ mod tests {
     fn rename_preserves_front_matter_aliases_and_ignores_body_title() {
         let original = "\u{feff}---\r\naliases: [old, '雪 山']\r\ncustom: untouched\r\n---\r\n\r\nbody\r\n";
         let source = "\u{feff}[[old]] [[雪 山]] [[old.md]]\r\n";
-        let (dir, vault) = setup(&[("old.md", original), ("source.md", source)]);
-        let report = RenamePlan::prepare(&vault, path("old.md"), path("new.md")).unwrap().execute().unwrap();
+        let (dir, workspace) = setup(&[("old.md", original), ("source.md", source)]);
+        let report =
+            RenamePlan::prepare(&workspace, path("old.md"), path("new.md")).unwrap().execute().unwrap();
         assert_eq!(report.links_changed, 1);
         assert_eq!(
             std::fs::read(dir.path().join("source.md")).unwrap(),
@@ -972,19 +1005,22 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.path().join("new.md")).unwrap(), original.as_bytes());
 
-        let (dir, vault) = setup(&[("old.md", "body\n\ntitle: old\n"), ("source.md", "[[old]]\n")]);
-        RenamePlan::prepare(&vault, path("old.md"), path("new.md")).unwrap().execute().unwrap();
+        let (dir, workspace) = setup(&[("old.md", "body\n\ntitle: old\n"), ("source.md", "[[old]]\n")]);
+        RenamePlan::prepare(&workspace, path("old.md"), path("new.md")).unwrap().execute().unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("source.md")).unwrap(), "[[new]]\n");
     }
 
     #[test]
     fn rename_preserves_title_links_and_qualifies_new_name_collisions() {
-        let (dir, vault) = setup(&[
+        let (dir, workspace) = setup(&[
             ("notes/old.md", "---\ntitle: 稳定标题\n---\n正文\n"),
             ("else/new.md", "另一个新名字\n"),
             ("else/source.md", "[[old]] [[稳定标题]]\n"),
         ]);
-        RenamePlan::prepare(&vault, path("notes/old.md"), path("notes/new.md")).unwrap().execute().unwrap();
+        RenamePlan::prepare(&workspace, path("notes/old.md"), path("notes/new.md"))
+            .unwrap()
+            .execute()
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("else/source.md")).unwrap(),
             "[[notes/new]] [[稳定标题]]\n"
@@ -993,10 +1029,10 @@ mod tests {
 
     #[test]
     fn rename_escapes_new_target_and_rejects_unrepresentable_names() {
-        let (dir, vault) = setup(&[("old.md", "正文\n"), ("source.md", "[[old#标题|别名]]\n")]);
-        assert!(RenamePlan::prepare(&vault, path("old.md"), path("a|b.md")).is_err());
-        assert!(vault.exists(&path("old.md")));
-        RenamePlan::prepare(&vault, path("old.md"), path("新#名字.md")).unwrap().execute().unwrap();
+        let (dir, workspace) = setup(&[("old.md", "正文\n"), ("source.md", "[[old#标题|别名]]\n")]);
+        assert!(RenamePlan::prepare(&workspace, path("old.md"), path("a|b.md")).is_err());
+        assert!(workspace.exists(&path("old.md")));
+        RenamePlan::prepare(&workspace, path("old.md"), path("新#名字.md")).unwrap().execute().unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("source.md")).unwrap(),
             "[[新\\#名字#标题|别名]]\n"
@@ -1005,20 +1041,20 @@ mod tests {
 
     #[test]
     fn rename_aborts_on_stale_sources_namespace_and_destination() {
-        let (dir, vault) = setup(&[("old.md", "正文\n"), ("source.md", "[[old]]\n")]);
-        let plan = RenamePlan::prepare(&vault, path("old.md"), path("new.md")).unwrap();
+        let (dir, workspace) = setup(&[("old.md", "正文\n"), ("source.md", "[[old]]\n")]);
+        let plan = RenamePlan::prepare(&workspace, path("old.md"), path("new.md")).unwrap();
         let stamp = std::fs::metadata(dir.path().join("source.md")).unwrap().modified().unwrap();
         std::fs::write(dir.path().join("source.md"), "[[外]]\n").unwrap(); // 同字节长度
         std::fs::File::open(dir.path().join("source.md")).unwrap().set_modified(stamp).unwrap();
         assert!(matches!(plan.execute(), Err(RenameError::Changed(_))));
-        assert!(vault.exists(&path("old.md")));
-        assert!(!vault.exists(&path("new.md")));
+        assert!(workspace.exists(&path("old.md")));
+        assert!(!workspace.exists(&path("new.md")));
         assert_eq!(std::fs::read_to_string(dir.path().join("source.md")).unwrap(), "[[外]]\n");
 
-        let plan = RenamePlan::prepare(&vault, path("old.md"), path("new.md")).unwrap();
+        let plan = RenamePlan::prepare(&workspace, path("old.md"), path("new.md")).unwrap();
         std::fs::write(dir.path().join("added.md"), "新文件\n").unwrap();
         assert!(matches!(plan.execute(), Err(RenameError::Changed(_))));
-        let plan = RenamePlan::prepare(&vault, path("old.md"), path("new.md")).unwrap();
+        let plan = RenamePlan::prepare(&workspace, path("old.md"), path("new.md")).unwrap();
         std::fs::write(dir.path().join("new.md"), "不能覆盖\n").unwrap();
         assert!(plan.execute().is_err());
         assert_eq!(std::fs::read_to_string(dir.path().join("new.md")).unwrap(), "不能覆盖\n");
@@ -1026,10 +1062,10 @@ mod tests {
 
     #[test]
     fn rename_write_failure_rolls_back_note_assets_and_already_written_links() {
-        let (dir, vault) = setup(&[("a.md", "[[a]]\n"), ("b.md", "[[a|B]]\n"), ("c.md", "[[a#C]]\n")]);
+        let (dir, workspace) = setup(&[("a.md", "[[a]]\n"), ("b.md", "[[a|B]]\n"), ("c.md", "[[a#C]]\n")]);
         std::fs::create_dir(dir.path().join("a.assets")).unwrap();
         std::fs::write(dir.path().join("a.assets/item"), b"asset").unwrap();
-        let plan = RenamePlan::prepare(&vault, path("a.md"), path("z.md")).unwrap();
+        let plan = RenamePlan::prepare(&workspace, path("a.md"), path("z.md")).unwrap();
         let result = plan.execute_with(|p| {
             if p.as_str() == "c.md" {
                 return Err(RenameError::Invalid("模拟写盘失败".into()));
@@ -1043,14 +1079,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), "[[a]]\n");
         assert_eq!(std::fs::read_to_string(dir.path().join("b.md")).unwrap(), "[[a|B]]\n");
         assert_eq!(std::fs::read_to_string(dir.path().join("c.md")).unwrap(), "[[a#C]]\n");
-        assert!(!vault.exists(&path("z.md")));
+        assert!(!workspace.exists(&path("z.md")));
         assert_eq!(std::fs::read(dir.path().join("a.assets/item")).unwrap(), b"asset");
     }
 
     #[test]
     fn rename_rollback_never_overwrites_new_external_content() {
-        let (dir, vault) = setup(&[("a.md", "正文\n"), ("b.md", "[[a]]\n"), ("c.md", "[[a]]\n")]);
-        let plan = RenamePlan::prepare(&vault, path("a.md"), path("z.md")).unwrap();
+        let (dir, workspace) = setup(&[("a.md", "正文\n"), ("b.md", "[[a]]\n"), ("c.md", "[[a]]\n")]);
+        let plan = RenamePlan::prepare(&workspace, path("a.md"), path("z.md")).unwrap();
         let result = plan.execute_with(|p| {
             if p.as_str() == "c.md" {
                 std::fs::write(dir.path().join("b.md"), "外部写入，不可覆盖\n").unwrap();
@@ -1062,28 +1098,28 @@ mod tests {
         assert!(rollback.contains("b.md"));
         assert_eq!(std::fs::read_to_string(dir.path().join("b.md")).unwrap(), "外部写入，不可覆盖\n");
         assert_eq!(std::fs::read(recovery.join("1.md")).unwrap(), b"[[a]]\n");
-        assert!(vault.exists(&path("a.md")));
+        assert!(workspace.exists(&path("a.md")));
     }
 
     #[test]
     fn rename_refuses_attachment_collision_before_moving_the_note() {
-        let (dir, vault) = setup(&[("a.md", "正文\n")]);
+        let (dir, workspace) = setup(&[("a.md", "正文\n")]);
         std::fs::create_dir(dir.path().join("a.assets")).unwrap();
         std::fs::create_dir(dir.path().join("b.assets")).unwrap();
-        assert!(vault.rename(&path("a.md"), &path("b.md")).is_err());
-        assert!(vault.exists(&path("a.md")));
-        assert!(!vault.exists(&path("b.md")));
+        assert!(workspace.rename(&path("a.md"), &path("b.md")).is_err());
+        assert!(workspace.exists(&path("a.md")));
+        assert!(!workspace.exists(&path("b.md")));
         assert!(dir.path().join("a.assets").exists());
     }
 
     #[test]
     fn attachment_rename_preserves_binary_and_rewrites_both_link_forms() {
         let original = "![[old.png]] [image](a.assets/old.png#part)\n";
-        let (dir, vault) = setup(&[("a.md", original)]);
+        let (dir, workspace) = setup(&[("a.md", original)]);
         std::fs::create_dir(dir.path().join("a.assets")).unwrap();
         std::fs::write(dir.path().join("a.assets/old.png"), [0, 255, 128, 9]).unwrap();
         let report =
-            RenamePlan::prepare_attachment(&vault, path("a.assets/old.png"), path("a.assets/new.png"))
+            RenamePlan::prepare_attachment(&workspace, path("a.assets/old.png"), path("a.assets/new.png"))
                 .unwrap()
                 .execute()
                 .unwrap();
@@ -1093,18 +1129,18 @@ mod tests {
             std::fs::read_to_string(dir.path().join("a.md")).unwrap(),
             original.replace("old.png", "new.png")
         );
-        assert!(!vault.exists(&path("a.assets/old.png")));
+        assert!(!workspace.exists(&path("a.assets/old.png")));
     }
 
     #[test]
     fn attachment_rename_rejects_changed_source_and_rolls_back_write_failure() {
-        let (dir, vault) = setup(&[("a.md", "![[old.png]]\n"), ("b.md", "[image](old.png)\n")]);
+        let (dir, workspace) = setup(&[("a.md", "![[old.png]]\n"), ("b.md", "[image](old.png)\n")]);
         std::fs::write(dir.path().join("old.png"), b"original").unwrap();
-        let plan = RenamePlan::prepare_attachment(&vault, path("old.png"), path("new.png")).unwrap();
+        let plan = RenamePlan::prepare_attachment(&workspace, path("old.png"), path("new.png")).unwrap();
         std::fs::write(dir.path().join("old.png"), b"external change").unwrap();
         assert!(matches!(plan.execute(), Err(RenameError::Changed(_))));
-        assert!(!vault.exists(&path("new.png")));
-        let plan = RenamePlan::prepare_attachment(&vault, path("old.png"), path("new.png")).unwrap();
+        assert!(!workspace.exists(&path("new.png")));
+        let plan = RenamePlan::prepare_attachment(&workspace, path("old.png"), path("new.png")).unwrap();
         let result = plan.execute_with(|path| {
             if path.as_str() == "b.md" {
                 Err(RenameError::Invalid("injected failure".into()))
@@ -1113,8 +1149,8 @@ mod tests {
             }
         });
         assert!(matches!(result, Err(RenameError::Commit { .. })));
-        assert!(vault.exists(&path("old.png")));
-        assert!(!vault.exists(&path("new.png")));
+        assert!(workspace.exists(&path("old.png")));
+        assert!(!workspace.exists(&path("new.png")));
         assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), "![[old.png]]\n");
     }
 }

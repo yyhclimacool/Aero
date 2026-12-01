@@ -1,7 +1,7 @@
-//! 增量索引器（方案 10.1）：vault 文件 → 解析 → 块 → 全文索引；元数据进 SQLite。
+//! 增量索引器（方案 10.1）：workspace 文件 → 解析 → 块 → 全文索引；元数据进 SQLite。
 //!
 //! 保存路径按 ADR 0003：`upsert(新块)` + `delete(旧有而新无的 pk)`，旧块数来自 SQLite，不查引擎。
-//! 全部方法同步、阻塞，调用方放到后台线程；一次 `sync_all` 大 vault 可能要几秒，通过回调报进度。
+//! 全部方法同步、阻塞，调用方放到后台线程；一次 `sync_all` 大 workspace 可能要几秒，通过回调报进度。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,7 +10,8 @@ use std::sync::Arc;
 use aero_core::index::blocks_and_links_for_note;
 use aero_core::links::{NoteSummary, Resolution, Resolver};
 use aero_core::{
-    Document, FileStamp, FtsQuery, FullTextIndex, IndexBlock, IndexError, Vault, VaultError, VaultPath,
+    Document, FileStamp, FtsQuery, FullTextIndex, IndexBlock, IndexError, Workspace, WorkspaceError,
+    WorkspacePath,
 };
 
 use crate::meta::{Meta, NoteRow};
@@ -24,13 +25,13 @@ pub enum IndexerError {
     #[error("metadata db: {0}")]
     Meta(#[from] rusqlite::Error),
     #[error(transparent)]
-    Vault(#[from] VaultError),
+    Workspace(#[from] WorkspaceError),
 }
 
 /// 一条搜索命中：定位到笔记里第 `block_ord` 个可索引块（`aero_core::index::indexable_leaves` 的下标）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchHit {
-    pub path: VaultPath,
+    pub path: WorkspacePath,
     pub title: String,
     pub block_ord: u32,
     /// 块正文（去标记），供摘要与高亮
@@ -41,7 +42,7 @@ pub struct SearchHit {
 /// 一次笔记间引用；同一块内多次引用分别列出。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Backlink {
-    pub path: VaultPath,
+    pub path: WorkspacePath,
     pub title: String,
     pub range: std::ops::Range<usize>,
     pub body: String,
@@ -84,7 +85,7 @@ pub enum Refresh {
 #[derive(Debug)]
 pub struct SyncPlan {
     /// 磁盘上的每篇笔记与已知的元数据（`None` = 新文件）
-    pub notes: Vec<(VaultPath, Option<NoteRow>)>,
+    pub notes: Vec<(WorkspacePath, Option<NoteRow>)>,
     /// 元数据里有、磁盘上没有的
     pub removed: Vec<NoteRow>,
 }
@@ -95,7 +96,7 @@ const FLUSH_EVERY_BLOCKS: usize = 10_000;
 const FTS_VERSION: i64 = 5;
 
 /// wikilink 解析用的笔记表：路径 / 文件名 / 标题 → 路径，以及路径 → `note_id`。
-/// 从 `notes` 表建一次，之后随每次入库 / 删除 / 改名增量维护，单篇保存不再全表重读、不再走 vault。
+/// 从 `notes` 表建一次，之后随每次入库 / 删除 / 改名增量维护，单篇保存不再全表重读、不再走 workspace。
 ///
 /// 全量同步开始时（[`Indexer::plan_sync`]）磁盘上的全部路径就登记进来，新文件预分配 `note_id`：
 /// 这样逐篇入库时按路径 / 文件名的解析已经是最终结果（不会把还没轮到的同名笔记漏成"唯一"），
@@ -103,7 +104,7 @@ const FTS_VERSION: i64 = 5;
 struct LinkUniverse {
     resolver: Resolver,
     id_by_path: HashMap<String, String>,
-    identities: HashMap<VaultPath, Vec<String>>,
+    identities: HashMap<WorkspacePath, Vec<String>>,
 }
 
 impl LinkUniverse {
@@ -114,7 +115,7 @@ impl LinkUniverse {
             identities: HashMap::new(),
         };
         for row in rows {
-            if let Ok(path) = VaultPath::new(&row.path) {
+            if let Ok(path) = WorkspacePath::new(&row.path) {
                 u.insert(path, &row.note_id, Some(&row.title), &row.aliases);
             }
         }
@@ -122,18 +123,18 @@ impl LinkUniverse {
     }
 
     /// `title` 为 None：只登记路径（预分配阶段，标题要等读了文件才知道）。
-    fn insert(&mut self, path: VaultPath, note_id: &str, title: Option<&str>, aliases: &[String]) {
+    fn insert(&mut self, path: WorkspacePath, note_id: &str, title: Option<&str>, aliases: &[String]) {
         self.id_by_path.insert(path.as_str().to_owned(), note_id.to_owned());
         self.resolver.insert(path, title, aliases);
     }
 
-    fn remove(&mut self, path: &VaultPath) {
+    fn remove(&mut self, path: &WorkspacePath) {
         self.id_by_path.remove(path.as_str());
         self.identities.remove(path);
         self.resolver.remove(path);
     }
 
-    fn register_identity(&mut self, path: &VaultPath, doc: &aero_core::Document) -> bool {
+    fn register_identity(&mut self, path: &WorkspacePath, doc: &aero_core::Document) -> bool {
         let mut keys: Vec<_> = aero_core::identity::read(doc).ok().and_then(|m| m.id).into_iter().collect();
         for (_, block) in doc.blocks().iter() {
             keys.extend(block.persisted_id.iter().map(|id| id.to_string()));
@@ -155,7 +156,7 @@ impl LinkUniverse {
         }
     }
 
-    fn ids_of(&self, paths: &[VaultPath]) -> Vec<String> {
+    fn ids_of(&self, paths: &[WorkspacePath]) -> Vec<String> {
         paths.iter().filter_map(|p| self.id_by_path.get(p.as_str()).cloned()).collect()
     }
 }
@@ -173,7 +174,7 @@ struct Touched {
 const TOUCHED_LIMIT: usize = 64;
 
 impl Touched {
-    fn push(&mut self, path: VaultPath, old_title: Option<String>, old_aliases: Vec<String>) {
+    fn push(&mut self, path: WorkspacePath, old_title: Option<String>, old_aliases: Vec<String>) {
         if self.notes.len() >= TOUCHED_LIMIT {
             self.overflow = true;
         } else {
@@ -183,7 +184,7 @@ impl Touched {
 }
 
 pub struct Indexer {
-    vault: Arc<Vault>,
+    workspace: Arc<Workspace>,
     meta: Meta,
     fts: Box<dyn FullTextIndex>,
     /// 懒建；`rebuild` 清库时丢掉。
@@ -204,28 +205,30 @@ type LinkRow = (aero_core::links::LinkSpan, Option<String>);
 const LINK_BATCH_NOTES: usize = 256;
 
 impl Indexer {
-    /// 打开 `data_dir/<vault_id>/` 下的索引（`meta.sqlite` + `fts/`），没有则建。
-    pub fn open(vault: Arc<Vault>, data_dir: &Path) -> Result<Self, IndexerError> {
-        let dir = data_dir.join(vault.id());
+    /// 打开 `data_dir/<workspace_id>/` 下的索引（`meta.sqlite` + `fts/`），没有则建。
+    pub fn open(workspace: Arc<Workspace>, data_dir: &Path) -> Result<Self, IndexerError> {
+        let dir = data_dir.join(workspace.id());
         let mut meta = Meta::open(&dir.join("meta.sqlite"))?;
         let version = meta.fts_version()?;
-        // open 可能恢复为空集合；提前记为未完成，防止恢复中断后沿用旧指纹。
-        meta.set_fts_version(0)?;
-        let mut fts = crate::zvec_fts::ZvecFts::open(&dir.join("fts"))?;
+        // Mark before rebuilding. A competing CLI/MCP reader leaves the active index version intact.
+        let mut fts = crate::zvec_fts::ZvecFts::open_with_recovery_marker(&dir.join("fts"), || {
+            meta.set_fts_version(0).map_err(|error| aero_core::IndexError::Engine(error.to_string()))
+        })?;
         if version != FTS_VERSION || fts.was_recreated() {
+            meta.set_fts_version(0)?;
             meta.reset()?;
             if !fts.was_recreated() {
                 fts.clear()?;
             }
         }
         meta.set_fts_version(FTS_VERSION)?;
-        Ok(Self::with_parts(vault, meta, Box::new(fts)))
+        Ok(Self::with_parts(workspace, meta, Box::new(fts)))
     }
 
     /// 用给定的元数据库与引擎组装（测试用内存引擎）。
-    pub fn with_parts(vault: Arc<Vault>, meta: Meta, fts: Box<dyn FullTextIndex>) -> Self {
+    pub fn with_parts(workspace: Arc<Workspace>, meta: Meta, fts: Box<dyn FullTextIndex>) -> Self {
         Indexer {
-            vault,
+            workspace,
             meta,
             fts,
             links: None,
@@ -236,8 +239,8 @@ impl Indexer {
         }
     }
 
-    pub fn vault(&self) -> &Arc<Vault> {
-        &self.vault
+    pub fn workspace(&self) -> &Arc<Workspace> {
+        &self.workspace
     }
 
     pub fn fts(&self) -> &dyn FullTextIndex {
@@ -247,7 +250,7 @@ impl Indexer {
     /// 只读取已解析入链；每篇来源最多读取、解析一次。不修改索引或笔记。
     pub fn backlinks(
         &self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         fragment: Option<&str>,
         limit: usize,
     ) -> Result<BacklinkPage, IndexerError> {
@@ -259,13 +262,15 @@ impl Indexer {
         let mut doc = None;
         let mut hits = Vec::new();
         for row in rows {
-            let path = VaultPath::new(&row.source.path)?;
+            let path = WorkspacePath::new(&row.source.path)?;
             if source.as_ref() != Some(&path) {
-                doc = match self.vault.read(&path) {
+                doc = match self.workspace.read(&path) {
                     Ok((doc, stamp)) if stamp.hash == row.source.stamp.hash => Some(doc),
                     // 文件监听尚未追上磁盘变化时，不展示位置已经失效的结果。
                     Ok(_) => None,
-                    Err(VaultError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                    Err(WorkspaceError::Io { source, .. })
+                        if source.kind() == std::io::ErrorKind::NotFound =>
+                    {
                         None
                     }
                     Err(e) => return Err(e.into()),
@@ -360,10 +365,10 @@ impl Indexer {
         &mut self,
         cancelled: impl FnMut() -> bool,
     ) -> Result<Option<SyncPlan>, IndexerError> {
-        let Some(notes) = self.vault.notes_cancellable(cancelled)? else { return Ok(None) };
+        let Some(notes) = self.workspace.notes_cancellable(cancelled)? else { return Ok(None) };
         let mut known: HashMap<String, NoteRow> =
             self.meta.all_notes()?.into_iter().map(|r| (r.path.clone(), r)).collect();
-        let notes: Vec<(VaultPath, Option<NoteRow>)> = notes
+        let notes: Vec<(WorkspacePath, Option<NoteRow>)> = notes
             .into_iter()
             .map(|p| {
                 let row = known.remove(p.as_str());
@@ -392,7 +397,7 @@ impl Indexer {
 
     /// 同步一篇（`plan_sync` 的一项），结果计入 `report`。写入的块会定期批量 flush。
     /// 全部步骤走完后调一次 [`Self::reconcile_links`]。
-    pub fn sync_step(&mut self, path: &VaultPath, row: Option<&NoteRow>, report: &mut SyncReport) {
+    pub fn sync_step(&mut self, path: &WorkspacePath, row: Option<&NoteRow>, report: &mut SyncReport) {
         match self.sync_one(path, row) {
             Ok(Some(n)) => {
                 report.indexed += 1;
@@ -417,7 +422,7 @@ impl Indexer {
         }
     }
 
-    fn forget_preassigned(&mut self, path: &VaultPath) -> Result<(), IndexerError> {
+    fn forget_preassigned(&mut self, path: &WorkspacePath) -> Result<(), IndexerError> {
         if let Some(id) = self.preassigned.remove(path.as_str()) {
             self.touched.push(path.clone(), None, Vec::new());
             if let Some(u) = self.links.as_mut() {
@@ -449,14 +454,18 @@ impl Indexer {
     }
 
     /// 返回写入的块数；指纹没变返回 `None`。
-    fn sync_one(&mut self, path: &VaultPath, row: Option<&NoteRow>) -> Result<Option<usize>, IndexerError> {
+    fn sync_one(
+        &mut self,
+        path: &WorkspacePath,
+        row: Option<&NoteRow>,
+    ) -> Result<Option<usize>, IndexerError> {
         if let Some(row) = row {
-            let (mtime, size) = self.vault.stat(path)?;
+            let (mtime, size) = self.workspace.stat(path)?;
             if mtime == row.stamp.mtime && size == row.stamp.size {
                 return Ok(None);
             }
         }
-        let (doc, stamp) = self.vault.read(path)?;
+        let (doc, stamp) = self.workspace.read(path)?;
         if let Some(row) = row
             && row.stamp.hash == stamp.hash
         {
@@ -468,8 +477,8 @@ impl Indexer {
     }
 
     /// 从磁盘读一篇并索引（外部修改 / 新建后调用）。
-    pub fn index_note(&mut self, path: &VaultPath) -> Result<usize, IndexerError> {
-        let (doc, stamp) = self.vault.read(path)?;
+    pub fn index_note(&mut self, path: &WorkspacePath) -> Result<usize, IndexerError> {
+        let (doc, stamp) = self.workspace.read(path)?;
         let n = self.index_document(path, &doc, stamp)?;
         self.reconcile_links()?;
         Ok(n)
@@ -477,9 +486,9 @@ impl Indexer {
 
     /// 文件监听报告某个路径有动静：与磁盘对齐这一篇——不存在则从索引里删掉，指纹没变则什么都不做
     /// （自己刚保存的文件也会触发监听，这里靠指纹把它筛掉），变了才重新索引。
-    pub fn refresh_note(&mut self, path: &VaultPath) -> Result<Refresh, IndexerError> {
+    pub fn refresh_note(&mut self, path: &WorkspacePath) -> Result<Refresh, IndexerError> {
         let row = self.meta.note_by_path(path.as_str())?;
-        if !self.vault.exists(path) {
+        if !self.workspace.exists(path) {
             return Ok(match row {
                 Some(row) => {
                     self.remove_row(&row)?;
@@ -503,7 +512,7 @@ impl Indexer {
     /// 用刚落盘的源文本索引（编辑器保存后调用，省一次读盘；解析在这里做）。
     pub fn index_text(
         &mut self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         text: &str,
         stamp: FileStamp,
     ) -> Result<usize, IndexerError> {
@@ -518,7 +527,7 @@ impl Indexer {
     /// 调用方随后用 [`Self::reconcile_links`] 补挂别的笔记里等着这篇的行、重判名字有竞争的行。
     pub fn index_document(
         &mut self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         doc: &Document,
         stamp: FileStamp,
     ) -> Result<usize, IndexerError> {
@@ -531,7 +540,7 @@ impl Indexer {
         if let Some(id) = &formal
             && let Some(owner) = self.meta.note_by_id(id)?
             && owner.path != path.as_str()
-            && self.vault.exists(&VaultPath::new(&owner.path)?)
+            && self.workspace.exists(&WorkspacePath::new(&owner.path)?)
         {
             self.universe()?.resolver.insert(
                 path.clone(),
@@ -630,7 +639,7 @@ impl Indexer {
     }
 
     /// 文件被删（移到废纸篓）。
-    pub fn remove_note(&mut self, path: &VaultPath) -> Result<(), IndexerError> {
+    pub fn remove_note(&mut self, path: &WorkspacePath) -> Result<(), IndexerError> {
         if let Some(row) = self.meta.note_by_path(path.as_str())? {
             self.remove_row(&row)?;
             self.reconcile_links()?;
@@ -647,7 +656,7 @@ impl Indexer {
         self.meta.remove_links(&row.note_id)?;
         // 指向它的行退回未解析：目标重建后会重新挂上，而不是留着一个悬空 id
         self.meta.unresolve_incoming(&row.note_id)?;
-        if let Ok(path) = VaultPath::new(&row.path) {
+        if let Ok(path) = WorkspacePath::new(&row.path) {
             // Keep old names for the removed note's reconciliation neighborhood.
             self.touched.push(path.clone(), Some(row.title.clone()), row.aliases.clone());
             if let Some(u) = self.links.as_mut() {
@@ -659,12 +668,12 @@ impl Indexer {
 
     /// 重命名 / 移动：`note_id` 不变；块里存的 `path` / `title` 要跟着改，所以重写这些块。
     /// 按旧名字解析到它的链接行退回未解析；调用方随后重索引 `RenamePlan` 已改写的来源笔记。
-    pub fn rename_note(&mut self, old: &VaultPath, new: &VaultPath) -> Result<(), IndexerError> {
+    pub fn rename_note(&mut self, old: &WorkspacePath, new: &WorkspacePath) -> Result<(), IndexerError> {
         let Some(row) = self.meta.note_by_path(old.as_str())? else {
             // 之前没索引过：当新文件处理
             return self.index_note(new).map(|_| ());
         };
-        let (doc, stamp) = self.vault.read(new)?;
+        let (doc, stamp) = self.workspace.read(new)?;
         let title = doc.title_or(new.stem());
         self.meta.rename_note(&row.note_id, new.as_str(), &title)?;
         self.flush_link_batch()?;
@@ -695,10 +704,10 @@ impl Indexer {
         // (当前 resolved_note_id, 行)：结果没变的行不写
         let mut rows: Vec<(Option<String>, crate::meta::PendingLink)> =
             self.meta.pending_links()?.into_iter().map(|row| (None, row)).collect();
-        let affected: Vec<VaultPath> = if touched.overflow {
+        let affected: Vec<WorkspacePath> = if touched.overflow {
             universe.resolver.contested()
         } else {
-            let mut v: Vec<VaultPath> = touched
+            let mut v: Vec<WorkspacePath> = touched
                 .notes
                 .iter()
                 .flat_map(|old| universe.resolver.neighbors(&old.path, Some(&old.title), &old.aliases))
@@ -713,7 +722,7 @@ impl Indexer {
         }
         let mut updates = Vec::new();
         for (current, (note_id, path, target, fragment, byte_start)) in &rows {
-            let Ok(path) = VaultPath::new(path) else { continue };
+            let Ok(path) = WorkspacePath::new(path) else { continue };
             let resolved = universe.resolve_id(target, fragment.as_deref(), path.parent());
             if resolved != current.as_deref() {
                 updates.push((note_id.as_str(), *byte_start, resolved));
@@ -734,7 +743,7 @@ impl Indexer {
     pub fn resolve_note(&mut self, target: &str) -> Result<Resolution, IndexerError> {
         let target = target.trim();
         if let Some(row) = self.meta.note_by_id(target)? {
-            return Ok(Resolution::Resolved { path: VaultPath::new(&row.path)?, fragment: None });
+            return Ok(Resolution::Resolved { path: WorkspacePath::new(&row.path)?, fragment: None });
         }
         Ok(self.link_resolver()?.resolve(target, None, ""))
     }
@@ -742,9 +751,9 @@ impl Indexer {
     /// 给预览点击用的解析表：已索引的笔记（带标题）加上磁盘上还没索引到的（刚新建、全量同步进行中）。
     pub fn link_resolver(&mut self) -> Result<Resolver, IndexerError> {
         let mut resolver = self.universe()?.resolver.clone();
-        for path in self.vault.notes()? {
+        for path in self.workspace.notes()? {
             if !resolver.contains(&path) || self.preassigned.contains_key(path.as_str()) {
-                match self.vault.read(&path) {
+                match self.workspace.read(&path) {
                     Ok((doc, _)) => {
                         resolver.insert(
                             path.clone(),
@@ -765,8 +774,8 @@ impl Indexer {
             let rows = self.meta.all_notes()?;
             let mut universe = LinkUniverse::from_rows(&rows);
             for row in rows {
-                let path = VaultPath::new(&row.path)?;
-                if let Ok((doc, _)) = self.vault.read(&path) {
+                let path = WorkspacePath::new(&row.path)?;
+                if let Ok((doc, _)) = self.workspace.read(&path) {
                     universe.register_identity(&path, &doc);
                 }
             }
@@ -791,7 +800,7 @@ impl Indexer {
             .filter_map(|h| {
                 let b = docs.get(&h.pk)?;
                 Some(SearchHit {
-                    path: VaultPath::new(&b.path).ok()?,
+                    path: WorkspacePath::new(&b.path).ok()?,
                     title: b.title.clone(),
                     block_ord: b.block_ord,
                     body: b.body.clone(),
@@ -820,7 +829,7 @@ impl Indexer {
             .all_notes()?
             .into_iter()
             .filter_map(|r| {
-                VaultPath::new(&r.path).ok().map(|path| NoteSummary {
+                WorkspacePath::new(&r.path).ok().map(|path| NoteSummary {
                     path,
                     title: r.title,
                     aliases: r.aliases,
@@ -829,8 +838,11 @@ impl Indexer {
             .collect())
     }
 
-    pub fn tag_counts(&self, exclude_path: Option<&VaultPath>) -> Result<Vec<crate::TagCount>, IndexerError> {
-        Ok(self.meta.tag_counts(exclude_path.map(VaultPath::as_str))?)
+    pub fn tag_counts(
+        &self,
+        exclude_path: Option<&WorkspacePath>,
+    ) -> Result<Vec<crate::TagCount>, IndexerError> {
+        Ok(self.meta.tag_counts(exclude_path.map(WorkspacePath::as_str))?)
     }
 
     /// 已索引的笔记数 / 块数。
@@ -840,27 +852,27 @@ impl Indexer {
 
     /// 附件被引用的次数。目标存在索引里，解析只用一次附件目录扫描，不再读每篇笔记。
     pub fn attachment_references(&self) -> Result<aero_core::attachments::References, IndexerError> {
-        let catalog = aero_core::attachments::Catalog::read(self.vault.as_ref())?;
+        let catalog = aero_core::attachments::Catalog::read(self.workspace.as_ref())?;
         Ok(aero_core::attachments::References::from_targets(&catalog, self.attachment_targets()?))
     }
 
     /// A cheap owned snapshot; directory traversal and resolution can run after
     /// the caller releases the index mutex, including while the index is closing.
-    pub fn attachment_targets(&self) -> Result<Vec<(VaultPath, String)>, IndexerError> {
+    pub fn attachment_targets(&self) -> Result<Vec<(WorkspacePath, String)>, IndexerError> {
         Ok(self
             .meta
             .attachment_targets()?
             .into_iter()
-            .filter_map(|(note, target)| VaultPath::new(&note).ok().map(|note| (note, target)))
+            .filter_map(|(note, target)| WorkspacePath::new(&note).ok().map(|note| (note, target)))
             .collect())
     }
 
     /// 外部把笔记改名或搬走：内容指纹唯一对上时，改写入链并让 note_id 跟着新路径走。
-    pub fn adopt_external_moves(&mut self, paths: &[aero_core::VaultPath]) -> Result<(), IndexerError> {
+    pub fn adopt_external_moves(&mut self, paths: &[aero_core::WorkspacePath]) -> Result<(), IndexerError> {
         let mut removed = Vec::new();
         let mut appeared = Vec::new();
         for path in paths {
-            if self.vault.exists(path) {
+            if self.workspace.exists(path) {
                 if self.meta.note_by_path(path.as_str())?.is_none() {
                     appeared.push(path.clone());
                 }
@@ -872,11 +884,11 @@ impl Indexer {
             let hash = row.stamp.hash;
             let matched: Vec<_> = appeared
                 .iter()
-                .filter(|path| self.vault.read(path).ok().is_some_and(|(_, stamp)| stamp.hash == hash))
+                .filter(|path| self.workspace.read(path).ok().is_some_and(|(_, stamp)| stamp.hash == hash))
                 .cloned()
                 .collect();
             let [to] = matched.as_slice() else { continue };
-            let from = aero_core::VaultPath::new(&row.path)?;
+            let from = aero_core::WorkspacePath::new(&row.path)?;
             self.rewrite_incoming_links(&row.note_id, to)?;
             self.rename_note(&from, to)?;
         }
@@ -886,7 +898,7 @@ impl Indexer {
     fn rewrite_incoming_links(
         &mut self,
         note_id: &str,
-        to: &aero_core::VaultPath,
+        to: &aero_core::WorkspacePath,
     ) -> Result<(), IndexerError> {
         let rows = self.meta.incoming_link_locations(note_id)?;
         let mut by_path: std::collections::HashMap<String, Vec<(String, i64, i64)>> =
@@ -896,10 +908,12 @@ impl Indexer {
         }
         let mut sources = Vec::new();
         for (path, spans) in by_path {
-            let path = aero_core::VaultPath::new(&path)?;
-            let (bytes, _) = self.vault.read_bytes(&path)?;
+            let path = aero_core::WorkspacePath::new(&path)?;
+            let (bytes, _) = self.workspace.read_bytes(&path)?;
             let mut text = String::from_utf8(bytes).map_err(|_| {
-                IndexerError::Vault(aero_core::VaultError::Utf8 { path: self.vault.fs_path(&path) })
+                IndexerError::Workspace(aero_core::WorkspaceError::Utf8 {
+                    path: self.workspace.fs_path(&path),
+                })
             })?;
             let mut edits = Vec::new();
             for (target, start, end) in spans {
@@ -930,7 +944,7 @@ impl Indexer {
                     text.replace_range(range, &replacement);
                 }
             }
-            self.vault.write_bytes(&path, text.as_bytes())?;
+            self.workspace.write_bytes(&path, text.as_bytes())?;
             sources.push(path);
         }
         for path in sources {
@@ -973,8 +987,8 @@ mod tests {
         assert_eq!(ix.meta.links_rows().unwrap()[0].1.as_deref(), Some(a.as_str()));
         std::fs::write(dir.path().join("a.md"), text(&a, "remaining")).unwrap();
         std::fs::write(dir.path().join("b.md"), text(&b, &format!("moved ^{block}"))).unwrap();
-        ix.refresh_note(&VaultPath::new("a.md").unwrap()).unwrap();
-        ix.refresh_note(&VaultPath::new("b.md").unwrap()).unwrap();
+        ix.refresh_note(&WorkspacePath::new("a.md").unwrap()).unwrap();
+        ix.refresh_note(&WorkspacePath::new("b.md").unwrap()).unwrap();
         assert_eq!(ix.meta.links_rows().unwrap()[0].1.as_deref(), Some(b.as_str()));
         assert!(ix.rebuild(|_, _| {}).unwrap().errors.is_empty());
         assert_eq!(ix.meta.links_rows().unwrap()[0].1.as_deref(), Some(b.as_str()));
@@ -991,8 +1005,9 @@ mod tests {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, body).unwrap();
         }
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let ix = Indexer::with_parts(vault, Meta::in_memory().unwrap(), Box::new(MemoryFullTextIndex::new()));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let ix =
+            Indexer::with_parts(workspace, Meta::in_memory().unwrap(), Box::new(MemoryFullTextIndex::new()));
         (dir, ix)
     }
 
@@ -1018,18 +1033,18 @@ mod tests {
         assert_eq!(ix.meta.links_rows().unwrap(), before);
         assert_eq!(ix.note_summaries().unwrap().len(), 3);
         assert!(!ix.bulk, "cancelled enumeration must not start a bulk update");
-        ix.index_note(&VaultPath::new("b.md").unwrap()).unwrap();
-        assert_eq!(ix.backlinks(&VaultPath::new("b.md").unwrap(), None, 10).unwrap().total, 1);
+        ix.index_note(&WorkspacePath::new("b.md").unwrap()).unwrap();
+        assert_eq!(ix.backlinks(&WorkspacePath::new("b.md").unwrap(), None, 10).unwrap().total, 1);
     }
 
     #[test]
     fn failed_link_batch_is_retried_after_sqlite_recovers() {
-        let (vault, mut ix) =
+        let (workspace, mut ix) =
             setup(&[("a.md", "[[target]]\n"), ("b.md", "[[target]]\n"), ("target.md", "body\n")]);
         let data = tempfile::tempdir().unwrap();
         let database_path = data.path().join("meta.sqlite");
         ix.meta = Meta::open(&database_path).unwrap();
-        let target = VaultPath::new("target.md").unwrap();
+        let target = WorkspacePath::new("target.md").unwrap();
         ix.index_note(&target).unwrap();
         let plan = ix.plan_sync().unwrap();
         let mut report = SyncReport::default();
@@ -1046,8 +1061,8 @@ mod tests {
         assert!(ix.finish_sync().is_err());
         db.execute_batch("DROP TRIGGER reject_links").unwrap();
 
-        std::fs::write(vault.path().join("a.md"), "edited without a link\n").unwrap();
-        ix.index_note(&VaultPath::new("a.md").unwrap()).unwrap();
+        std::fs::write(workspace.path().join("a.md"), "edited without a link\n").unwrap();
+        ix.index_note(&WorkspacePath::new("a.md").unwrap()).unwrap();
         let page = ix.backlinks(&target, None, 10).unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.hits[0].path.as_str(), "b.md");
@@ -1055,14 +1070,14 @@ mod tests {
 
     #[test]
     fn failed_link_reconciliation_retries_affected_names() {
-        let (vault, mut ix) =
+        let (workspace, mut ix) =
             setup(&[("source.md", "[[shared]]\n"), ("target.md", "---\ntitle: shared\n---\n")]);
         let data = tempfile::tempdir().unwrap();
         let database_path = data.path().join("meta.sqlite");
         ix.meta = Meta::open(&database_path).unwrap();
         let report = ix.sync_all(|_, _| {});
         assert!(report.errors.is_empty(), "{report:?}");
-        let target = VaultPath::new("target.md").unwrap();
+        let target = WorkspacePath::new("target.md").unwrap();
         assert_eq!(ix.backlinks(&target, None, 10).unwrap().total, 1);
 
         let db = rusqlite::Connection::open(&database_path).unwrap();
@@ -1070,8 +1085,8 @@ mod tests {
             "CREATE TRIGGER reject_link_updates BEFORE UPDATE ON links BEGIN SELECT RAISE(ABORT, 'test'); END;",
         )
         .unwrap();
-        std::fs::write(vault.path().join("other.md"), "---\ntitle: shared\n---\n").unwrap();
-        assert!(ix.index_note(&VaultPath::new("other.md").unwrap()).is_err());
+        std::fs::write(workspace.path().join("other.md"), "---\ntitle: shared\n---\n").unwrap();
+        assert!(ix.index_note(&WorkspacePath::new("other.md").unwrap()).is_err());
         db.execute_batch("DROP TRIGGER reject_link_updates").unwrap();
 
         ix.reconcile_links().unwrap();
@@ -1087,10 +1102,10 @@ mod tests {
                 ("source.md", "[[shared]] [[old]] [[new]]\n"),
             ]);
             for name in order {
-                ix.index_note(&VaultPath::new(name).unwrap()).unwrap();
+                ix.index_note(&WorkspacePath::new(name).unwrap()).unwrap();
             }
-            let a = VaultPath::new("a.md").unwrap();
-            let b = VaultPath::new("b.md").unwrap();
+            let a = WorkspacePath::new("a.md").unwrap();
+            let b = WorkspacePath::new("b.md").unwrap();
             assert_eq!(ix.backlinks(&a, None, 20).unwrap().hits.len(), 2);
             assert!(
                 ix.backlinks(&a, None, 20).unwrap().hits.iter().any(|hit| hit.source.contains("[[shared]]")),
@@ -1117,8 +1132,8 @@ mod tests {
         ix.sync_all(|_, _| {});
         std::fs::rename(dir.path().join("b.md"), dir.path().join("c.md")).unwrap();
         ix.adopt_external_moves(&[
-            aero_core::VaultPath::new("b.md").unwrap(),
-            aero_core::VaultPath::new("c.md").unwrap(),
+            aero_core::WorkspacePath::new("b.md").unwrap(),
+            aero_core::WorkspacePath::new("c.md").unwrap(),
         ])
         .unwrap();
         let text = std::fs::read_to_string(dir.path().join("a.md")).unwrap();
@@ -1130,7 +1145,7 @@ mod tests {
     #[test]
     fn alias_batch_overflow_does_not_reintroduce_old_resolutions() {
         let (dir, mut ix) = setup(&[("target.md", "---\naliases: oldname\n---\nbody\n")]);
-        ix.index_note(&VaultPath::new("target.md").unwrap()).unwrap();
+        ix.index_note(&WorkspacePath::new("target.md").unwrap()).unwrap();
         assert!(matches!(
             ix.link_resolver().unwrap().resolve("oldname", None, ""),
             Resolution::Resolved { .. }
@@ -1140,7 +1155,7 @@ mod tests {
         }
         std::fs::write(dir.path().join("target.md"), "---\naliases: newname\n---\nbody\n").unwrap();
         assert!(ix.sync_all(|_, _| {}).errors.is_empty());
-        assert!(ix.backlinks(&VaultPath::new("target.md").unwrap(), None, 200).unwrap().hits.is_empty());
+        assert!(ix.backlinks(&WorkspacePath::new("target.md").unwrap(), None, 200).unwrap().hits.is_empty());
         assert_eq!(ix.meta.pending_links().unwrap().len(), TOUCHED_LIMIT + 2);
     }
 
@@ -1149,7 +1164,7 @@ mod tests {
         let (dir, mut ix) =
             setup(&[("a.md", "---\naliases: shared\n---\nbody\n"), ("source.md", "[[shared]]\n")]);
         assert!(ix.sync_all(|_, _| {}).errors.is_empty());
-        let a = VaultPath::new("a.md").unwrap();
+        let a = WorkspacePath::new("a.md").unwrap();
         assert_eq!(ix.backlinks(&a, None, 20).unwrap().hits.len(), 1);
         for i in 0..TOUCHED_LIMIT + 2 {
             std::fs::write(dir.path().join(format!("b{i:03}.md")), "body\n").unwrap();
@@ -1159,10 +1174,10 @@ mod tests {
         assert!(ix.backlinks(&a, None, 20).unwrap().hits.is_empty());
         assert_eq!(ix.meta.pending_links().unwrap().len(), 1);
         std::fs::remove_file(dir.path().join("z.md")).unwrap();
-        ix.remove_note(&VaultPath::new("z.md").unwrap()).unwrap();
+        ix.remove_note(&WorkspacePath::new("z.md").unwrap()).unwrap();
         assert_eq!(ix.backlinks(&a, None, 20).unwrap().hits.len(), 1);
-        let new = VaultPath::new("renamed.md").unwrap();
-        ix.vault.rename(&a, &new).unwrap();
+        let new = WorkspacePath::new("renamed.md").unwrap();
+        ix.workspace.rename(&a, &new).unwrap();
         ix.rename_note(&a, &new).unwrap();
         assert_eq!(ix.backlinks(&new, None, 20).unwrap().hits.len(), 1);
         assert_eq!(
@@ -1178,10 +1193,10 @@ mod tests {
             ("source.md", "[[nested/target]] [[target.md]]\n"),
         ]);
         assert!(ix.sync_all(|_, _| {}).errors.is_empty());
-        let a = VaultPath::new("a.md").unwrap();
+        let a = WorkspacePath::new("a.md").unwrap();
         assert_eq!(ix.backlinks(&a, None, 20).unwrap().hits.len(), 2);
         std::fs::write(dir.path().join("target.md"), "body\n").unwrap();
-        let target = VaultPath::new("target.md").unwrap();
+        let target = WorkspacePath::new("target.md").unwrap();
         ix.index_note(&target).unwrap();
         assert!(ix.backlinks(&a, None, 20).unwrap().hits.is_empty());
         assert_eq!(ix.backlinks(&target, None, 20).unwrap().hits.len(), 2);
@@ -1191,12 +1206,12 @@ mod tests {
     fn aliases_survive_index_reopen_and_replaced_aliases_leave_search() {
         let (dir, _) = setup(&[("n.md", "---\ntitle: Display\naliases: Quicksilver\n---\nbody\n")]);
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let mut ix = Indexer::open(vault.clone(), data.path()).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let mut ix = Indexer::open(workspace.clone(), data.path()).unwrap();
         assert!(ix.sync_all(|_, _| {}).errors.is_empty());
         ix.flush().unwrap();
         drop(ix);
-        let mut ix = Indexer::open(vault, data.path()).unwrap();
+        let mut ix = Indexer::open(workspace, data.path()).unwrap();
         assert_eq!(ix.note_summaries().unwrap()[0].aliases, ["Quicksilver"]);
         assert_eq!(ix.search("quicksilver", 10).unwrap()[0].body, "body");
         assert!(matches!(
@@ -1205,7 +1220,7 @@ mod tests {
         ));
         std::fs::write(dir.path().join("n.md"), "---\ntitle: Display\naliases: Replacement\n---\nbody\n")
             .unwrap();
-        ix.index_note(&VaultPath::new("n.md").unwrap()).unwrap();
+        ix.index_note(&WorkspacePath::new("n.md").unwrap()).unwrap();
         assert!(ix.search("quicksilver", 10).unwrap().is_empty());
         assert_eq!(ix.search("replacement", 10).unwrap()[0].title, "Display");
     }
@@ -1237,7 +1252,7 @@ mod tests {
             ),
         ]);
         assert!(ix.sync_all(|_, _| {}).errors.is_empty());
-        let target = VaultPath::new("target.md").unwrap();
+        let target = WorkspacePath::new("target.md").unwrap();
         let hits = ix.backlinks(&target, None, 20).unwrap().hits;
         assert_eq!(hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(), ["a.md", "a.md", "z.md"]);
         assert_eq!(hits.iter().map(|h| h.label.as_str()).collect::<Vec<_>>(), ["TARGET", "同一笔记", "别名"]);
@@ -1245,13 +1260,13 @@ mod tests {
         assert!(hits[0].body.contains("中文 TARGET 与 同一笔记"));
         assert!(hits[2].body.contains("引用 别名"));
         for hit in &hits {
-            let (doc, stamp) = ix.vault.read(&hit.path).unwrap();
+            let (doc, stamp) = ix.workspace.read(&hit.path).unwrap();
             assert_eq!(hit.source_hash, stamp.hash);
             assert!(doc.slice(hit.range.clone()).to_string().starts_with("[["));
         }
         assert_eq!(ix.backlinks(&target, None, 1).unwrap().hits, hits[..1]);
         assert!(ix.backlinks(&target, None, 0).unwrap().hits.is_empty());
-        assert!(ix.backlinks(&VaultPath::new("absent.md").unwrap(), None, 20).unwrap().hits.is_empty());
+        assert!(ix.backlinks(&WorkspacePath::new("absent.md").unwrap(), None, 20).unwrap().hits.is_empty());
 
         // 监听尚未处理的改动 / 删除不能把旧偏移用于新内容。
         std::fs::write(dir.path().join("a.md"), "完全不同的内容\n").unwrap();
@@ -1263,15 +1278,15 @@ mod tests {
     fn backlinks_follow_source_edits_renames_and_target_resolution() {
         let (dir, mut ix) = setup(&[("a.md", "见 [[target]] 与 [[目标标题]]\n")]);
         assert!(ix.sync_all(|_, _| {}).errors.is_empty());
-        let target = VaultPath::new("target.md").unwrap();
+        let target = WorkspacePath::new("target.md").unwrap();
         assert!(ix.backlinks(&target, None, 20).unwrap().hits.is_empty());
         std::fs::write(dir.path().join("target.md"), "---\ntitle: 目标标题\n---\n正文\n").unwrap();
         ix.index_note(&target).unwrap();
         assert_eq!(ix.backlinks(&target, None, 20).unwrap().hits.len(), 2);
 
-        let a = VaultPath::new("a.md").unwrap();
-        let renamed = VaultPath::new("renamed.md").unwrap();
-        ix.vault.rename(&a, &renamed).unwrap();
+        let a = WorkspacePath::new("a.md").unwrap();
+        let renamed = WorkspacePath::new("renamed.md").unwrap();
+        ix.workspace.rename(&a, &renamed).unwrap();
         ix.rename_note(&a, &renamed).unwrap();
         assert!(ix.backlinks(&target, None, 20).unwrap().hits.iter().all(|h| h.path == renamed));
         std::fs::write(dir.path().join("renamed.md"), "只有 [[target]]\n").unwrap();
@@ -1297,10 +1312,10 @@ mod tests {
             ("y/target.md", "---\ntitle: Shared\n---\nY\n"),
         ]);
         assert!(ix.sync_all(|_, _| {}).errors.is_empty());
-        let hits = ix.backlinks(&VaultPath::new("x/target.md").unwrap(), None, 20).unwrap().hits;
+        let hits = ix.backlinks(&WorkspacePath::new("x/target.md").unwrap(), None, 20).unwrap().hits;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].label, "x/target");
-        assert!(ix.backlinks(&VaultPath::new("y/target.md").unwrap(), None, 20).unwrap().hits.is_empty());
+        assert!(ix.backlinks(&WorkspacePath::new("y/target.md").unwrap(), None, 20).unwrap().hits.is_empty());
     }
 
     #[test]
@@ -1323,19 +1338,19 @@ mod tests {
 
         // 重新保存 a：行随内容更新；[[c]] 的目标还不存在，落库为未解析
         std::fs::write(dir.path().join("a.md"), "见 [[c]]\n").unwrap();
-        ix.index_note(&VaultPath::new("a.md").unwrap()).unwrap();
+        ix.index_note(&WorkspacePath::new("a.md").unwrap()).unwrap();
         let rows = ix.meta.links_rows().unwrap();
         assert_eq!(rows, [("c".to_owned(), None, None)]);
 
         // c 被创建并索引：之前没解析上的行补挂到 c
         std::fs::write(dir.path().join("c.md"), "# C\n").unwrap();
-        assert_eq!(ix.refresh_note(&VaultPath::new("c.md").unwrap()).unwrap(), Refresh::Indexed(1));
+        assert_eq!(ix.refresh_note(&WorkspacePath::new("c.md").unwrap()).unwrap(), Refresh::Indexed(1));
         let c_id = ix.meta.note_by_path("c.md").unwrap().unwrap().note_id;
         assert_eq!(ix.meta.links_rows().unwrap(), [("c".to_owned(), Some(c_id), None)]);
 
         // a 被删：它的链接行清掉
         std::fs::remove_file(dir.path().join("a.md")).unwrap();
-        assert_eq!(ix.refresh_note(&VaultPath::new("a.md").unwrap()).unwrap(), Refresh::Removed);
+        assert_eq!(ix.refresh_note(&WorkspacePath::new("a.md").unwrap()).unwrap(), Refresh::Removed);
         assert!(ix.meta.links_rows().unwrap().is_empty());
     }
 
@@ -1359,27 +1374,27 @@ mod tests {
 
         // 删 b：[[b]] 退回未解析（不是悬空 id）
         std::fs::remove_file(dir.path().join("b.md")).unwrap();
-        assert_eq!(ix.refresh_note(&VaultPath::new("b.md").unwrap()).unwrap(), Refresh::Removed);
+        assert_eq!(ix.refresh_note(&WorkspacePath::new("b.md").unwrap()).unwrap(), Refresh::Removed);
         assert_eq!(ix.meta.links_rows().unwrap()[0], ("b".to_owned(), None, None));
 
         // 重建 b（新 note_id）：[[b]] 挂到新 id
         std::fs::write(dir.path().join("b.md"), "# B2\n").unwrap();
-        ix.refresh_note(&VaultPath::new("b.md").unwrap()).unwrap();
+        ix.refresh_note(&WorkspacePath::new("b.md").unwrap()).unwrap();
         let b2_id = ix.meta.note_by_path("b.md").unwrap().unwrap().note_id;
         assert_ne!(b2_id, b_id);
         assert_eq!(ix.meta.links_rows().unwrap()[0], ("b".to_owned(), Some(b2_id.clone()), None));
 
         // b 改名为 c：[[b]] 不再解析（与预览点击的判定一致）
         std::fs::rename(dir.path().join("b.md"), dir.path().join("c.md")).unwrap();
-        ix.rename_note(&VaultPath::new("b.md").unwrap(), &VaultPath::new("c.md").unwrap()).unwrap();
+        ix.rename_note(&WorkspacePath::new("b.md").unwrap(), &WorkspacePath::new("c.md").unwrap()).unwrap();
         assert_eq!(ix.meta.links_rows().unwrap()[0], ("b".to_owned(), None, None));
 
         // t 改标题：靠标题解析的行退回未解析；改回来又挂上
         std::fs::write(dir.path().join("t.md"), "---\ntitle: 别的\n---\n").unwrap();
-        ix.index_note(&VaultPath::new("t.md").unwrap()).unwrap();
+        ix.index_note(&WorkspacePath::new("t.md").unwrap()).unwrap();
         assert_eq!(ix.meta.links_rows().unwrap()[1], ("乙标题".to_owned(), None, None));
         std::fs::write(dir.path().join("t.md"), "---\ntitle: 乙标题\n---\n").unwrap();
-        ix.index_note(&VaultPath::new("t.md").unwrap()).unwrap();
+        ix.index_note(&WorkspacePath::new("t.md").unwrap()).unwrap();
         assert_eq!(ix.meta.links_rows().unwrap()[1], ("乙标题".to_owned(), Some(t_id), None));
     }
 
@@ -1395,17 +1410,17 @@ mod tests {
 
         // y 也叫"甲"：歧义，行退回未解析
         std::fs::write(dir.path().join("y.md"), "---\ntitle: 甲\n---\n").unwrap();
-        ix.refresh_note(&VaultPath::new("y.md").unwrap()).unwrap();
+        ix.refresh_note(&WorkspacePath::new("y.md").unwrap()).unwrap();
         assert_eq!(ix.meta.links_rows().unwrap(), [("甲".to_owned(), None, None)]);
 
         // y 删掉：又只剩 x，挂回去
         std::fs::remove_file(dir.path().join("y.md")).unwrap();
-        ix.refresh_note(&VaultPath::new("y.md").unwrap()).unwrap();
+        ix.refresh_note(&WorkspacePath::new("y.md").unwrap()).unwrap();
         assert_eq!(ix.meta.links_rows().unwrap(), [("甲".to_owned(), Some(x_id.clone()), None)]);
 
         // 出现文件 甲.md：文件名优先于标题
         std::fs::write(dir.path().join("甲.md"), "z\n").unwrap();
-        ix.refresh_note(&VaultPath::new("甲.md").unwrap()).unwrap();
+        ix.refresh_note(&WorkspacePath::new("甲.md").unwrap()).unwrap();
         let file_id = ix.meta.note_by_path("甲.md").unwrap().unwrap().note_id;
         assert_ne!(file_id, x_id);
         assert_eq!(ix.meta.links_rows().unwrap(), [("甲".to_owned(), Some(file_id), None)]);
@@ -1418,7 +1433,7 @@ mod tests {
         let (_dir, mut ix) = setup(&[("a.md", "[[b]]\n"), ("b.md", "---\ntitle: B\n---\nold\n")]);
         let r = ix.sync_all(|_, _| {});
         assert!(r.errors.is_empty(), "{r:?}");
-        let b = VaultPath::new("b.md").unwrap();
+        let b = WorkspacePath::new("b.md").unwrap();
         let stamp = FileStamp { mtime: std::time::UNIX_EPOCH, size: 0, hash: 0 };
 
         ix.index_document(&b, &Document::from_text("---\ntitle: B\n---\nnew\n"), stamp).unwrap();
@@ -1432,7 +1447,7 @@ mod tests {
         );
         ix.reconcile_links().unwrap();
 
-        let c = VaultPath::new("c.md").unwrap();
+        let c = WorkspacePath::new("c.md").unwrap();
         ix.index_document(&c, &Document::from_text("c\n"), stamp).unwrap();
         assert_eq!(
             ix.touched.notes,
@@ -1524,8 +1539,8 @@ mod tests {
     #[test]
     fn refresh_note_follows_disk() {
         let (dir, mut ix) = setup(&[("a.md", "anchor one\n")]);
-        let a = VaultPath::new("a.md").unwrap();
-        let b = VaultPath::new("b.md").unwrap();
+        let a = WorkspacePath::new("a.md").unwrap();
+        let b = WorkspacePath::new("b.md").unwrap();
         assert_eq!(ix.refresh_note(&a).unwrap(), Refresh::Indexed(1));
         assert_eq!(ix.refresh_note(&a).unwrap(), Refresh::Unchanged);
         // 不存在也没索引过：无事发生
@@ -1558,12 +1573,12 @@ mod tests {
             ix.tag_counts(None).unwrap().into_iter().map(|t| (t.tag, t.note_count)).collect::<Vec<_>>()
         };
         assert_eq!(list(&ix), [("rust".into(), 2), ("rust/cli".into(), 1), ("中文".into(), 1)]);
-        let a = VaultPath::new("a.md").unwrap();
+        let a = WorkspacePath::new("a.md").unwrap();
         std::fs::write(dir.path().join("a.md"), "body #new\n").unwrap();
         ix.refresh_note(&a).unwrap();
         assert_eq!(list(&ix), [("new".into(), 1), ("rust".into(), 1)]);
-        let renamed = VaultPath::new("renamed.md").unwrap();
-        ix.vault.rename(&a, &renamed).unwrap();
+        let renamed = WorkspacePath::new("renamed.md").unwrap();
+        ix.workspace.rename(&a, &renamed).unwrap();
         ix.rename_note(&a, &renamed).unwrap();
         assert_eq!(ix.tag_counts(Some(&renamed)).unwrap()[0].tag, "rust");
         std::fs::remove_file(dir.path().join("b.md")).unwrap();
@@ -1577,15 +1592,15 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let source = "---\ntags: [rust]\n---\n\nbody #中文\n";
         std::fs::write(dir.path().join("a.md"), source).unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let mut ix = Indexer::open(vault.clone(), data.path()).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let mut ix = Indexer::open(workspace.clone(), data.path()).unwrap();
         assert!(ix.sync_all(|_, _| {}).errors.is_empty());
         drop(ix);
-        let db = rusqlite::Connection::open(data.path().join(vault.id()).join("meta.sqlite")).unwrap();
+        let db = rusqlite::Connection::open(data.path().join(workspace.id()).join("meta.sqlite")).unwrap();
         db.execute_batch("DROP TABLE note_tags; UPDATE index_state SET version = 3 WHERE name = 'meta';")
             .unwrap();
         drop(db);
-        let mut ix = Indexer::open(vault, data.path()).unwrap();
+        let mut ix = Indexer::open(workspace, data.path()).unwrap();
         let report = ix.sync_all(|_, _| {});
         assert!(report.errors.is_empty());
         assert_eq!(report.indexed, 1);
@@ -1635,10 +1650,10 @@ mod tests {
 
         let (dir, _) = setup(&[("a.md", "---\ntags: [rust]\n---\n\nanchor\n\nsecond\n")]);
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let index_dir = data.path().join(vault.id());
-        let path = VaultPath::new("a.md").unwrap();
-        let (_, stamp) = vault.read(&path).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let index_dir = data.path().join(workspace.id());
+        let path = WorkspacePath::new("a.md").unwrap();
+        let (_, stamp) = workspace.read(&path).unwrap();
         let meta = Meta::open(&index_dir.join("meta.sqlite")).unwrap();
         meta.upsert_note(&crate::meta::NoteRow {
             note_id: "legacy".into(),
@@ -1680,7 +1695,7 @@ mod tests {
         col.flush().unwrap();
         drop(col);
 
-        let mut ix = Indexer::open(vault.clone(), data.path()).unwrap();
+        let mut ix = Indexer::open(workspace.clone(), data.path()).unwrap();
         let report = ix.sync_all(|_, _| {});
         assert_eq!((report.indexed, report.unchanged), (1, 0), "{report:?}");
         assert!(report.errors.is_empty(), "{report:?}");
@@ -1690,7 +1705,7 @@ mod tests {
         assert!(ix.search("outdated", 10).unwrap().is_empty());
         assert!(ix.fts().fetch(&["legacy#0".into(), "ghost#0".into()]).unwrap().is_empty());
         drop(ix);
-        let mut ix = Indexer::open(vault, data.path()).unwrap();
+        let mut ix = Indexer::open(workspace, data.path()).unwrap();
         let report = ix.sync_all(|_, _| {});
         assert_eq!((report.indexed, report.unchanged), (0, 1));
         assert_eq!(ix.search("anchor #rust", 1).unwrap().len(), 1);
@@ -1700,12 +1715,12 @@ mod tests {
     fn recreated_fts_reindexes_unchanged_notes() {
         let (dir, _) = setup(&[("a.md", "anchor #rust\n")]);
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let mut ix = Indexer::open(vault.clone(), data.path()).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let mut ix = Indexer::open(workspace.clone(), data.path()).unwrap();
         assert_eq!(ix.sync_all(|_, _| {}).indexed, 1);
         drop(ix);
-        std::fs::remove_dir_all(data.path().join(vault.id()).join("fts")).unwrap();
-        let mut ix = Indexer::open(vault, data.path()).unwrap();
+        std::fs::remove_dir_all(data.path().join(workspace.id()).join("fts")).unwrap();
+        let mut ix = Indexer::open(workspace, data.path()).unwrap();
         let report = ix.sync_all(|_, _| {});
         assert_eq!((report.indexed, report.unchanged), (1, 0), "{report:?}");
         assert_eq!(ix.search("anchor #rust", 1).unwrap().len(), 1);
@@ -1715,19 +1730,19 @@ mod tests {
     fn failed_fts_open_keeps_rebuild_pending() {
         let (dir, _) = setup(&[("a.md", "anchor #rust\n")]);
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let mut ix = Indexer::open(vault.clone(), data.path()).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let mut ix = Indexer::open(workspace.clone(), data.path()).unwrap();
         assert_eq!(ix.sync_all(|_, _| {}).indexed, 1);
         drop(ix);
-        let index_dir = data.path().join(vault.id());
+        let index_dir = data.path().join(workspace.id());
         let fts_dir = index_dir.join("fts");
         std::fs::remove_dir_all(&fts_dir).unwrap();
         std::fs::write(&fts_dir, "not a directory").unwrap();
-        assert!(Indexer::open(vault.clone(), data.path()).is_err());
+        assert!(Indexer::open(workspace.clone(), data.path()).is_err());
         assert_eq!(Meta::open(&index_dir.join("meta.sqlite")).unwrap().fts_version().unwrap(), 0);
         std::fs::remove_file(&fts_dir).unwrap();
         drop(crate::zvec_fts::ZvecFts::open(&fts_dir).unwrap());
-        let mut ix = Indexer::open(vault, data.path()).unwrap();
+        let mut ix = Indexer::open(workspace, data.path()).unwrap();
         let report = ix.sync_all(|_, _| {});
         assert_eq!((report.indexed, report.unchanged), (1, 0), "{report:?}");
         assert_eq!(ix.search("#rust", 10).unwrap().len(), 1);
@@ -1737,15 +1752,22 @@ mod tests {
     fn open_with_zvec_engine_and_reopen() {
         let (dir, _) = setup(&[("a.md", "# A\n\nzvec 引擎 roundtrip\n"), ("b.md", "别的\n")]);
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
         {
-            let mut ix = Indexer::open(vault.clone(), data.path()).unwrap();
+            let mut ix = Indexer::open(workspace.clone(), data.path()).unwrap();
             let r = ix.sync_all(|_, _| {});
             assert_eq!((r.indexed, r.unchanged), (2, 0), "{r:?}");
             assert_eq!(paths(&ix.search("引擎", 5).unwrap()), [("a.md".into(), 1)]);
+            // Some zvec/platform combinations allow another handle in the same process.
+            drop(Indexer::open(workspace.clone(), data.path()));
+            assert_eq!(
+                ix.meta.fts_version().unwrap(),
+                FTS_VERSION,
+                "a competing opener must not invalidate the index"
+            );
         }
         // 重新打开：元数据与索引都在，什么都不用重建
-        let mut ix = Indexer::open(vault, data.path()).unwrap();
+        let mut ix = Indexer::open(workspace, data.path()).unwrap();
         assert_eq!(ix.stats(), (2, 3));
         let r = ix.sync_all(|_, _| {});
         assert_eq!((r.indexed, r.unchanged), (0, 2), "{r:?}");
@@ -1765,8 +1787,8 @@ mod tests {
             ("d.md", "needle\n"),
         ]);
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let mut ix = Indexer::open(vault, data.path()).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let mut ix = Indexer::open(workspace, data.path()).unwrap();
         let report = ix.sync_all(|_, _| {});
         assert!(report.errors.is_empty(), "{report:?}");
         let notes = |ix: &Indexer, q: &str| {
@@ -1791,22 +1813,22 @@ mod tests {
     fn tag_filters_follow_save_rename_and_remove() {
         let (dir, _) = setup(&[("a.md", "---\ntags: [rust]\n---\n\nanchor #cli\n\nsecond\n")]);
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let mut ix = Indexer::open(vault, data.path()).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let mut ix = Indexer::open(workspace, data.path()).unwrap();
         assert_eq!(ix.sync_all(|_, _| {}).indexed, 1);
         assert_eq!(paths(&ix.search("#rust #cli", 10).unwrap()), [("a.md".into(), 0)]);
         assert_eq!(ix.search("second #rust #cli", 10).unwrap().len(), 1);
-        let old = VaultPath::new("a.md").unwrap();
+        let old = WorkspacePath::new("a.md").unwrap();
         let text = "---\ntags: [new]\n---\n\nanchor\n\nsecond\n";
         std::fs::write(dir.path().join("a.md"), text).unwrap();
-        let (_, stamp) = ix.vault().read(&old).unwrap();
+        let (_, stamp) = ix.workspace().read(&old).unwrap();
         ix.index_text(&old, text, stamp).unwrap();
         assert!(ix.search("#rust", 10).unwrap().is_empty());
         assert!(ix.search("#cli", 10).unwrap().is_empty());
         assert_eq!(paths(&ix.search("#new", 10).unwrap()), [("a.md".into(), 0)]);
         assert_eq!(ix.search("second #new", 10).unwrap().len(), 1);
-        let new = VaultPath::new("moved.md").unwrap();
-        ix.vault().rename(&old, &new).unwrap();
+        let new = WorkspacePath::new("moved.md").unwrap();
+        ix.workspace().rename(&old, &new).unwrap();
         ix.rename_note(&old, &new).unwrap();
         assert_eq!(paths(&ix.search("anchor #new", 10).unwrap()), [("moved.md".into(), 0)]);
         ix.remove_note(&new).unwrap();
@@ -1820,14 +1842,14 @@ mod tests {
         // 编辑器保存：用内存文档
         let doc = Document::from_text("new body here\n\nsecond\n");
         std::fs::write(dir.path().join("n.md"), doc.to_string()).unwrap();
-        let (_, stamp) = ix.vault().read(&VaultPath::new("n.md").unwrap()).unwrap();
-        assert_eq!(ix.index_document(&VaultPath::new("n.md").unwrap(), &doc, stamp).unwrap(), 2);
+        let (_, stamp) = ix.workspace().read(&WorkspacePath::new("n.md").unwrap()).unwrap();
+        assert_eq!(ix.index_document(&WorkspacePath::new("n.md").unwrap(), &doc, stamp).unwrap(), 2);
         assert!(ix.search("old", 5).unwrap().is_empty());
         assert_eq!(ix.search("second", 5).unwrap().len(), 1);
 
         // 重命名：note_id 不变，路径 / 标题更新
-        let (old, new) = (VaultPath::new("n.md").unwrap(), VaultPath::new("dir/m.md").unwrap());
-        ix.vault().rename(&old, &new).unwrap();
+        let (old, new) = (WorkspacePath::new("n.md").unwrap(), WorkspacePath::new("dir/m.md").unwrap());
+        ix.workspace().rename(&old, &new).unwrap();
         ix.rename_note(&old, &new).unwrap();
         let hits = ix.search("second", 5).unwrap();
         assert_eq!(paths(&hits), [("dir/m.md".into(), 1)]);

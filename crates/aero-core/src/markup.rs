@@ -216,7 +216,7 @@ fn mark_wikilink(
         }
         if label_start < label_end {
             out.styles.push((label_start..label_end, Mark::Link));
-            let url = crate::links::encode_vault_url(&pointer.path, pointer.fragment.as_deref());
+            let url = crate::links::encode_workspace_url(&pointer.path, pointer.fragment.as_deref());
             out.links.push((label_start..label_end, url));
         }
         return;
@@ -389,7 +389,10 @@ mod tests {
         assert_eq!(hidden("a [word]{.red} b"), "a word b");
         assert_eq!(hidden("a [word]{.blue} b"), "a word b");
         assert_eq!(hidden("use `a **b**` here"), "use a **b** here");
-        assert_eq!(hidden("你的 **Aero 示例库**。[它](url) 后面"), "你的 Aero 示例库。它 后面");
+        assert_eq!(
+            hidden("你的 **Aero 示例 Workspace**。[它](url) 后面"),
+            "你的 Aero 示例 Workspace。它 后面"
+        );
         assert_eq!(hidden("> 第一行\n> 第二行"), "第一行\n第二行");
         assert_eq!(hidden("> 第一行\n>\n> 第三行"), "第一行\n\n第三行");
         assert_eq!(

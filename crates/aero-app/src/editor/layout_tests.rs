@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use aero_core::{Vault, VaultPath};
+use aero_core::{Workspace, WorkspacePath};
 use gpui_kit::{
     Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     TestAppContext, VisualTestContext, point, px, size,
@@ -313,10 +313,10 @@ fn open(cx: &mut TestAppContext, body: &str) -> (tempfile::TempDir, Entity<Edito
     });
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.md"), body).unwrap();
-    let vault = Arc::new(Vault::open(dir.path()).unwrap());
-    let path = VaultPath::new("a.md").unwrap();
-    let (doc, stamp) = Editor::load(vault.clone(), path.clone()).unwrap();
-    let (editor, _) = cx.add_window_view(|_, cx| Editor::new(vault, path, doc, stamp, cx));
+    let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+    let path = WorkspacePath::new("a.md").unwrap();
+    let (doc, stamp) = Editor::load(workspace.clone(), path.clone()).unwrap();
+    let (editor, _) = cx.add_window_view(|_, cx| Editor::new(workspace, path, doc, stamp, cx));
     (dir, editor)
 }
 

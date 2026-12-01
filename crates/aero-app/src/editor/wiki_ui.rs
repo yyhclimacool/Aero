@@ -79,7 +79,7 @@ impl Editor {
         &mut self,
         generation: u64,
         notes: Task<Result<Vec<aero_core::links::NoteSummary>, String>>,
-        recent: Vec<VaultPath>,
+        recent: Vec<WorkspacePath>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -90,7 +90,7 @@ impl Editor {
         let path = self.path.clone();
         let summary = aero_core::links::NoteSummary::from_document(path.clone(), &self.doc);
         let source = fragment_target.as_ref().map(|_| self.doc.to_string());
-        let vault = self.vault.clone();
+        let workspace = self.workspace.clone();
         let directory = self.link_preview.catalog.clone();
         let task = cx.background_spawn(async move {
             notes.await.and_then(|mut notes| {
@@ -115,7 +115,7 @@ impl Editor {
                         let attachments = if let Some(directory) = &directory {
                             directory.snapshot()?.attachments.clone()
                         } else {
-                            aero_core::attachments::Catalog::read(&vault).map_err(|e| e.to_string())?
+                            aero_core::attachments::Catalog::read(&workspace).map_err(|e| e.to_string())?
                         };
                         catalog.set_attachments(attachments);
                     }
@@ -133,7 +133,7 @@ impl Editor {
                     let (doc, hash) = if resolved == path {
                         (Document::from_text(source.as_deref().unwrap_or_default()), None)
                     } else {
-                        let (doc, stamp) = vault.read(&resolved).map_err(|e| e.to_string())?;
+                        let (doc, stamp) = workspace.read(&resolved).map_err(|e| e.to_string())?;
                         (doc, Some(stamp.hash))
                     };
                     if block_ref {
@@ -285,7 +285,7 @@ impl Editor {
                 cx.notify();
                 return true;
             };
-            if headings.path != self.path && !self.vault.exists(&headings.path) {
+            if headings.path != self.path && !self.workspace.exists(&headings.path) {
                 menu.error = Some("目标笔记已被移走或删除，Esc 关闭后重试".into());
                 cx.notify();
                 return true;
@@ -311,7 +311,7 @@ impl Editor {
                 if let Some(attachment) =
                     index.checked_sub(catalog.notes.len()).and_then(|i| catalog.attachments.entries.get(i))
                 {
-                    if !aero_core::attachments::available(&self.vault, &attachment.path) {
+                    if !aero_core::attachments::available(&self.workspace, &attachment.path) {
                         menu.error = Some("附件已被移走或删除，Esc 关闭后重试".into());
                         cx.notify();
                         return true;
@@ -325,7 +325,7 @@ impl Editor {
                     (target, attachment.path.file_name().to_owned())
                 } else {
                     let aero_core::links::NoteSummary { path, title, .. } = &catalog.notes[index];
-                    if !self.vault.exists(path) {
+                    if !self.workspace.exists(path) {
                         menu.error = Some("该笔记已被移走或删除，Esc 关闭后重新输入 [[ 刷新".into());
                         cx.notify();
                         return true;

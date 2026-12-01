@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use aero_core::links::Resolution;
-use aero_core::{Document, VaultPath};
+use aero_core::{Document, WorkspacePath};
 use gpui_kit::*;
 
 struct EmbeddedSource {
@@ -17,7 +17,7 @@ struct EmbeddedSource {
 }
 
 pub(super) const EMBED_DEPTH: u8 = 3;
-type SourceKey = (VaultPath, Option<String>);
+type SourceKey = (WorkspacePath, Option<String>);
 
 struct SourceLabel {
     title: String,
@@ -46,7 +46,7 @@ pub(super) struct Revision {
     catalog: u64,
     epoch: u64,
     version: u64,
-    path: VaultPath,
+    path: WorkspacePath,
 }
 
 impl Embeds {
@@ -62,17 +62,17 @@ impl Embeds {
 enum Entry {
     /// 持有任务句柄：编辑器关掉时后台读盘随之取消
     Loading {
-        path: VaultPath,
+        path: WorkspacePath,
         request: u64,
         _task: Task<()>,
     },
     Ready {
-        path: VaultPath,
+        path: WorkspacePath,
         title: String,
         source: String,
     },
     Failed {
-        path: VaultPath,
+        path: WorkspacePath,
         error: SharedString,
     },
 }
@@ -80,7 +80,7 @@ enum Entry {
 /// 块元素拿到的嵌入状态。
 pub(super) enum EmbedView {
     Loading,
-    Ready { path: VaultPath, fragment: Option<String>, title: String, source: String },
+    Ready { path: WorkspacePath, fragment: Option<String>, title: String, source: String },
     Failed(SharedString),
 }
 
@@ -89,7 +89,7 @@ impl super::Editor {
         &self,
         target: &str,
         fragment: Option<&str>,
-        origin: Option<&VaultPath>,
+        origin: Option<&WorkspacePath>,
     ) -> Option<Resolution> {
         let origin = origin.unwrap_or(&self.path);
         if target.is_empty() {
@@ -109,7 +109,7 @@ impl super::Editor {
         &self,
         target: &str,
         fragment: &str,
-        origin: Option<&VaultPath>,
+        origin: Option<&WorkspacePath>,
     ) -> Option<String> {
         let Resolution::Resolved { path, fragment } =
             self.resolve_reference(target, Some(fragment), origin)?
@@ -120,7 +120,7 @@ impl super::Editor {
         Some(format!("{} › {}", label.title, label.excerpt.as_deref()?))
     }
 
-    pub(super) fn navigation_markdown(&self, source: &str, origin: Option<&VaultPath>) -> String {
+    pub(super) fn navigation_markdown(&self, source: &str, origin: Option<&WorkspacePath>) -> String {
         aero_core::links::to_markdown_with_labels(source, |link| {
             let fragment = link.fragment.as_deref().filter(|f| f.starts_with('^'))?;
             self.navigation_label(&link.target, fragment, origin)
@@ -129,7 +129,7 @@ impl super::Editor {
 
     pub(super) fn continuation(
         &self,
-        path: &VaultPath,
+        path: &WorkspacePath,
         fragment: Option<&str>,
     ) -> Option<Result<&str, &str>> {
         self.embeds
@@ -138,7 +138,7 @@ impl super::Editor {
             .map(|v| v.as_ref().map(|label| label.title.as_str()).map_err(String::as_str))
     }
 
-    pub(super) fn reference_anchor(&self, path: &VaultPath, fragment: &Option<String>) -> Option<String> {
+    pub(super) fn reference_anchor(&self, path: &WorkspacePath, fragment: &Option<String>) -> Option<String> {
         self.embeds
             .navigation
             .get(&(path.clone(), fragment.clone()))
@@ -150,7 +150,7 @@ impl super::Editor {
         &self,
         target: &str,
         fragment: Option<&str>,
-        origin: Option<&VaultPath>,
+        origin: Option<&WorkspacePath>,
     ) -> EmbedView {
         let resolution = self.resolve_reference(target, fragment, origin);
         if let Some(Resolution::Resolved { path, fragment }) = &resolution {
@@ -234,42 +234,45 @@ impl super::Editor {
             if debounce {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
             }
-            let Ok((revision, snapshot, vault, directory, overlays, copies)) = this.update(cx, |this, cx| {
-                #[cfg(test)]
-                {
-                    this.embeds.scan_count += 1;
-                }
-                let mut copies = HashSet::new();
-                let mut overlay = |editor: &super::Editor| {
-                    if let Some(super::Banner::Conflict { copy }) = &editor.banner {
-                        copies.insert(copy.clone());
+            let Ok((revision, snapshot, workspace, directory, overlays, copies)) =
+                this.update(cx, |this, cx| {
+                    #[cfg(test)]
+                    {
+                        this.embeds.scan_count += 1;
                     }
-                    (!editor.is_deleted()).then(|| (editor.path.clone(), editor.doc.clone()))
-                };
-                let mut overlays: HashMap<_, _> = super::Editor::live_editors(this.vault.id(), cx)
-                    .into_iter()
-                    .filter(|editor| editor.entity_id() != cx.entity_id())
-                    .filter_map(|editor| overlay(editor.read(cx)))
-                    .collect();
-                if let Some((path, doc)) = overlay(this) {
-                    overlays.insert(path, doc);
-                }
-                (
-                    this.embed_revision(cx),
-                    this.doc.snapshot(),
-                    this.vault.clone(),
-                    this.link_preview.catalog.clone(),
-                    overlays,
-                    copies,
-                )
-            }) else {
+                    let mut copies = HashSet::new();
+                    let mut overlay = |editor: &super::Editor| {
+                        if let Some(super::Banner::Conflict { copy }) = &editor.banner {
+                            copies.insert(copy.clone());
+                        }
+                        (!editor.is_deleted()).then(|| (editor.path.clone(), editor.doc.clone()))
+                    };
+                    let mut overlays: HashMap<_, _> = super::Editor::live_editors(this.workspace.id(), cx)
+                        .into_iter()
+                        .filter(|editor| editor.entity_id() != cx.entity_id())
+                        .filter_map(|editor| overlay(editor.read(cx)))
+                        .collect();
+                    if let Some((path, doc)) = overlay(this) {
+                        overlays.insert(path, doc);
+                    }
+                    (
+                        this.embed_revision(cx),
+                        this.doc.snapshot(),
+                        this.workspace.clone(),
+                        this.link_preview.catalog.clone(),
+                        overlays,
+                        copies,
+                    )
+                })
+            else {
                 return;
             };
             let origin = revision.path.clone();
             let (targets, resolver, resolved, navigation) = cx
                 .background_spawn(async move {
                     let source = snapshot.text().to_string();
-                    let directory = directory.unwrap_or_else(|| crate::catalog::Catalog::new(vault.clone()));
+                    let directory =
+                        directory.unwrap_or_else(|| crate::catalog::Catalog::new(workspace.clone()));
                     let mut resolver = directory.snapshot().map(|s| s.resolver.clone()).unwrap_or_default();
                     let mut overlays = overlays;
                     for (path, doc) in &mut overlays {
@@ -321,7 +324,7 @@ impl super::Editor {
                             let doc = if let Some(doc) = overlays.get(&path) {
                                 Ok(doc)
                             } else {
-                                disk = super::source_cache::read(&vault, &path);
+                                disk = super::source_cache::read(&workspace, &path);
                                 disk.as_deref().map_err(|e| format!("无法读取笔记：{e}"))
                             };
                             let label = doc
@@ -360,7 +363,7 @@ impl super::Editor {
 
     fn embed_revision(&self, cx: &App) -> Revision {
         Revision {
-            sources: super::live_sources::generation(self.vault.id(), cx),
+            sources: super::live_sources::generation(self.workspace.id(), cx),
             catalog: self.link_preview.resolver_generation,
             epoch: self.io.epoch,
             version: self.doc.version(),
@@ -428,19 +431,19 @@ impl super::Editor {
     fn load_embed(
         &self,
         key: (String, Option<String>),
-        path: VaultPath,
+        path: WorkspacePath,
         fragment: Option<String>,
         request: u64,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        let vault = self.vault.clone();
+        let workspace = self.workspace.clone();
         let epoch = self.io.epoch;
         let origin = self.path.clone();
         cx.spawn(async move |this, cx| {
             let read_path = path.clone();
             let read = cx
                 .background_spawn(async move {
-                    let doc = super::source_cache::read(&vault, &read_path).map_err(|e| format!("无法读取笔记：{e}"))?;
+                    let doc = super::source_cache::read(&workspace, &read_path).map_err(|e| format!("无法读取笔记：{e}"))?;
                     let source = slice(&doc, fragment.as_deref())?;
                     let title = doc.title_or(read_path.stem());
                     Ok::<_, String>((title, source))
@@ -466,8 +469,8 @@ impl super::Editor {
     }
 
     /// 别的笔记动了（保存、外部改动、改名、删除）：丢掉它的嵌入缓存与所有失败项，下一帧重读。
-    pub fn invalidate_embeds(&mut self, paths: &[VaultPath], cx: &mut Context<Self>) {
-        super::source_cache::invalidate(self.vault.id(), paths);
+    pub fn invalidate_embeds(&mut self, paths: &[WorkspacePath], cx: &mut Context<Self>) {
+        super::source_cache::invalidate(self.workspace.id(), paths);
         // An external source event can arrive while the old source is being
         // read. Dropping the owner prevents that result from being applied.
         self.embeds.scan = None;
@@ -485,7 +488,7 @@ impl super::Editor {
 }
 
 /// Validate the fragment before making the continuation clickable.
-fn source_label(doc: &Document, path: &VaultPath, fragment: Option<&str>) -> Result<SourceLabel, String> {
+fn source_label(doc: &Document, path: &WorkspacePath, fragment: Option<&str>) -> Result<SourceLabel, String> {
     let title = doc.title_or(path.stem());
     if let Some(id) = fragment.and_then(|f| f.strip_prefix('^')) {
         let block = aero_core::block_refs::resolve(doc, id)?;
@@ -526,7 +529,7 @@ fn strip_front_matter(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{Entry, slice, strip_front_matter};
-    use aero_core::{Document, Edit, VaultPath};
+    use aero_core::{Document, Edit, WorkspacePath};
     use gpui_kit::{TestAppContext, VisualTestContext};
     use std::time::Duration;
 
@@ -536,22 +539,22 @@ mod tests {
         const DOC: &str = "d-01arz3ndektsv4rrffq69g5faw";
         const BLOCK: &str = "b-01arz3ndektsv4rrffq69g5fav";
         let destination = format!("见 [[id:{DOC}#^{BLOCK}|旧名]]。\n\n![[id:{DOC}#^{BLOCK}|旧名]]\n");
-        let (_dir, vault, _, target) = super::super::tests::open(cx, &destination);
-        let path = VaultPath::new("source.md").unwrap();
-        let copy = VaultPath::new("source.conflict.md").unwrap();
+        let (_dir, workspace, _, target) = super::super::tests::open(cx, &destination);
+        let path = WorkspacePath::new("source.md").unwrap();
+        let copy = WorkspacePath::new("source.conflict.md").unwrap();
         let address = format!("id:{DOC}");
         let fragment = format!("^{BLOCK}");
         let disk = format!("---\ntitle: 旧标题\naero:\n  id: {DOC}\n---\n\n**原文** ^{BLOCK}\n");
-        vault.create_bytes(&path, disk.as_bytes()).unwrap();
-        let (doc, stamp) = Editor::load(vault.clone(), path.clone()).unwrap();
+        workspace.create_bytes(&path, disk.as_bytes()).unwrap();
+        let (doc, stamp) = Editor::load(workspace.clone(), path.clone()).unwrap();
         let (source, _) =
-            cx.add_window_view(|_, cx| Editor::new(vault.clone(), path.clone(), doc, stamp, cx));
+            cx.add_window_view(|_, cx| Editor::new(workspace.clone(), path.clone(), doc, stamp, cx));
         cx.run_until_parked();
         let label = |cx: &mut TestAppContext| {
             target.read_with(cx, |e, _| e.navigation_label(&address, &fragment, None))
         };
         assert_eq!(label(cx).as_deref(), Some("旧标题 › 原文"));
-        vault.create_bytes(&copy, disk.replace("原文", "磁盘冲突").as_bytes()).unwrap();
+        workspace.create_bytes(&copy, disk.replace("原文", "磁盘冲突").as_bytes()).unwrap();
         source.update(cx, |e, cx| {
             e.doc
                 .edit(Edit::replace(0..e.doc.len(), disk.replace("旧标题", "新标题").replace("原文", "草稿")))
@@ -567,7 +570,7 @@ mod tests {
                 Some(super::EmbedView::Ready { source, .. }) if source.contains("草稿")));
             assert_eq!(e.doc.to_string(), destination);
         });
-        assert_eq!(vault.read(&path).unwrap().0.to_string(), disk);
+        assert_eq!(workspace.read(&path).unwrap().0.to_string(), disk);
         source.update(cx, |e, cx| {
             e.doc.undo().unwrap();
             e.after_doc_change(cx);
@@ -575,7 +578,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(label(cx).is_none(), "ordinary duplicate identities remain ambiguous");
-        std::fs::remove_file(vault.fs_path(&copy)).unwrap();
+        std::fs::remove_file(workspace.fs_path(&copy)).unwrap();
         target.update(cx, |e, cx| e.invalidate_embeds(std::slice::from_ref(&copy), cx));
         cx.run_until_parked();
         assert_eq!(label(cx).as_deref(), Some("旧标题 › 原文"));
@@ -587,14 +590,14 @@ mod tests {
     fn deleted_live_source_invalidates_nested_references_and_recovers(cx: &mut TestAppContext) {
         use super::super::Editor;
         use super::EmbedView;
-        let (_dir, vault, _path, target) = super::super::tests::open(cx, "![[middle]]\n");
-        let path = VaultPath::new("source.md").unwrap();
-        let middle_path = VaultPath::new("middle.md").unwrap();
-        vault.create_bytes(&path, b"original source\n").unwrap();
-        vault.create_bytes(&middle_path, b"![[source]]\n").unwrap();
-        let (doc, stamp) = Editor::load(vault.clone(), path.clone()).unwrap();
+        let (_dir, workspace, _path, target) = super::super::tests::open(cx, "![[middle]]\n");
+        let path = WorkspacePath::new("source.md").unwrap();
+        let middle_path = WorkspacePath::new("middle.md").unwrap();
+        workspace.create_bytes(&path, b"original source\n").unwrap();
+        workspace.create_bytes(&middle_path, b"![[source]]\n").unwrap();
+        let (doc, stamp) = Editor::load(workspace.clone(), path.clone()).unwrap();
         let (source, _) =
-            cx.add_window_view(|_, cx| Editor::new(vault.clone(), path.clone(), doc, stamp, cx));
+            cx.add_window_view(|_, cx| Editor::new(workspace.clone(), path.clone(), doc, stamp, cx));
         target.update(cx, |e, cx| e.refresh_embeds(cx));
         cx.run_until_parked();
         for restored in ["original source\n", "new source\n"] {
@@ -608,7 +611,7 @@ mod tests {
                     EmbedView::Ready { .. }
                 ));
             });
-            std::fs::remove_file(vault.fs_path(&path)).unwrap();
+            std::fs::remove_file(workspace.fs_path(&path)).unwrap();
             source.update(cx, |e, cx| e.mark_deleted(cx));
             target.read_with(cx, |e, cx| {
                 assert!(
@@ -633,7 +636,7 @@ mod tests {
                 "original source\n",
                 "recovery buffer remains available to the user"
             );
-            vault.create_bytes(&path, restored.as_bytes()).unwrap();
+            workspace.create_bytes(&path, restored.as_bytes()).unwrap();
             source.update(cx, |e, cx| e.check_external(cx));
             cx.run_until_parked();
             cx.executor().advance_clock(Duration::from_millis(100));
@@ -648,7 +651,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn embed_scans_coalesce_edits_and_reuse_a_current_snapshot(cx: &mut TestAppContext) {
-        let (_dir, _vault, _path, editor) = super::super::tests::open(cx, "![[first]]");
+        let (_dir, _workspace, _path, editor) = super::super::tests::open(cx, "![[first]]");
         editor.update(cx, |editor, cx| editor.refresh_embeds(cx));
         cx.run_until_parked();
         editor.update(cx, |editor, cx| {
@@ -677,7 +680,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn embed_scan_rejects_a_reply_from_before_reload_even_at_the_same_version(cx: &mut TestAppContext) {
-        let (_dir, _vault, _path, editor) = super::super::tests::open(cx, "![[old]]");
+        let (_dir, _workspace, _path, editor) = super::super::tests::open(cx, "![[old]]");
         let visual = &mut VisualTestContext::from_window(cx.windows()[0], cx);
         editor.update(visual, |editor, cx| {
             let old = editor.embed_revision(cx);
@@ -696,11 +699,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn completed_embed_load_cannot_restore_an_evicted_entry(cx: &mut TestAppContext) {
-        let (dir, _vault, _path, editor) = super::super::tests::open(cx, "![[b]]");
+        let (dir, _workspace, _path, editor) = super::super::tests::open(cx, "![[b]]");
         std::fs::write(dir.path().join("b.md"), "target body").unwrap();
         editor.update(cx, |editor, cx| {
             let key = ("b".into(), None);
-            let path = VaultPath::new("b.md").unwrap();
+            let path = WorkspacePath::new("b.md").unwrap();
             let task = editor.load_embed(key.clone(), path.clone(), None, 1, cx);
             editor.embeds.entries.insert(key.clone(), Entry::Loading { path, request: 1, _task: task });
             let Entry::Loading { _task, .. } = editor.embeds.entries.remove(&key).unwrap() else {

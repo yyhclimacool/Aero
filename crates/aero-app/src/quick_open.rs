@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use aero_core::{Vault, VaultPath};
+use aero_core::{Workspace, WorkspacePath};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::component::input::Input;
@@ -26,7 +26,7 @@ const SYNC_CATALOG_LIMIT: usize = 256;
 const FILTER_DEBOUNCE: Duration = Duration::from_millis(100);
 
 pub enum QuickOpenEvent {
-    Open(VaultPath),
+    Open(WorkspacePath),
     /// 新建名为该串的笔记
     Create(String),
     Execute {
@@ -45,7 +45,7 @@ struct PendingConfirmation {
     filter_generation: u64,
     catalog_generation: u64,
     create: bool,
-    selection: Option<VaultPath>,
+    selection: Option<WorkspacePath>,
 }
 
 pub struct QuickOpen {
@@ -54,7 +54,7 @@ pub struct QuickOpen {
     prepared: Arc<crate::matching::Notes>,
     prepared_for: Option<Arc<Vec<NoteSummary>>>,
     filter_cancel: Option<crate::matching::Cancel>,
-    catalog_vault: Option<String>,
+    catalog_workspace: Option<String>,
     /// 丢弃上一次 set_notes 尚未完成的目录结果。
     catalog_generation: u64,
     catalog_status: Option<Result<(), String>>,
@@ -62,11 +62,11 @@ pub struct QuickOpen {
     filter_task: Option<Task<()>>,
     filter_query: String,
     filtering: bool,
-    pending_selection: Option<VaultPath>,
+    pending_selection: Option<WorkspacePath>,
     pending_confirmation: Option<PendingConfirmation>,
-    has_vault: bool,
+    has_workspace: bool,
     /// 最近打开的在前
-    recent: Vec<VaultPath>,
+    recent: Vec<WorkspacePath>,
     commands: Vec<Command>,
     recent_commands: Vec<&'static str>,
     command_mode: bool,
@@ -95,7 +95,7 @@ impl QuickOpen {
             prepared: Arc::new(crate::matching::Notes::new(&[])),
             prepared_for: None,
             filter_cancel: None,
-            catalog_vault: None,
+            catalog_workspace: None,
             catalog_generation: 0,
             catalog_status: None,
             filter_generation: 0,
@@ -104,7 +104,7 @@ impl QuickOpen {
             filtering: false,
             pending_selection: None,
             pending_confirmation: None,
-            has_vault: false,
+            has_workspace: false,
             recent: Vec::new(),
             commands,
             recent_commands,
@@ -122,24 +122,24 @@ impl QuickOpen {
 
     pub fn set_notes(
         &mut self,
-        vault: Arc<Vault>,
+        workspace: Arc<Workspace>,
         service: Entity<SearchService>,
-        recent: Vec<VaultPath>,
+        recent: Vec<WorkspacePath>,
         cx: &mut Context<Self>,
     ) {
-        if self.catalog_vault.as_deref() != Some(vault.id()) {
+        if self.catalog_workspace.as_deref() != Some(workspace.id()) {
             self.candidates = Arc::default();
             self.shown.clear();
             self.pending_selection = None;
         }
-        self.catalog_vault = Some(vault.id().to_owned());
+        self.catalog_workspace = Some(workspace.id().to_owned());
         self.recent = recent;
-        self.has_vault = true;
+        self.has_workspace = true;
         self.catalog_status = None;
         self.catalog_generation += 1;
         self.refilter(cx);
         let generation = self.catalog_generation;
-        let notes = service.read(cx).catalog_snapshot_for(vault, cx);
+        let notes = service.read(cx).catalog_snapshot_for(workspace, cx);
         cx.spawn(async move |this, cx| {
             let notes = notes.await.map(|snapshot| (snapshot.notes.clone(), snapshot.prepared.clone()));
             let _ = this.update(cx, |this, cx| this.apply_catalog(generation, notes, cx));
@@ -186,7 +186,7 @@ impl QuickOpen {
         }
     }
 
-    fn selected_path(&self) -> Option<VaultPath> {
+    fn selected_path(&self) -> Option<WorkspacePath> {
         if self.command_mode {
             return None;
         }
@@ -242,7 +242,7 @@ impl QuickOpen {
         self.refilter_with_selection(self.selected_path(), cx);
     }
 
-    fn refilter_with_selection(&mut self, selection: Option<VaultPath>, cx: &mut Context<Self>) {
+    fn refilter_with_selection(&mut self, selection: Option<WorkspacePath>, cx: &mut Context<Self>) {
         if self.prepared_for.as_ref().is_none_or(|notes| !Arc::ptr_eq(notes, &self.candidates)) {
             self.prepared = Arc::new(crate::matching::Notes::new(&self.candidates));
             self.prepared_for = Some(self.candidates.clone());
@@ -341,7 +341,7 @@ impl QuickOpen {
         &mut self,
         generation: u64,
         shown: Vec<usize>,
-        selection: Option<VaultPath>,
+        selection: Option<WorkspacePath>,
         cx: &mut Context<Self>,
     ) {
         if generation != self.filter_generation {
@@ -351,7 +351,7 @@ impl QuickOpen {
         self.filtering = false;
         self.pending_selection = None;
         self.shown = shown;
-        self.has_query = self.has_vault
+        self.has_query = self.has_workspace
             && !self.command_mode
             && !self.filter_query.is_empty()
             && matches!(self.catalog_status, Some(Ok(())));
@@ -426,7 +426,7 @@ impl QuickOpen {
             }
             return;
         }
-        if !self.has_vault {
+        if !self.has_workspace {
             return;
         }
         if self.filtering || self.catalog_status.is_none() {
@@ -453,7 +453,7 @@ impl QuickOpen {
 
 /// 只保留最好的 12 项，不为整个目录分配排序数组。大目录在后台调用。
 #[cfg(test)]
-fn filter_notes(candidates: &[NoteSummary], recent: &[VaultPath], query: &str) -> Vec<usize> {
+fn filter_notes(candidates: &[NoteSummary], recent: &[WorkspacePath], query: &str) -> Vec<usize> {
     filter_prepared(
         candidates,
         &crate::matching::Notes::new(candidates),
@@ -466,7 +466,7 @@ fn filter_notes(candidates: &[NoteSummary], recent: &[VaultPath], query: &str) -
 fn filter_prepared(
     candidates: &[NoteSummary],
     prepared: &crate::matching::Notes,
-    recent: &[VaultPath],
+    recent: &[WorkspacePath],
     query: &str,
     cancelled: &AtomicBool,
 ) -> Vec<usize> {
@@ -602,7 +602,7 @@ impl Render for QuickOpen {
                     .track_scroll(&self.scroll)
                     .children(rows)
                     .when(
-                        self.has_vault
+                        self.has_workspace
                             && !self.command_mode
                             && (self.filtering || !matches!(self.catalog_status, Some(Ok(())))),
                         |el| {
@@ -617,17 +617,17 @@ impl Render for QuickOpen {
                     .when(
                         empty
                             && !self.filtering
-                            && (!self.has_vault
+                            && (!self.has_workspace
                                 || self.command_mode
                                 || matches!(self.catalog_status, Some(Ok(())))),
                         |el| {
                             el.child(div().px_3().py_2().text_sm().text_color(muted).child(
                                 if self.command_mode {
                                     "没有匹配的可用命令。"
-                                } else if !self.has_vault {
-                                    "请先打开 Vault，或输入 > 搜索命令。"
+                                } else if !self.has_workspace {
+                                    "请先打开 Workspace，或输入 > 搜索命令。"
                                 } else {
-                                    "这个 vault 里还没有笔记。"
+                                    "这个 workspace 里还没有笔记。"
                                 },
                             ))
                         },
@@ -644,7 +644,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use aero_core::{Vault, VaultPath};
+    use aero_core::{Workspace, WorkspacePath};
     use gpui_kit::{AppContext as _, TestAppContext};
 
     // 不能 `use super::*`：它会把 GPUI 的 `test` 属性宏带进作用域，遮住标准 `#[test]`
@@ -653,12 +653,12 @@ mod tests {
 
     fn large_picker(window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<QuickOpen>) -> QuickOpen {
         let mut picker = QuickOpen::new(vec![], vec![], window, cx);
-        picker.has_vault = true;
+        picker.has_workspace = true;
         picker.catalog_status = Some(Ok(()));
         picker.candidates = (0..512)
             .map(|i| aero_core::links::NoteSummary {
                 title: format!("note {i}"),
-                path: VaultPath::new(&format!("{i:04}.md")).unwrap(),
+                path: WorkspacePath::new(&format!("{i:04}.md")).unwrap(),
                 aliases: vec![],
             })
             .collect::<Vec<_>>()
@@ -814,13 +814,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn vault_switch_cancels_pending_confirmation(cx: &mut TestAppContext) {
+    fn workspace_switch_cancels_pending_confirmation(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("0511.md"), "other vault").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        std::fs::write(dir.path().join("0511.md"), "other workspace").unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         cx.update(|cx| service.read(cx).close_blocking());
         let (picker, visual) = cx.add_window_view(large_picker);
         let events = record_note_events(&picker, visual);
@@ -829,12 +829,12 @@ mod tests {
             p.refilter(cx);
             p.confirm(false, cx);
             let obsolete = p.filter_generation;
-            p.set_notes(vault, service, vec![], cx);
+            p.set_notes(workspace, service, vec![], cx);
             p.receive_filter(obsolete, vec![usize::MAX], None, cx);
         });
         finish_filter(visual);
         assert_eq!(picker.read_with(visual, |p, _| p.shown_paths().len()), 1);
-        assert!(events.borrow().is_empty(), "Enter must not carry over to the new vault");
+        assert!(events.borrow().is_empty(), "Enter must not carry over to the new workspace");
     }
 
     #[gpui_kit::test]
@@ -861,13 +861,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("n.md"), "---\naliases: silver\n---\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         cx.update(|cx| service.read(cx).close_blocking());
         let (picker, visual) = cx.add_window_view(|window, cx| {
             let mut picker = QuickOpen::new(vec![], vec![], window, cx);
-            picker.set_notes(vault, service, vec![], cx);
-            assert!(picker.candidates.is_empty(), "set_notes must not enumerate the vault synchronously");
+            picker.set_notes(workspace, service, vec![], cx);
+            assert!(picker.candidates.is_empty(), "set_notes must not enumerate the workspace synchronously");
             assert!(picker.catalog_status.is_none());
             picker.input.update(cx, |s, cx| s.set_value("silver", window, cx));
             picker.refilter(cx);
@@ -886,12 +886,12 @@ mod tests {
         cx.update(gpui_kit::init);
         let (picker, visual) = cx.add_window_view(|window, cx| {
             let mut picker = QuickOpen::new(vec![], vec![], window, cx);
-            picker.has_vault = true;
+            picker.has_workspace = true;
             picker.catalog_status = Some(Ok(()));
             picker.candidates = (0..2048)
                 .map(|i| aero_core::links::NoteSummary {
                     title: format!("note {i}"),
-                    path: VaultPath::new(&format!("{i:04}.md")).unwrap(),
+                    path: WorkspacePath::new(&format!("{i:04}.md")).unwrap(),
                     aliases: vec![],
                 })
                 .collect::<Vec<_>>()
@@ -949,7 +949,7 @@ mod tests {
             .rev()
             .map(|i| aero_core::links::NoteSummary {
                 title: format!("Note {}", i % 5),
-                path: VaultPath::new(&format!("dir/{i:04}.md")).unwrap(),
+                path: WorkspacePath::new(&format!("dir/{i:04}.md")).unwrap(),
                 aliases: vec![format!("雪 山 {}", i % 7)],
             })
             .collect();
@@ -987,22 +987,22 @@ mod tests {
         for name in ["b.md", "c.md"] {
             std::fs::write(dir.path().join(name), "body").unwrap();
         }
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         cx.update(|cx| service.read(cx).close_blocking());
         let (picker, visual) = cx.add_window_view(|window, cx| {
             let mut picker = QuickOpen::new(vec![], vec![], window, cx);
-            picker.set_notes(vault.clone(), service.clone(), vec![], cx);
+            picker.set_notes(workspace.clone(), service.clone(), vec![], cx);
             picker
         });
         visual.run_until_parked();
         std::fs::write(dir.path().join("a.md"), "new").unwrap();
-        service.update(visual, |s, _| s.catalog.touch([VaultPath::new("a.md").unwrap()]));
+        service.update(visual, |s, _| s.catalog.touch([WorkspacePath::new("a.md").unwrap()]));
         picker.update_in(visual, |p, window, cx| {
             assert_eq!(p.shown_paths(), ["b.md", "c.md"]);
             p.on_select_next(&crate::actions::SelectNext, window, cx);
             let cached = p.candidates.clone();
-            p.set_notes(vault, service, vec![], cx);
+            p.set_notes(workspace, service, vec![], cx);
             assert!(Arc::ptr_eq(&cached, &p.candidates), "reuse the current view's catalog until refreshed");
             assert_eq!(p.shown_paths(), ["b.md", "c.md"]);
             assert_eq!(p.selected_path().unwrap().as_str(), "c.md");
@@ -1021,11 +1021,11 @@ mod tests {
         cx.update(gpui_kit::init);
         let (picker, visual) = cx.add_window_view(|window, cx| {
             let mut picker = QuickOpen::new(vec![], vec![], window, cx);
-            picker.has_vault = true;
+            picker.has_workspace = true;
             let notes = (0..512)
                 .map(|i| aero_core::links::NoteSummary {
                     title: format!("note {i}"),
-                    path: VaultPath::new(&format!("{i:04}.md")).unwrap(),
+                    path: WorkspacePath::new(&format!("{i:04}.md")).unwrap(),
                     aliases: vec![],
                 })
                 .collect();
@@ -1054,29 +1054,29 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn stale_catalog_is_ignored_after_switching_vaults(cx: &mut TestAppContext) {
+    fn stale_catalog_is_ignored_after_switching_workspaces(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let old_dir = tempfile::tempdir().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         std::fs::write(old_dir.path().join("old.md"), "old").unwrap();
         std::fs::write(dir.path().join("new.md"), "---\naliases: silver\n---\n").unwrap();
-        let old_vault = Arc::new(Vault::open(old_dir.path()).unwrap());
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(old_vault.clone(), data.path().into(), cx));
+        let old_workspace = Arc::new(Workspace::open(old_dir.path()).unwrap());
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(old_workspace.clone(), data.path().into(), cx));
         cx.update(|cx| service.read(cx).close_blocking());
         let (picker, visual) = cx.add_window_view(|window, cx| {
             let mut picker = QuickOpen::new(vec![], vec![], window, cx);
-            picker.set_notes(old_vault, service.clone(), vec![], cx);
+            picker.set_notes(old_workspace, service.clone(), vec![], cx);
             let obsolete = picker.catalog_generation;
-            picker.set_notes(vault, service, vec![], cx);
+            picker.set_notes(workspace, service, vec![], cx);
             picker.receive_catalog(obsolete, Err("obsolete error".into()), cx);
             assert_eq!(picker.catalog_status, None);
             picker.receive_catalog(
                 obsolete,
                 Ok(vec![aero_core::links::NoteSummary {
                     title: "old".into(),
-                    path: VaultPath::new("old.md").unwrap(),
+                    path: WorkspacePath::new("old.md").unwrap(),
                     aliases: vec![],
                 }]),
                 cx,
@@ -1098,13 +1098,13 @@ mod tests {
         cx.update(gpui_kit::init);
         let (picker, visual) = cx.add_window_view(|window, cx| {
             let mut picker = QuickOpen::new(crate::actions::commands(), vec![], window, cx);
-            picker.has_vault = true;
+            picker.has_workspace = true;
             picker.catalog_status = Some(Ok(()));
             picker.candidates = Arc::new(
                 (0..512)
                     .map(|i| aero_core::links::NoteSummary {
                         title: format!("note {i}"),
-                        path: VaultPath::new(&format!("{i}.md")).unwrap(),
+                        path: WorkspacePath::new(&format!("{i}.md")).unwrap(),
                         aliases: vec![],
                     })
                     .collect(),
@@ -1154,13 +1154,13 @@ mod tests {
             "---\ntitle: Display\naliases: [quicksilver, '雪 山']\n---\n",
         )
         .unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         // With no engine available, the async disk catalog must still provide aliases.
         cx.update(|cx| service.read(cx).close_blocking());
         let (picker, cx) = cx.add_window_view(|window, cx| {
             let mut picker = QuickOpen::new(vec![], vec![], window, cx);
-            picker.set_notes(vault, service, vec![], cx);
+            picker.set_notes(workspace, service, vec![], cx);
             picker
         });
         cx.run_until_parked();
@@ -1182,8 +1182,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("n.md"), "---\naliases: shared-name\n---\nbody\n").unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         cx.update(|cx| service.read(cx).close_blocking());
         let (picker, visual) = cx.add_window_view(|window, cx| QuickOpen::new(vec![], vec![], window, cx));
         let created = Rc::new(RefCell::new(Vec::new()));
@@ -1196,7 +1196,7 @@ mod tests {
             })
             .detach();
             picker.update(cx, |p, cx| {
-                p.set_notes(vault, service, vec![], cx);
+                p.set_notes(workspace, service, vec![], cx);
                 p.input.update(cx, |s, cx| s.set_value("shared-name", window, cx));
                 p.refilter(cx);
                 p.confirm(false, cx);
@@ -1219,20 +1219,20 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
-        let service = cx.new(|cx| SearchService::new(vault.clone(), data.path().into(), cx));
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
         cx.update(|cx| service.read(cx).close_blocking());
         dir.close().unwrap();
         let (picker, visual) = cx.add_window_view(|window, cx| {
             let mut picker = QuickOpen::new(vec![], vec![], window, cx);
-            picker.set_notes(vault, service, vec![], cx);
+            picker.set_notes(workspace, service, vec![], cx);
             picker
         });
         visual.run_until_parked();
         picker.update_in(visual, |p, window, cx| {
             p.input.update(cx, |s, cx| s.set_value("missing", window, cx));
             p.refilter(cx);
-            assert_eq!(p.rows(), 0, "catalog failure is not an empty vault");
+            assert_eq!(p.rows(), 0, "catalog failure is not an empty workspace");
         });
     }
 
@@ -1292,7 +1292,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn palette_without_vault_cannot_create_notes_after_removing_prefix(cx: &mut TestAppContext) {
+    fn palette_without_workspace_cannot_create_notes_after_removing_prefix(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::actions::init(cx);
@@ -1387,13 +1387,13 @@ mod tests {
             std::fs::write(dir.path().join(p), body).unwrap();
         }
         let data = tempfile::tempdir().unwrap();
-        let vault = Arc::new(Vault::open(dir.path()).unwrap());
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
         let service =
-            cx.update(|cx| cx.new(|cx| SearchService::new(vault.clone(), data.path().to_path_buf(), cx)));
-        let recent = vec![VaultPath::new("todo.md").unwrap()];
+            cx.update(|cx| cx.new(|cx| SearchService::new(workspace.clone(), data.path().to_path_buf(), cx)));
+        let recent = vec![WorkspacePath::new("todo.md").unwrap()];
         let (picker, cx) = cx.add_window_view(|window, cx| {
             let mut picker = QuickOpen::new(vec![], vec![], window, cx);
-            picker.set_notes(vault, service.clone(), recent, cx);
+            picker.set_notes(workspace, service.clone(), recent, cx);
             picker
         });
         let events: Rc<RefCell<Vec<String>>> = Rc::default();

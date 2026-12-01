@@ -755,16 +755,15 @@ mod tests {
                 None => src.to_owned(),
             }
         };
-        let grown = "也可以通过[「文件 → 关闭 Vault」回到库选择页，再从最近列]{.blue}表切换。";
+        let grown = "也可以通过[「文件 → 关闭 Workspace」回到 Workspace 选择页，再从最近列]{.blue}表切换。";
         assert_eq!(
             edit(&format!("{grown}\n"), grown, Slot::Text, Some("pink")),
-            "[也可以通过「文件 → 关闭 Vault」回到库选择页，再从最近列表切换。]{.pink}\n"
+            "[也可以通过「文件 → 关闭 Workspace」回到 Workspace 选择页，再从最近列表切换。]{.pink}\n"
         );
-        let nested =
-            "[也[可以通过[「文件 → 关闭 Vault」回到库选择页，再从最近列]{.blue}表]{.pink}切换。]{.bg-blue}";
+        let nested = "[也[可以通过[「文件 → 关闭 Workspace」回到 Workspace 选择页，再从最近列]{.blue}表]{.pink}切换。]{.bg-blue}";
         assert_eq!(
             edit(&format!("{nested}\n"), nested, Slot::Background, Some("green")),
-            "[也[可以通过[「文件 → 关闭 Vault」回到库选择页，再从最近列]{.blue}表]{.pink}切换。]{.bg-green}\n"
+            "[也[可以通过[「文件 → 关闭 Workspace」回到 Workspace 选择页，再从最近列]{.blue}表]{.pink}切换。]{.bg-green}\n"
         );
         // 选区正好是外层正文：收掉里面的颜色，外层换成本次的颜色
         let outer = "也[可以通过[「文件」]{.blue}表]{.pink}切换。";
