@@ -3,7 +3,7 @@
 
 A blazing fast, AI Native, local-first knowledge IDE.
 
-当前为 macOS 开发版。除编辑、全文搜索和知识互联外，已接入本地语义搜索、Mermaid 与 PDF 预览。MCP、链接卡片和自动更新仍未交付。当前交付状态及各项验收记录见下方「当前未完成项」。
+当前为 macOS 开发版。除编辑、全文搜索和知识互联外，已接入本地语义搜索、Mermaid、PDF 预览与本地 MCP（stdio 与 Streamable HTTP）。链接卡片和自动更新仍未交付。当前交付状态及各项验收记录见下方「当前未完成项」。
 
 ## 运行
 
