@@ -5,11 +5,13 @@
 //! 标签页见 `tabs`，标题栏、三栏布局与分割线、路径行见 `chrome`。
 
 mod chrome;
+mod export;
 pub(crate) mod files;
 pub(crate) mod history;
 #[cfg(test)]
 mod layout_tests;
 mod mcp_review;
+mod nav_history;
 mod tabs;
 
 use std::path::{Path, PathBuf};
@@ -37,6 +39,7 @@ use crate::search_view::{SearchView, SearchViewEvent};
 use crate::tags_view::{TagsView, TagsViewEvent};
 use crate::watch::{Batch, WatchEvent, WorkspaceWatcher};
 use chrome::{PANEL_DEFAULT, SIDEBAR_DEFAULT, SplitDrag};
+use nav_history::{Entry, NavHistory};
 use tabs::{OpenIn, Tab};
 
 /// 一个已打开的 workspace 及其视图。
@@ -46,6 +49,7 @@ struct WorkspaceSession {
     /// 标签页，从左到右；至少有一页（可能是空白的「新标签页」）
     tabs: Vec<Tab>,
     active: usize,
+    panes: Option<tabs::EditorPanes>,
     /// 最近关闭的笔记，最新的在后（⌘⇧T 依次重开）
     closed: Vec<WorkspacePath>,
     /// 全文索引（后台）；状态栏显示进度，搜索视图查询它
@@ -54,6 +58,7 @@ struct WorkspaceSession {
     search_view: Entity<SearchView>,
     tags_view: Entity<TagsView>,
     backlinks: Entity<BacklinksView>,
+    shared_backlinks: Entity<BacklinksView>,
     /// 重内容渲染服务（9.9）：图片等按需渲染，缓存落在应用数据目录
     images: Entity<crate::render::RenderService>,
     /// workspace 目录的文件监听；起不来时编辑器退回轮询、索引只在启动时对齐
@@ -95,6 +100,12 @@ pub struct WorkspaceView {
     /// 两侧拖出来的宽度；实际画多宽还看窗口宽度（`chrome::column_widths`）
     sidebar_width: Pixels,
     panel_width: Pixels,
+    /// 侧栏底部 Workspace 切换器的弹出菜单；记着点开的位置
+    workspace_menu: Option<Point<Pixels>>,
+    /// 专注模式（`ui_design.md` 2.2）：只留正文与一条保存 / 冲突指示，不记进 `state.toml`
+    focus_mode: bool,
+    /// 正在按浏览历史后退 / 前进：这一趟不再入栈（3.3）
+    restoring_history: bool,
     /// 正在拖的分割线
     split: Option<SplitDrag>,
     /// 后台算附件引用计数（`refresh_attachment_references`）；算的时候又来请求就置 `references_again`
@@ -191,6 +202,9 @@ impl WorkspaceView {
         let preview = state.link_preview;
         crate::editor::set_preview_mode(preview, cx);
         crate::editor::set_focus_shows_source(state.focus_shows_source, cx);
+        crate::appearance::set_appearance(Self::appearance_of(&state), cx);
+        crate::appearance::apply_theme(state.theme, Some(window), cx);
+        crate::actions::apply_keybindings(&state.keybindings, cx);
         crate::actions::sync_menus(
             crate::actions::MenuState {
                 preview,
@@ -219,6 +233,9 @@ impl WorkspaceView {
             mcp_review: Default::default(),
             sidebar_width: px(state.sidebar_width.unwrap_or(SIDEBAR_DEFAULT)),
             panel_width: px(state.panel_width.unwrap_or(PANEL_DEFAULT)),
+            workspace_menu: None,
+            focus_mode: false,
+            restoring_history: false,
             split: None,
             references_task: None,
             references_again: false,
@@ -321,6 +338,7 @@ impl WorkspaceView {
                 let tags_sub =
                     cx.subscribe_in(&tags_view, window, |this, _, event, window, cx| match event {
                         TagsViewEvent::Search(tag) => this.search_tag(tag, window, cx),
+                        TagsViewEvent::Rename { old, new } => this.rename_tag(old, new, window, cx),
                     });
                 // 渲染缓存按 workspace 分目录，和索引一样可以随时删掉重建
                 let cache_dir = self.data_dir.join("cache").join(workspace.id());
@@ -343,11 +361,13 @@ impl WorkspaceView {
                     tree,
                     tabs,
                     active: 0,
+                    panes: None,
                     closed: Vec::new(),
                     search,
                     semantic,
                     search_view,
                     tags_view,
+                    shared_backlinks: backlinks.clone(),
                     backlinks,
                     images,
                     _watcher: watcher,
@@ -499,12 +519,7 @@ impl WorkspaceView {
     /// 最近列表里的示例 Workspace 也走示例 Workspace 入口，否则更新过的示例会被旧副本挡住。
     /// 最近列表存的是规范化过的路径，所以两边都按实际目录比。
     fn is_demo_workspace(&self, root: &Path) -> bool {
-        let demo = crate::demo_workspace::root(&self.data_dir);
-        root == demo
-            || std::fs::canonicalize(root)
-                .ok()
-                .zip(std::fs::canonicalize(&demo).ok())
-                .is_some_and(|(a, b)| a == b)
+        same_root(root, &crate::demo_workspace::root(&self.data_dir))
     }
 
     // ---- 笔记 ----
@@ -522,24 +537,45 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        cx.subscribe_in(view, window, |this, _, event: &ReferenceOpened, window, cx| match event {
-            ReferenceOpened::Backlink(hit) => {
-                this.open_note(hit.path.clone(), window, cx);
-                this.navigate_note(&hit.path, tabs::Navigation::Backlink(hit.clone()), window, cx);
+        cx.subscribe_in(view, window, |this, view, event: &ReferenceOpened, window, cx| {
+            let source = this
+                .open
+                .as_ref()
+                .and_then(|open| {
+                    open.editors().find(|editor| editor.read(cx).reference_view().as_ref() == Some(view))
+                })
+                .cloned();
+            if let Some(source) = source {
+                this.activate_source_editor(&source, window, cx);
             }
-            ReferenceOpened::Outgoing(url) => {
-                let path = url.split('#').next().unwrap_or(url);
-                let note_url = if !path.contains(':')
-                    && (path.to_ascii_lowercase().ends_with(".md") || url.starts_with('#'))
-                {
-                    format!("{}{}", aero_core::links::NOTE_URL_PREFIX, url.strip_prefix("./").unwrap_or(url))
-                } else {
-                    url.clone()
-                };
-                if let Some((target, fragment)) = aero_core::links::decode_note_url(&note_url) {
-                    this.on_link_clicked(target, fragment, window, cx);
-                } else if let Some(editor) = this.open.as_ref().and_then(|open| open.editor().cloned()) {
-                    editor.update(cx, |editor, cx| editor.open_external_link(url, window, cx));
+            match event {
+                ReferenceOpened::Backlink(hit) => {
+                    this.open_note(hit.path.clone(), window, cx);
+                    this.navigate_note(&hit.path, tabs::Navigation::Backlink(hit.clone()), window, cx);
+                }
+                ReferenceOpened::Mention(hit) => {
+                    this.open_note(hit.path.clone(), window, cx);
+                    this.navigate_note(&hit.path, tabs::Navigation::Mention(hit.clone()), window, cx);
+                }
+                ReferenceOpened::Graph(path) => this.open_note(path.clone(), window, cx),
+                ReferenceOpened::Outgoing(url) => {
+                    let path = url.split('#').next().unwrap_or(url);
+                    let note_url = if !path.contains(':')
+                        && (path.to_ascii_lowercase().ends_with(".md") || url.starts_with('#'))
+                    {
+                        format!(
+                            "{}{}",
+                            aero_core::links::NOTE_URL_PREFIX,
+                            url.strip_prefix("./").unwrap_or(url)
+                        )
+                    } else {
+                        url.clone()
+                    };
+                    if let Some((target, fragment)) = aero_core::links::decode_note_url(&note_url) {
+                        this.on_link_clicked(target, fragment, window, cx);
+                    } else if let Some(editor) = this.open.as_ref().and_then(|open| open.editor().cloned()) {
+                        editor.update(cx, |editor, cx| editor.open_external_link(url, window, cx));
+                    }
                 }
             }
         })
@@ -589,76 +625,97 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        cx.subscribe_in(editor, window, |this, editor, event, window, cx| match event {
-            EditorEvent::Changed => {
-                if let Some(open) = &this.open {
-                    open.semantic.read(cx).touch_activity();
+        cx.subscribe_in(editor, window, |this, editor, event, window, cx| {
+            if matches!(
+                event,
+                EditorEvent::OpenRequested(_)
+                    | EditorEvent::OpenNoteFragment { .. }
+                    | EditorEvent::LinkClicked { .. }
+                    | EditorEvent::WorkspaceLink { .. }
+                    | EditorEvent::TagClicked { .. }
+            ) {
+                this.activate_source_editor(editor, window, cx);
+            }
+            match event {
+                EditorEvent::Changed => {
+                    if let Some(open) = &this.open {
+                        open.semantic.read(cx).touch_activity();
+                    }
+                    this.keep_preview_if_edited(editor, cx);
+                    this.continue_tab_closes(window, cx);
+                    this.continue_operation(window, cx);
+                    cx.notify()
                 }
-                this.keep_preview_if_edited(editor, cx);
-                this.continue_tab_closes(window, cx);
-                this.continue_operation(window, cx);
-                cx.notify()
-            }
-            EditorEvent::Saved(operation) => {
-                operation.scope(|| this.index_editor(editor, cx));
-                cx.notify();
-            }
-            EditorEvent::Reloaded => {
-                this.index_editor(editor, cx);
-                cx.notify();
-            }
-            EditorEvent::SaveFailed(msg) => {
-                window.push_notification(Notification::error(format!("保存失败：{msg}")).title("Aero"), cx);
-            }
-            EditorEvent::PathsTouched(paths) => this.on_editor_touched_paths(editor, paths.clone(), cx),
-            EditorEvent::Deleted => this.on_editor_deleted(editor, cx),
-            EditorEvent::OpenRequested(path) => this.open_note(path.clone(), window, cx),
-            EditorEvent::OpenNoteFragment { path, fragment } => {
-                if !this.session_busy() {
-                    this.open_note(path.clone(), window, cx);
-                    if let Some(fragment) = fragment {
-                        this.navigate_note(path, tabs::Navigation::Fragment(fragment.clone()), window, cx);
+                EditorEvent::Saved(operation) => {
+                    operation.scope(|| this.index_editor(editor, cx));
+                    cx.notify();
+                }
+                EditorEvent::Reloaded => {
+                    this.index_editor(editor, cx);
+                    cx.notify();
+                }
+                EditorEvent::SaveFailed(msg) => {
+                    window
+                        .push_notification(Notification::error(format!("保存失败：{msg}")).title("Aero"), cx);
+                }
+                EditorEvent::PathsTouched(paths) => this.on_editor_touched_paths(editor, paths.clone(), cx),
+                EditorEvent::Deleted => this.on_editor_deleted(editor, cx),
+                EditorEvent::OpenRequested(path) => this.open_note(path.clone(), window, cx),
+                EditorEvent::OpenNoteFragment { path, fragment } => {
+                    if !this.session_busy() {
+                        this.open_note(path.clone(), window, cx);
+                        if let Some(fragment) = fragment {
+                            this.navigate_note(
+                                path,
+                                tabs::Navigation::Fragment(fragment.clone()),
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
-            }
-            EditorEvent::LinkClicked { target, fragment } => {
-                this.on_link_clicked(target.clone(), fragment.clone(), window, cx)
-            }
-            EditorEvent::WorkspaceLink { path, fragment } => {
-                this.on_workspace_link(path.clone(), fragment.clone(), window, cx)
-            }
-            EditorEvent::CloseRequested => this.close_editor(editor, window, cx),
-            EditorEvent::TransactionRemoved(parent) => {
-                let active = this.open.as_ref().is_some_and(|open| open.editor() == Some(editor));
-                this.close_editor(editor, window, cx);
-                if active && let Some(parent) = parent {
-                    this.open_note(parent.clone(), window, cx);
+                EditorEvent::LinkClicked { target, fragment } => {
+                    this.on_link_clicked(target.clone(), fragment.clone(), window, cx)
                 }
-            }
-            EditorEvent::HistoryRequested { token, redo } => this.request_history(token, *redo, window, cx),
-            EditorEvent::TransactionRequested(operation) => {
-                let mut operation = operation.clone();
-                if let Some(open) = &this.open {
-                    operation.set_journal(this.data_dir.join("transactions").join(open.workspace.id()));
+                EditorEvent::WorkspaceLink { path, fragment } => {
+                    this.on_workspace_link(path.clone(), fragment.clone(), window, cx)
                 }
-                this.request_operation(PendingOperation::File(operation), window, cx);
-            }
-            EditorEvent::LinkCompletionRequested(generation) => {
-                let Some(open) = this.open.as_ref() else { return };
-                let notes = open.search.read(cx).completion_notes(open.workspace.clone(), cx);
-                let recent = open.recent.clone();
-                editor.update(cx, |e, cx| e.load_wiki_notes(*generation, notes, recent, window, cx));
-            }
-            EditorEvent::TagCompletionRequested(generation) => {
-                let Some(open) = this.open.as_ref() else { return };
-                let e = editor.read(cx);
-                let task = open.search.read(cx).completion_tags(
-                    open.workspace.clone(),
-                    e.path().clone(),
-                    e.tag_completion_source(),
-                    cx,
-                );
-                editor.update(cx, |e, cx| e.load_tags(*generation, task, cx));
+                EditorEvent::TagClicked { tag } => this.search_tag(tag, window, cx),
+                EditorEvent::CloseRequested => this.close_editor(editor, window, cx),
+                EditorEvent::TransactionRemoved(parent) => {
+                    let active = this.open.as_ref().is_some_and(|open| open.editor() == Some(editor));
+                    this.close_editor(editor, window, cx);
+                    if active && let Some(parent) = parent {
+                        this.open_note(parent.clone(), window, cx);
+                    }
+                }
+                EditorEvent::HistoryRequested { token, redo } => {
+                    this.request_history(token, *redo, window, cx)
+                }
+                EditorEvent::TransactionRequested(operation) => {
+                    let mut operation = operation.clone();
+                    if let Some(open) = &this.open {
+                        operation.set_journal(this.data_dir.join("transactions").join(open.workspace.id()));
+                    }
+                    this.request_operation(PendingOperation::File(operation), window, cx);
+                }
+                EditorEvent::LinkCompletionRequested(generation) => {
+                    let Some(open) = this.open.as_ref() else { return };
+                    let notes = open.search.read(cx).completion_notes(open.workspace.clone(), cx);
+                    let recent = open.recent.clone();
+                    editor.update(cx, |e, cx| e.load_wiki_notes(*generation, notes, recent, window, cx));
+                }
+                EditorEvent::TagCompletionRequested(generation) => {
+                    let Some(open) = this.open.as_ref() else { return };
+                    let e = editor.read(cx);
+                    let task = open.search.read(cx).completion_tags(
+                        open.workspace.clone(),
+                        e.path().clone(),
+                        e.tag_completion_source(),
+                        cx,
+                    );
+                    editor.update(cx, |e, cx| e.load_tags(*generation, task, cx));
+                }
             }
         })
     }
@@ -990,6 +1047,105 @@ impl WorkspaceView {
         self.state.link_preview
     }
 
+    fn appearance_of(state: &PersistedState) -> crate::appearance::Appearance {
+        crate::appearance::Appearance::from_state(
+            state.theme,
+            state.body_font_family.as_deref(),
+            state.body_font_size,
+            state.column_width,
+        )
+    }
+
+    pub(crate) fn appearance(&self) -> crate::appearance::Appearance {
+        Self::appearance_of(&self.state)
+    }
+
+    pub(crate) fn set_theme(
+        &mut self,
+        preference: crate::paths::ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.theme == preference {
+            return;
+        }
+        self.state.theme = preference;
+        self.state.save(&self.data_dir);
+        crate::appearance::set_appearance(self.appearance(), cx);
+        crate::appearance::apply_theme(preference, Some(window), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_body_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        use crate::appearance::{MAX_BODY_FONT_SIZE, MIN_BODY_FONT_SIZE};
+        let size = size.clamp(MIN_BODY_FONT_SIZE, MAX_BODY_FONT_SIZE);
+        if self.state.body_font_size == Some(size) {
+            return;
+        }
+        self.state.body_font_size = Some(size);
+        self.state.save(&self.data_dir);
+        crate::appearance::set_appearance(self.appearance(), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_column_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        use crate::appearance::{MAX_COLUMN_WIDTH, MIN_COLUMN_WIDTH};
+        let width = width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+        if self.state.column_width == Some(width) {
+            return;
+        }
+        self.state.column_width = Some(width);
+        self.state.save(&self.data_dir);
+        crate::appearance::set_appearance(self.appearance(), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_body_font_family(&mut self, family: Option<String>, cx: &mut Context<Self>) {
+        let family = family.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
+        if self.state.body_font_family == family {
+            return;
+        }
+        self.state.body_font_family = family;
+        self.state.save(&self.data_dir);
+        crate::appearance::set_appearance(self.appearance(), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn keybindings(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.state.keybindings
+    }
+
+    /// 改快捷键（14）。键位不能用时返回原因，状态与 keymap 都不动。
+    pub(crate) fn set_keybinding(
+        &mut self,
+        id: &str,
+        keystrokes: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut next = self.state.keybindings.clone();
+        next.insert(id.to_string(), keystrokes.to_string());
+        if let Some(message) = crate::actions::keybinding_rejection(id, keystrokes, &next) {
+            return Err(message);
+        }
+        if !crate::actions::keybinding_parses(id, keystrokes, cx) {
+            return Err("无法识别的键位。".into());
+        }
+        self.state.keybindings = next;
+        self.state.save(&self.data_dir);
+        crate::actions::apply_keybindings(&self.state.keybindings, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn reset_keybinding(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.state.keybindings.remove(id).is_none() {
+            return;
+        }
+        self.state.save(&self.data_dir);
+        crate::actions::apply_keybindings(&self.state.keybindings, cx);
+        cx.notify();
+    }
+
     pub(crate) fn semantic_service(&self) -> Option<Entity<crate::semantic::SemanticService>> {
         self.open.as_ref().map(|open| open.semantic.clone())
     }
@@ -1080,8 +1236,28 @@ impl WorkspaceView {
         self.set_link_preview(LinkPreviewMode::Off, window, cx);
     }
 
-    fn on_open_tags(&mut self, _: &OpenTags, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_open_tags(&mut self, _: &OpenTags, window: &mut Window, cx: &mut Context<Self>) {
         self.show_sidebar(SidebarTab::Tags, cx);
+        // 焦点交给标签树：右键菜单与后续的重命名输入框都从这里接焦点
+        if let Some(open) = self.open.as_ref() {
+            open.tags_view.update(cx, |view, cx| view.focus(window, cx));
+        }
+    }
+
+    /// 标签重命名（4.4）：全库改写走文件操作队列，先让各标签页落盘再一起提交。
+    fn rename_tag(&mut self, old: &str, new: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.open.as_ref() else { return };
+        let journal = self.data_dir.join("transactions").join(open.workspace.id());
+        self.request_operation(
+            PendingOperation::File(files::Operation::TagRename {
+                token: aero_core::identity::new_block_id(),
+                old: old.to_owned(),
+                new: new.to_owned(),
+                journal,
+            }),
+            window,
+            cx,
+        );
     }
 
     fn search_tag(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1900,14 +2076,89 @@ impl WorkspaceView {
     }
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_mode {
+            return;
+        }
         self.sidebar_visible = !self.sidebar_visible;
         self.save_layout();
         cx.notify();
     }
 
     fn on_toggle_panel(&mut self, _: &TogglePanel, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_mode {
+            return;
+        }
         self.panel_visible = !self.panel_visible;
         self.save_layout();
+        cx.notify();
+    }
+
+    /// 专注模式（2.2）：进专注时把焦点交给编辑器，退出时不动焦点。
+    fn on_toggle_focus_mode(&mut self, _: &ToggleFocusMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_mode = !self.focus_mode;
+        if self.focus_mode {
+            self.workspace_menu = None;
+            if let Some(editor) = self.open.as_ref().and_then(|open| open.editor().cloned()) {
+                editor.update(cx, |editor, cx| editor.focus_browse(window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 编辑器按 `Esc` 冒泡到窗口：专注模式下先退专注，否则继续往上交给别的处理者。
+    fn on_blur_editor(&mut self, _: &BlurEditor, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus_mode {
+            cx.propagate();
+            return;
+        }
+        self.focus_mode = false;
+        cx.notify();
+    }
+
+    // ---- 浏览历史（3.3）----
+
+    /// 当前标签页里正开着的那一篇与所在的块。
+    fn current_entry(&self, cx: &App) -> Option<Entry> {
+        let open = self.open.as_ref()?;
+        let tab = open.tabs.get(open.active)?;
+        Some(Entry {
+            path: tab.path(cx)?.clone(),
+            ordinal: tab.editor.as_ref().and_then(|editor| editor.read(cx).position_ordinal()),
+        })
+    }
+
+    fn on_history_back(&mut self, _: &HistoryBack, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_history(false, window, cx);
+    }
+
+    fn on_history_forward(&mut self, _: &HistoryForward, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_history(true, window, cx);
+    }
+
+    /// 后退 / 前进：落在哪个标签页，那一页就接手这份历史，之后的 ⌘[ / ⌘] 在同一条链上继续。
+    fn step_history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_busy() {
+            return;
+        }
+        let Some(open) = self.open.as_mut() else { return };
+        let ix = open.active;
+        let entry = {
+            let tab = &mut open.tabs[ix];
+            if forward { tab.history.forward() } else { tab.history.back() }.cloned()
+        };
+        let Some(entry) = entry else { return };
+        // 步进之后的这一份交给落地的标签页，后退 / 前进才在同一条链上继续
+        let history = self.open.as_ref().map(|open| open.tabs[open.active].history.clone());
+        self.restoring_history = true;
+        self.open_note_in(entry.path.clone(), OpenIn::Auto, window, cx);
+        if let (Some(history), Some(open)) = (history, self.open.as_mut()) {
+            let landed = open.active;
+            open.tabs[landed].history = history;
+        }
+        if let Some(ordinal) = entry.ordinal {
+            self.navigate_note(&entry.path, tabs::Navigation::Block(ordinal), window, cx);
+        }
+        self.restoring_history = false;
         cx.notify();
     }
 
@@ -2011,6 +2262,7 @@ impl WorkspaceView {
             .border_color(cx.theme().sidebar_border)
             .child(self.render_pane_header(title, buttons, cx))
             .child(div().flex_1().min_h(px(0.)).child(body))
+            .child(self.render_workspace_switcher(open, cx))
     }
 
     fn render_context(&self, _open: &WorkspaceSession, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2028,6 +2280,72 @@ impl WorkspaceView {
 
     fn render_editor_area(&self, open: &WorkspaceSession, cx: &mut Context<Self>) -> impl IntoElement {
         let background = cx.theme().background;
+        if let Some(panes) = open.panes {
+            let pane = |side: tabs::EditorPane, cx: &mut Context<Self>| {
+                let id = panes.tab(side);
+                let tab = open.tabs.iter().find(|tab| tab.id == id);
+                let body = match tab.and_then(|tab| tab.editor.as_ref()) {
+                    Some(editor) => editor.clone().into_any_element(),
+                    None if tab.and_then(|tab| tab.path(cx)).is_some() => div()
+                        .p_6()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("正在读取笔记…")
+                        .into_any_element(),
+                    None => self.render_empty_tab(open, cx).into_any_element(),
+                };
+                let name =
+                    if side == tabs::EditorPane::Left { "editor-pane-left" } else { "editor-pane-right" };
+                let fraction =
+                    if side == tabs::EditorPane::Left { panes.fraction } else { 1. - panes.fraction };
+                v_flex()
+                    .id(name)
+                    .debug_selector(move || name.into())
+                    .flex_basis(relative(fraction))
+                    .flex_grow(0.)
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .h_full()
+                    .border_t_2()
+                    .border_color(if panes.active == side { cx.theme().ring } else { cx.theme().border })
+                    .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        if event.button == MouseButton::Left
+                            && let Some(open) = &this.open
+                            && let Some(index) = open.tabs.iter().position(|tab| tab.id == id)
+                            && open.active != index
+                        {
+                            this.activate_tab(index, window, cx);
+                        }
+                    }))
+                    .children(self.render_note_breadcrumb(
+                        open,
+                        tab.and_then(|tab| tab.path(cx)).cloned(),
+                        cx,
+                    ))
+                    .child(div().flex_1().min_h(px(0.)).child(body))
+            };
+            return h_flex()
+                .size_full()
+                .bg(background)
+                .child(pane(tabs::EditorPane::Left, cx))
+                .child(
+                    div()
+                        .id("editor-divider")
+                        .debug_selector(|| "editor-divider".into())
+                        .flex_none()
+                        .w(px(4.))
+                        .h_full()
+                        .cursor_col_resize()
+                        .bg(cx.theme().border)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                this.start_editor_split(event, window, cx)
+                            }),
+                        ),
+                )
+                .child(pane(tabs::EditorPane::Right, cx))
+                .into_any_element();
+        }
         let body = match open.editor() {
             Some(editor) => editor.clone().into_any_element(),
             None if open.tabs[open.active].path(cx).is_some() => div()
@@ -2041,8 +2359,27 @@ impl WorkspaceView {
         v_flex()
             .size_full()
             .bg(background)
-            .children(self.render_breadcrumb(open, cx))
+            .when(!self.focus_mode, |el| el.children(self.render_breadcrumb(open, cx)))
             .child(div().flex_1().min_h(px(0.)).child(body))
+            .into_any_element()
+    }
+
+    /// 专注模式下顶上的那条 2 px 指示（2.2）：保存失败、磁盘冲突或笔记被删用警示色，有未保存改动用淡色。
+    fn render_focus_indicator(
+        &self,
+        open: &WorkspaceSession,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let editor = open.editor()?.read(cx);
+        let theme = cx.theme();
+        let color = if editor.needs_attention() {
+            theme.danger
+        } else if matches!(editor.save_state(), SaveState::Dirty | SaveState::Saving) {
+            theme.muted_foreground.opacity(0.4)
+        } else {
+            gpui_kit::transparent_black()
+        };
+        Some(div().debug_selector(|| "focus-indicator".into()).flex_none().w_full().h(px(2.)).bg(color))
     }
 
     /// 状态栏（2.1）：workspace 名；右边索引进度、保存状态、字数。面板开关在标题栏上。
@@ -2153,8 +2490,9 @@ impl Render for WorkspaceView {
             Some(open) => v_flex()
                 .flex_1()
                 .min_h(px(0.))
+                .children(self.render_focus_indicator(open, cx))
                 .child(self.render_columns(open, window, cx))
-                .child(self.render_status_bar(open, cx))
+                .when(!self.focus_mode, |el| el.child(self.render_status_bar(open, cx)))
                 .into_any_element(),
         };
 
@@ -2163,6 +2501,10 @@ impl Render for WorkspaceView {
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_toggle_focus_mode))
+            .on_action(cx.listener(Self::on_blur_editor))
+            .on_action(cx.listener(Self::on_history_back))
+            .on_action(cx.listener(Self::on_history_forward))
             .when(!self.session_busy(), |el| {
                 el.on_action(cx.listener(Self::on_open_workspace))
                     .on_action(cx.listener(Self::on_new_workspace))
@@ -2175,6 +2517,16 @@ impl Render for WorkspaceView {
                     .on_action(cx.listener(Self::on_reveal_in_finder))
                     .on_action(cx.listener(Self::on_copy_note_path))
                     .on_action(cx.listener(Self::on_save_now))
+                    .on_action(cx.listener(Self::on_print_note))
+                    .on_action(cx.listener(|this, _: &ExportMarkdown, window, cx| {
+                        this.export_note(export::Format::Markdown, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &ExportHtml, window, cx| {
+                        this.export_note(export::Format::Html, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &ExportJson, window, cx| {
+                        this.export_note(export::Format::Json, window, cx)
+                    }))
                     .on_action(cx.listener(Self::on_open_search))
                     .on_action(cx.listener(Self::on_open_settings))
                     .on_action(cx.listener(Self::on_about))
@@ -2193,6 +2545,9 @@ impl Render for WorkspaceView {
                     .on_action(cx.listener(Self::on_command_palette))
                     .on_action(cx.listener(Self::on_toggle_sidebar))
                     .on_action(cx.listener(Self::on_toggle_panel))
+                    .on_action(cx.listener(Self::on_split_editor))
+                    .on_action(cx.listener(Self::on_close_editor_split))
+                    .on_action(cx.listener(Self::on_focus_other_editor))
                     .on_action(cx.listener(Self::on_new_tab))
                     .on_action(cx.listener(Self::on_close_tab))
                     .on_action(cx.listener(Self::on_close_other_tabs))
@@ -2211,6 +2566,16 @@ impl Render for WorkspaceView {
             .text_color(foreground)
             .child(self.render_title_bar(window, cx))
             .child(body)
+            .when(self.workspace_menu.is_some(), |el| {
+                el.capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.workspace_menu = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+            })
+            .children(self.render_workspace_menu(cx))
             .when_some(self.quick_open.as_ref().map(|(p, _)| p.clone()), |el, picker| {
                 // 遮罩 + 居中弹层（3.2）；点遮罩关闭
                 el.child(deferred(
@@ -2286,6 +2651,11 @@ impl Render for WorkspaceView {
                 ))
             })
     }
+}
+
+/// 两个路径是不是同一个目录：最近列表里存的是规范化过的路径，界面上的当前 Workspace 按实际目录比。
+pub(super) fn same_root(a: &Path, b: &Path) -> bool {
+    a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
 }
 
 /// 最近修改的笔记，作为打开 workspace 时的默认文档。
@@ -2367,6 +2737,7 @@ mod tests {
     use std::sync::Arc;
 
     use aero_core::{Workspace, WorkspacePath};
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
     use super::{PreparedRename, SidebarTab, Tab, WorkspaceSession, WorkspaceView};
@@ -2415,6 +2786,252 @@ mod tests {
             let open = workspace.read(cx).open.as_ref().unwrap();
             open.semantic.read(cx).close_blocking();
             open.search.read(cx).close_blocking();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn theme_setting_switches_the_app_theme_and_persists(cx: &mut TestAppContext) {
+        use crate::paths::ThemePreference;
+        use gpui_kit::Modifiers;
+        use gpui_kit::component::ActiveTheme as _;
+        let (_dir, data, workspace) = open(cx, Some("body\n"));
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|window, cx| {
+            window
+                .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
+        });
+        workspace
+            .update_in(cx, |w, window, cx| w.on_open_settings(&crate::actions::OpenSettings, window, cx));
+        cx.run_until_parked();
+        let appearance = cx.debug_bounds("settings-nav-appearance").expect("外观分组");
+        cx.simulate_click(appearance.center(), Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("settings-appearance").is_some());
+        let pick = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        };
+        pick(cx, "settings-theme-dark");
+        assert!(cx.update(|_, cx| cx.theme().is_dark()), "深色按钮切到深色主题");
+        assert_eq!(PersistedState::load(data.path()).theme, ThemePreference::Dark);
+        pick(cx, "settings-theme-light");
+        assert!(!cx.update(|_, cx| cx.theme().is_dark()), "浅色按钮切回浅色主题");
+        assert_eq!(PersistedState::load(data.path()).theme, ThemePreference::Light);
+        pick(cx, "settings-theme-system");
+        assert_eq!(PersistedState::load(data.path()).theme, ThemePreference::System);
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            open.semantic.read(cx).close_blocking();
+            open.search.read(cx).close_blocking();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn appearance_steppers_and_font_input_persist_body_size_width_and_family(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        let (_dir, data, workspace) = open(cx, Some("body\n"));
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|window, cx| {
+            window
+                .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
+        });
+        workspace
+            .update_in(cx, |w, window, cx| w.on_open_settings(&crate::actions::OpenSettings, window, cx));
+        cx.run_until_parked();
+        let appearance = cx.debug_bounds("settings-nav-appearance").expect("外观分组");
+        cx.simulate_click(appearance.center(), Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let click = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        };
+        click(cx, "settings-font-size-inc");
+        assert_eq!(PersistedState::load(data.path()).body_font_size, Some(17.));
+        click(cx, "settings-font-size-dec");
+        click(cx, "settings-font-size-dec");
+        assert_eq!(PersistedState::load(data.path()).body_font_size, Some(15.));
+        click(cx, "settings-column-width-inc");
+        assert_eq!(PersistedState::load(data.path()).column_width, Some(760.));
+        let input = cx.debug_bounds("settings-font-family-input").expect("字体输入框");
+        cx.simulate_click(input.center(), Modifiers::default());
+        cx.simulate_input("Menlo");
+        cx.run_until_parked();
+        click(cx, "settings-font-apply");
+        assert_eq!(PersistedState::load(data.path()).body_font_family.as_deref(), Some("Menlo"));
+        click(cx, "settings-font-reset");
+        assert_eq!(PersistedState::load(data.path()).body_font_family, None);
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            open.semantic.read(cx).close_blocking();
+            open.search.read(cx).close_blocking();
+        });
+    }
+
+    /// 打开设置 →「快捷键」→ 点「录制」→ 按下新键位。返回设置面板里的快捷键分组是否出现。
+    fn open_shortcut_settings(cx: &mut VisualTestContext, workspace: &Entity<WorkspaceView>) {
+        use gpui_kit::Modifiers;
+        cx.update(|window, cx| {
+            window
+                .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
+        });
+        workspace
+            .update_in(cx, |w, window, cx| w.on_open_settings(&crate::actions::OpenSettings, window, cx));
+        cx.run_until_parked();
+        let nav = cx.debug_bounds("settings-nav-shortcuts").expect("快捷键分组");
+        cx.simulate_click(nav.center(), Modifiers::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("settings-shortcuts").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn recording_a_shortcut_rebinds_it_and_persists(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        let (_dir, data, workspace) = open(cx, Some("body\n"));
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        open_shortcut_settings(cx, &workspace);
+        let record = cx.debug_bounds("settings-shortcut-record-quick-open").expect("快速打开的录制按钮");
+        cx.simulate_click(record.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-alt-p");
+        cx.run_until_parked();
+        assert_eq!(
+            PersistedState::load(data.path()).keybindings.get("quick-open").map(String::as_str),
+            Some("alt-cmd-p"),
+            "键位按录到的修饰键顺序落盘"
+        );
+        assert!(cx.debug_bounds("settings-shortcut-error").is_none(), "改键成功时不显示错误");
+        cx.update(|window, cx| window.close_dialog(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-p");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(workspace.read(cx).quick_open.is_none(), "⌘P 已经解绑"));
+        cx.simulate_keystrokes("cmd-alt-p");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(workspace.read(cx).quick_open.is_some(), "⌘⌥P 打开快速打开"));
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            open.semantic.read(cx).close_blocking();
+            open.search.read(cx).close_blocking();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn resetting_a_shortcut_restores_its_default_keystroke(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        let (_dir, data, workspace) = open(cx, Some("body\n"));
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        open_shortcut_settings(cx, &workspace);
+        let record = cx.debug_bounds("settings-shortcut-record-quick-open").expect("快速打开的录制按钮");
+        cx.simulate_click(record.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-alt-p");
+        cx.run_until_parked();
+        let reset = cx.debug_bounds("settings-shortcut-reset-quick-open").expect("快速打开的恢复按钮");
+        cx.simulate_click(reset.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(PersistedState::load(data.path()).keybindings.is_empty());
+        cx.update(|window, cx| window.close_dialog(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-alt-p");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(workspace.read(cx).quick_open.is_none(), "⌘⌥P 已经解绑"));
+        cx.simulate_keystrokes("cmd-p");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(workspace.read(cx).quick_open.is_some(), "⌘P 重新打开快速打开"));
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            open.semantic.read(cx).close_blocking();
+            open.search.read(cx).close_blocking();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn recording_a_conflicting_shortcut_is_rejected(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        let (_dir, data, workspace) = open(cx, Some("body\n"));
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        open_shortcut_settings(cx, &workspace);
+        let record = cx.debug_bounds("settings-shortcut-record-command-palette").expect("命令面板的录制按钮");
+        cx.simulate_click(record.center(), Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-p");
+        cx.run_until_parked();
+        assert!(PersistedState::load(data.path()).keybindings.is_empty(), "冲突的键位不落盘");
+        assert!(cx.debug_bounds("settings-shortcut-error").is_some(), "冲突时显示原因");
+        cx.update(|window, cx| window.close_dialog(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-p");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(workspace.read(cx).quick_open.is_some(), "⌘P 仍然打开快速打开"));
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            open.semantic.read(cx).close_blocking();
+            open.search.read(cx).close_blocking();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn startup_applies_persisted_keybindings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::init(cx);
+        });
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("mine.md"), "我的笔记\n").unwrap();
+        let mut state = PersistedState::default();
+        state.keybindings.insert("quick-open".into(), "alt-cmd-p".into());
+        state.save(data.path());
+        let (workspace, cx) = cx.add_window_view(|window, cx| {
+            WorkspaceView::new(Some(root.path().to_path_buf()), data.path().to_path_buf(), window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-p");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(workspace.read(cx).quick_open.is_none(), "⌘P 已经解绑"));
+        cx.simulate_keystrokes("alt-cmd-p");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(workspace.read(cx).quick_open.is_some(), "⌘⌥P 打开快速打开"));
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            open.semantic.read(cx).close_blocking();
+            open.search.read(cx).close_blocking();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rebindable_shortcut_defaults_match_the_registered_bindings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::init(cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            for shortcut in crate::actions::shortcuts() {
+                for (keystrokes, _) in shortcut.defaults {
+                    let action = (shortcut.action)();
+                    let expected = gpui_kit::KeyBinding::load(keystrokes, action, None, false, None, cx)
+                        .expect("默认键位必须能解析");
+                    let name = expected.action().name();
+                    assert!(
+                        keymap.bindings().any(|binding| binding.action().name() == name
+                            && binding.keystrokes() == expected.keystrokes()),
+                        "{} 的默认键位 {keystrokes} 必须在 init 里注册",
+                        shortcut.id
+                    );
+                }
+            }
         });
     }
 
@@ -2486,11 +3103,13 @@ mod tests {
                     tree,
                     tabs: vec![Tab::loaded(1, editor)],
                     active: 0,
+                    panes: None,
                     closed: vec![],
                     search,
                     semantic,
                     search_view,
                     tags_view,
+                    shared_backlinks: backlinks.clone(),
                     backlinks,
                     images,
                     _watcher: watcher,
@@ -2521,6 +3140,9 @@ mod tests {
                 mcp_review: Default::default(),
                 sidebar_width: px(super::SIDEBAR_DEFAULT),
                 panel_width: px(super::PANEL_DEFAULT),
+                workspace_menu: None,
+                focus_mode: false,
+                restoring_history: false,
                 split: None,
                 references_task: None,
                 references_again: false,
@@ -2552,6 +3174,9 @@ mod tests {
             if let Some(view) = w.open.as_ref().map(|o| o.tags_view.clone()) {
                 let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
                     crate::tags_view::TagsViewEvent::Search(tag) => this.search_tag(tag, window, cx),
+                    crate::tags_view::TagsViewEvent::Rename { old, new } => {
+                        this.rename_tag(old, new, window, cx)
+                    }
                 });
                 w.open.as_mut().unwrap()._subscriptions.push(sub);
             }
@@ -3145,6 +3770,293 @@ mod tests {
         cx.update(|_, cx| search.read(cx).close_blocking());
     }
 
+    /// 标签重命名（4.4）：front matter 与行内标签一起改，读不懂的属性原样留着并给出提示，撤销能整体回退。
+    #[gpui_kit::test]
+    fn tag_rename_rewrites_front_matter_and_inline_tags_and_undoes(cx: &mut TestAppContext) {
+        use super::{PendingOperation, files::Operation};
+        let (dir, _data, workspace) = open(cx, Some("---\ntags:\n  - rust\n---\n\n正文 #rust\n"));
+        std::fs::write(dir.path().join("b.md"), "tools #rust/cli\n").unwrap();
+        std::fs::write(dir.path().join("c.md"), "---\ntags:\n  nested: rust\n---\n\n正文 #rust\n").unwrap();
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|window, cx| {
+            window
+                .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
+        });
+        let token = aero_core::identity::new_block_id();
+        workspace.update_in(cx, |w, window, cx| {
+            w.request_operation(
+                PendingOperation::File(Operation::TagRename {
+                    token: token.clone(),
+                    old: "rust".into(),
+                    new: "systems".into(),
+                    journal: w.data_dir.join("transactions").join(w.open.as_ref().unwrap().workspace.id()),
+                }),
+                window,
+                cx,
+            );
+        });
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| {
+                let w = workspace.read(cx);
+                !w.session_busy() && w.pending_operation.is_none()
+            })
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.md")).unwrap(),
+            "---\ntags:\n  - systems\n---\n\n正文 #systems\n"
+        );
+        assert_eq!(std::fs::read_to_string(dir.path().join("b.md")).unwrap(), "tools #rust/cli\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("c.md")).unwrap(),
+            "---\ntags:\n  nested: rust\n---\n\n正文 #systems\n",
+            "读不懂的 tags 原样留着，行内标签照改"
+        );
+        workspace.update_in(cx, |w, window, cx| w.request_history(&token, false, window, cx));
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| {
+                let w = workspace.read(cx);
+                !w.session_busy() && w.pending_operation.is_none()
+            })
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.md")).unwrap(),
+            "---\ntags:\n  - rust\n---\n\n正文 #rust\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("c.md")).unwrap(),
+            "---\ntags:\n  nested: rust\n---\n\n正文 #rust\n"
+        );
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking());
+    }
+
+    /// 标签树里对一行发起重命名：输入框接焦点，⏎ 之后全库改写落盘。
+    #[gpui_kit::test]
+    fn tag_row_rename_rewrites_the_workspace(cx: &mut TestAppContext) {
+        let (dir, _data, workspace) = open(cx, Some("hello #rust\n"));
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|window, cx| {
+            window
+                .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
+        });
+        let tags = cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().tags_view.clone());
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| tags.read(cx).labels().iter().any(|(path, _, _)| path == "rust"))
+        });
+        workspace.update_in(cx, |w, window, cx| w.on_open_tags(&crate::actions::OpenTags, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::actions::RenameTag("rust".into())), cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("tag-rename-input").is_some(), "重命名输入框没画出来");
+        cx.simulate_input("systems");
+        cx.simulate_keystrokes("enter");
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| {
+                let w = workspace.read(cx);
+                !w.session_busy() && w.pending_operation.is_none()
+            })
+        });
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), "hello #systems\n");
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn print_command_is_available_for_an_open_note(cx: &mut TestAppContext) {
+        let (_dir, _data, workspace) = open(cx, Some("print source\n"));
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|window, cx| {
+            let commands = workspace.read(cx).available_commands(window, cx);
+            assert!(commands.iter().any(|command| command.id == "print-note"), "打开笔记后应提供打印入口");
+            workspace.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn gui_export_uses_the_unsaved_snapshot_and_cancellation_writes_nothing(cx: &mut TestAppContext) {
+        let original = "# 标题\n\nbody\n";
+        let (dir, _data, workspace) = open(cx, Some(original));
+        let output = tempfile::tempdir().unwrap();
+        let window = cx.windows()[0];
+        {
+            let cx = &mut VisualTestContext::from_window(window, cx);
+            cx.update(|window, cx| {
+                window.replace_root(cx, |window, cx| {
+                    gpui_kit::component::Root::new(workspace.clone(), window, cx)
+                });
+                workspace
+                    .read(cx)
+                    .open
+                    .as_ref()
+                    .unwrap()
+                    .editor()
+                    .cloned()
+                    .unwrap()
+                    .update(cx, |editor, cx| editor.test_focus_unit(1, window, cx));
+            });
+            cx.simulate_input(" dirty");
+        }
+        for (format, filename) in [
+            (super::export::Format::Html, "a.html"),
+            (super::export::Format::Markdown, "a.md"),
+            (super::export::Format::Json, "a.json"),
+        ] {
+            let target = output.path().join(filename);
+            {
+                let visual = &mut VisualTestContext::from_window(window, cx);
+                workspace.update_in(visual, |w, window, cx| w.export_note(format, window, cx));
+            }
+            assert!(cx.did_prompt_for_new_path(), "导出应让用户选择路径");
+            cx.simulate_new_path_selection(|_| Some(target.clone()));
+            let visual = &mut VisualTestContext::from_window(window, cx);
+            wait_until(visual, |_| target.exists());
+            let text = std::fs::read_to_string(&target).unwrap();
+            assert!(text.contains("body dirty"), "导出当前缓冲而不是旧磁盘内容：{text}");
+            if filename == "a.html" {
+                assert!(text.contains("<!doctype html>") && text.contains("<h1>标题</h1>"));
+            } else if filename == "a.json" {
+                let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(json["path"], "a.md");
+                assert!(json["blocks"].is_array());
+            }
+        }
+        {
+            let visual = &mut VisualTestContext::from_window(window, cx);
+            workspace.update_in(visual, |w, window, cx| {
+                w.export_note(super::export::Format::Markdown, window, cx)
+            });
+        }
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 3);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.md")).unwrap(),
+            original,
+            "导出不保存或改写原笔记"
+        );
+        {
+            let visual = &mut VisualTestContext::from_window(window, cx);
+            workspace.update_in(visual, |w, window, cx| {
+                w.export_note(super::export::Format::Markdown, window, cx)
+            });
+        }
+        cx.simulate_new_path_selection(|_| Some(dir.path().join("a.md")));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), original, "不能导出覆盖原笔记");
+        cx.update(|cx| workspace.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking());
+    }
+
+    #[gpui_kit::test]
+    fn clicking_an_unlinked_mention_opens_and_highlights_its_source(cx: &mut TestAppContext) {
+        let (dir, _data, workspace) = open(cx, Some("---\ntitle: Rust 笔记\n---\n\n正文\n"));
+        std::fs::write(dir.path().join("b.md"), "第一段\n\n我喜欢 Rust 笔记。\n").unwrap();
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|window, cx| {
+            window
+                .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
+        });
+        workspace
+            .update_in(cx, |w, window, cx| w.on_show_backlinks(&crate::actions::ShowBacklinks, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let tab = cx.debug_bounds("references-tab-mentions").expect("文末的未链接提及入口");
+        cx.simulate_click(tab.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let row = cx.debug_bounds("mention-0").expect("来源笔记的提及行");
+        cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| {
+                workspace.read(cx).open.as_ref().unwrap().editor().is_some_and(|editor| {
+                    editor.read(cx).path().as_str() == "b.md" && editor.read(cx).highlighted_block().is_some()
+                })
+            })
+        });
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            let editor = open.editor().unwrap().read(cx);
+            assert_eq!(editor.path().as_str(), "b.md");
+            open.search.read(cx).close_blocking();
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.md")).unwrap(),
+            "第一段\n\n我喜欢 Rust 笔记。\n",
+            "点击不改正文"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn local_graph_tab_opens_a_neighbor_and_recenters_on_it(cx: &mut TestAppContext) {
+        let (dir, _data, workspace) = open(cx, Some("[[b]]\n"));
+        std::fs::write(dir.path().join("b.md"), "[[a]]\n").unwrap();
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|window, cx| {
+            window
+                .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
+        });
+        workspace
+            .update_in(cx, |w, window, cx| w.on_show_backlinks(&crate::actions::ShowBacklinks, window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let tab = cx.debug_bounds("references-tab-graph").expect("局部图谱入口");
+        cx.simulate_click(tab.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let neighbor = cx.debug_bounds("graph-node:b.md").expect("一跳邻居节点");
+        assert!(cx.debug_bounds("graph-center:a.md").is_some());
+        cx.simulate_click(neighbor.center(), gpui_kit::Modifiers::default());
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .open
+                    .as_ref()
+                    .unwrap()
+                    .editor()
+                    .is_some_and(|editor| editor.read(cx).path().as_str() == "b.md")
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("graph-center:b.md").is_some(), "点邻居后仍显示图谱并以新笔记为中心");
+        assert!(cx.debug_bounds("graph-node:a.md").is_some());
+        assert!(cx.debug_bounds("graph-center:a.md").is_none());
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking());
+    }
+
+    /// 编辑器里点正文标签：侧栏切到搜索，查询就是那个标签。
+    #[gpui_kit::test]
+    fn body_tag_click_in_the_editor_searches_that_tag(cx: &mut TestAppContext) {
+        let (dir, _data, workspace) = open(cx, Some("hello #rust\n"));
+        std::fs::write(dir.path().join("b.md"), "tools #rust/cli\n").unwrap();
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        let (search, editor) = cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            (open.search.clone(), open.editor().cloned().unwrap())
+        });
+        wait_until(cx, |cx| cx.update(|_, cx| search.read(cx).phase() == crate::search::Phase::Idle));
+        cx.update(|_, cx| {
+            search.update(cx, |s, cx| s.note_changed(WorkspacePath::new("b.md").unwrap(), cx));
+            editor.update(cx, |_, cx| cx.emit(crate::editor::EditorEvent::TagClicked { tag: "rust".into() }));
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(workspace.read(cx).sidebar_tab, SidebarTab::Search);
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            let view = open.search_view.read(cx);
+            assert_eq!(view.query(), "tag:#rust");
+            let mut paths: Vec<_> = view.hits().iter().map(|h| h.path.as_str()).collect();
+            paths.sort();
+            assert_eq!(paths, ["a.md", "b.md"]);
+        });
+        cx.update(|_, cx| search.read(cx).close_blocking());
+    }
+
     /// 索引线程是真线程：真实等待直到条件成立（最多 20 s）。
     pub(super) fn wait_until(cx: &mut VisualTestContext, mut ok: impl FnMut(&mut VisualTestContext) -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -3347,7 +4259,7 @@ mod tests {
         cx.update(|window, cx| {
             editor.update(cx, |e, cx| {
                 e.set_path(long_path.clone(), cx);
-                e.start_writing(window, cx);
+                e.test_focus_unit(0, window, cx);
             })
         });
         cx.simulate_input("!");

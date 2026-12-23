@@ -10,6 +10,10 @@ impl Editor {
         self.backlinks = Some(view);
     }
 
+    pub(crate) fn reference_view(&self) -> Option<Entity<BacklinksView>> {
+        self.backlinks.clone()
+    }
+
     pub fn selected_reference(&self, cx: &App) -> Option<String> {
         let block = if let Some(focused) = &self.focused {
             let offset = focused.range.start + focused.textarea.read(cx).selected_range().end;

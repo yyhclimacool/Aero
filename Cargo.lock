@@ -158,11 +158,14 @@ name = "aero-core"
 version = "0.1.0"
 dependencies = [
  "comrak",
+ "html5ever",
  "ignore",
+ "markup5ever_rcdom",
  "proptest",
  "ropey 2.0.0-beta.1",
  "serde",
  "serde-saphyr",
+ "similar",
  "tempfile",
  "thiserror 2.0.20",
  "toml 1.1.6+spec-1.1.0",
@@ -177,6 +180,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "ort",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokenizers",

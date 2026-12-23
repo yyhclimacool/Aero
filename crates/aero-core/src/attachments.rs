@@ -219,15 +219,23 @@ impl References {
 }
 
 /// 一篇笔记正文里指向附件的目标（嵌入和普通链接），原样保留，解析留给索引查询。
-pub fn referenced_targets(text: &str) -> Vec<String> {
+pub fn referenced_targets(doc: &crate::Document) -> Vec<String> {
+    let parsed;
+    let embeds = match doc.parsed_embeds() {
+        Some(embeds) => embeds,
+        None => {
+            parsed = doc.snapshot().parse();
+            &parsed.embeds
+        }
+    };
     let mut out = Vec::new();
-    for embed in links::scan_embeds(text) {
+    for embed in embeds {
         let bare = embed.target.split(['#', '?']).next().unwrap_or("");
         if Kind::for_path(bare).is_some() {
-            out.push(embed.target);
+            out.push(embed.target.clone());
         }
     }
-    for url in crate::markdown_links::link_targets(text) {
+    for url in crate::markdown_links::link_targets(&doc.to_string()) {
         let bare = url.split(['#', '?']).next().unwrap_or("");
         if Kind::for_path(bare).is_some() {
             out.push(url);
@@ -463,6 +471,17 @@ mod tests {
         std::fs::remove_file(workspace.fs_path(&c.entries[0].path)).unwrap();
         assert!(!available(&workspace, &c.entries[0].path));
         assert!(!available(&workspace, &path("note.assets")));
+    }
+
+    #[test]
+    fn referenced_targets_use_document_embeds_and_handle_a_stale_snapshot() {
+        let mut doc =
+            crate::Document::from_text("![[photo.png]] ![[note]]\n\n![图](other.png)\n\n`![[code.png]]`\n");
+        assert_eq!(referenced_targets(&doc), ["photo.png", "other.png"]);
+        doc.edit(crate::Edit::replace(3..12, "new.png")).unwrap();
+        assert!(doc.is_parse_stale());
+        assert_eq!(referenced_targets(&doc), ["new.png", "other.png"]);
+        assert!(doc.is_parse_stale(), "只读提取不改文档解析状态");
     }
 
     /// 引用计数与孤儿检测：嵌入、普通 Markdown 图片 / 链接、引用式定义都算，代码里的不算。

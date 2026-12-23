@@ -22,17 +22,56 @@ pub(super) struct TabNameEdit {
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditorPane {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EditorPanes {
+    pub left: u64,
+    pub right: u64,
+    pub active: EditorPane,
+    pub fraction: f32,
+}
+
+impl EditorPanes {
+    pub fn tab(self, pane: EditorPane) -> u64 {
+        match pane {
+            EditorPane::Left => self.left,
+            EditorPane::Right => self.right,
+        }
+    }
+
+    pub fn activate(&mut self, tab: u64) {
+        if tab == self.left {
+            self.active = EditorPane::Left;
+        } else if tab == self.right {
+            self.active = EditorPane::Right;
+        } else {
+            match self.active {
+                EditorPane::Left => self.left = tab,
+                EditorPane::Right => self.right = tab,
+            }
+        }
+    }
+}
+
 pub(super) struct Tab {
     pub(super) id: u64,
     /// 编辑器还没加载时（恢复会话）的路径；加载后以编辑器的路径为准
     path: Option<WorkspacePath>,
     pub(super) editor: Option<Entity<Editor>>,
     _subscription: Option<Subscription>,
+    _references_subscription: Option<Subscription>,
     pub(super) preview: bool,
     loading: bool,
     load_generation: u64,
     closing: bool,
     navigation: Option<Navigation>,
+    /// 这一页的浏览历史（3.3）
+    pub(super) history: NavHistory,
 }
 
 /// Stored on the stable tab, not the active editor: loads may finish out of order.
@@ -40,6 +79,7 @@ pub(super) enum Navigation {
     Block(u32),
     Fragment(String),
     Backlink(aero_index::Backlink),
+    Mention(crate::mentions::Mention),
     Write,
 }
 
@@ -50,11 +90,13 @@ impl Tab {
             path: None,
             editor: None,
             _subscription: None,
+            _references_subscription: None,
             preview: false,
             loading: false,
             load_generation: 0,
             closing: false,
             navigation: None,
+            history: NavHistory::default(),
         }
     }
 
@@ -154,6 +196,122 @@ impl WorkspaceSession {
 }
 
 impl WorkspaceView {
+    pub(super) fn on_split_editor(&mut self, _: &SplitEditor, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_busy() {
+            return;
+        }
+        let Some(open) = self.open.as_ref() else { return };
+        if open.panes.is_some() {
+            self.on_close_editor_split(&CloseEditorSplit, window, cx);
+            return;
+        }
+        let left = open.tabs[open.active].id;
+        let other = open.tabs.iter().position(|tab| tab.id != left);
+        let right = if let Some(index) = other {
+            index
+        } else {
+            let id = self.next_tab_id();
+            let open = self.open.as_mut().unwrap();
+            open.tabs.push(Tab::empty(id));
+            open.tabs.len() - 1
+        };
+        let open = self.open.as_mut().unwrap();
+        open.tabs[open.active].preview = false;
+        open.tabs[right].preview = false;
+        open.panes =
+            Some(EditorPanes { left, right: open.tabs[right].id, active: EditorPane::Left, fraction: 0.5 });
+        let current = self.open.as_ref().unwrap().active;
+        let presentation = self.open.as_ref().unwrap().backlinks.read(cx).presentation();
+        self.isolate_references(current, presentation, window, cx);
+        self.isolate_references(right, presentation, window, cx);
+        self.load_editor(right, window, cx);
+        self.refresh_active_tab(false, window, cx);
+        self.tabs_changed(cx);
+        cx.notify();
+    }
+
+    fn isolate_references(
+        &mut self,
+        index: usize,
+        presentation: crate::backlinks::ReferenceTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &self.open else { return };
+        let Some(editor) = open.tabs[index].editor.clone() else { return };
+        let search = open.search.clone();
+        let note = editor.read(cx).path().clone();
+        let view = cx.new(|cx| BacklinksView::new(search, cx));
+        view.update(cx, |view, cx| {
+            view.set_note(Some(note), cx);
+            view.set_presentation(presentation, cx);
+        });
+        editor.update(cx, |editor, cx| editor.connect_backlinks(view.clone(), cx));
+        let subscription = self.subscribe_backlinks(&view, window, cx);
+        self.open.as_mut().unwrap().tabs[index]._references_subscription = Some(subscription);
+    }
+
+    pub(super) fn on_close_editor_split(
+        &mut self,
+        _: &CloseEditorSplit,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_busy() {
+            return;
+        }
+        if let Some(open) = &mut self.open {
+            let presentation = open.backlinks.read(cx).presentation();
+            let editor = open.editor().cloned();
+            let note = open.tabs[open.active].path(cx).cloned();
+            open.panes = None;
+            for tab in &mut open.tabs {
+                tab._references_subscription = None;
+            }
+            open.backlinks = open.shared_backlinks.clone();
+            let view = open.backlinks.clone();
+            view.update(cx, |view, cx| {
+                view.set_note(note, cx);
+                view.set_presentation(presentation, cx);
+            });
+            if let Some(editor) = editor {
+                editor.update(cx, |editor, cx| editor.connect_backlinks(view, cx));
+            }
+        }
+        self.tabs_changed(cx);
+        cx.notify();
+    }
+
+    pub(super) fn activate_source_editor(
+        &mut self,
+        editor: &Entity<Editor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &self.open else { return };
+        let Some(panes) = open.panes else { return };
+        let Some(index) = open.tab_of_editor(editor) else { return };
+        let id = open.tabs[index].id;
+        if (id == panes.left || id == panes.right) && open.active != index {
+            self.activate_tab(index, window, cx);
+        }
+    }
+
+    pub(super) fn on_focus_other_editor(
+        &mut self,
+        _: &FocusOtherEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &self.open else { return };
+        let Some(panes) = open.panes else { return };
+        let other =
+            panes.tab(if panes.active == EditorPane::Left { EditorPane::Right } else { EditorPane::Left });
+        if let Some(index) = open.tabs.iter().position(|tab| tab.id == other) {
+            self.activate_tab(index, window, cx);
+        }
+    }
+
     fn next_tab_id(&mut self) -> u64 {
         self.next_tab_id += 1;
         self.next_tab_id
@@ -175,12 +333,21 @@ impl WorkspaceView {
         if self.session_busy() {
             return;
         }
+        // 浏览历史（3.3）：预览不入栈；同一篇笔记里的定位不新增条目
+        let record = mode != OpenIn::Preview && !self.restoring_history;
+        let from = if record { self.current_entry(cx) } else { None };
         let Some(open) = self.open.as_ref() else { return };
         if let Some(ix) = open.tab_of(&path, cx) {
             if mode != OpenIn::Preview
                 && let Some(open) = self.open.as_mut()
             {
                 open.tabs[ix].preview = false;
+            }
+            if let Some(from) = from
+                && from.path != path
+                && let Some(open) = self.open.as_mut()
+            {
+                open.tabs[ix].history.record(from, Entry { path: path.clone(), ordinal: None });
             }
             self.activate_tab(ix, window, cx);
             return;
@@ -200,7 +367,12 @@ impl WorkspaceView {
         }
         let id = self.next_tab_id();
         let Some(open) = self.open.as_mut() else { return };
-        let tab = Tab { path: Some(path), preview: mode == OpenIn::Preview, ..Tab::empty(id) };
+        // 新开的一页接着当前页的历史走，后退 / 前进才连得起来
+        let mut history = if record { open.tabs[open.active].history.clone() } else { NavHistory::default() };
+        if let Some(from) = from {
+            history.record(from, Entry { path: path.clone(), ordinal: None });
+        }
+        let tab = Tab { path: Some(path), preview: mode == OpenIn::Preview, history, ..Tab::empty(id) };
         let ix = if replace {
             open.tabs[open.active] = tab;
             open.active
@@ -281,21 +453,35 @@ impl WorkspaceView {
                         return;
                     }
                 };
+                let independent = open.panes.is_some();
+                let presentation = open.backlinks.read(cx).presentation();
                 let (search, images) = (open.search.clone(), open.images.clone());
                 operation.stage(
                     "ui_build",
                     crate::diagnostics::Facts { bytes: doc.len() as u64, ..Default::default() },
                 );
                 let editor = operation.scope(|| cx.new(|cx| Editor::new(workspace, path, doc, stamp, cx)));
+                let backlinks = independent.then(|| cx.new(|cx| BacklinksView::new(search.clone(), cx)));
+                if let Some(backlinks) = &backlinks {
+                    backlinks.update(cx, |view, cx| {
+                        view.set_note(Some(editor.read(cx).path().clone()), cx);
+                        view.set_presentation(presentation, cx);
+                    });
+                }
                 editor.update(cx, |e, cx| {
                     e.connect_link_preview(search, cx);
+                    if let Some(backlinks) = &backlinks {
+                        e.connect_backlinks(backlinks.clone(), cx);
+                    }
                     e.connect_images(images, cx);
                 });
                 let subscription = this.subscribe_editor(&editor, window, cx);
+                let references = backlinks.as_ref().map(|view| this.subscribe_backlinks(view, window, cx));
                 let open = this.open.as_mut().unwrap();
                 open.tabs[ix].loading = false;
                 open.tabs[ix].editor = Some(editor);
                 open.tabs[ix]._subscription = Some(subscription);
+                open.tabs[ix]._references_subscription = references;
                 if open.active == ix {
                     let focus = window.focused(cx).as_ref() == Some(&this.focus_handle);
                     this.refresh_active_tab(focus, window, cx);
@@ -347,6 +533,8 @@ impl WorkspaceView {
             Navigation::Fragment(fragment) => e.reveal_fragment(&fragment, cx).err(),
             Navigation::Backlink(hit) => (!e.reveal_backlink(&hit, cx))
                 .then(|| "来源笔记已变化，已打开笔记；反链将在索引更新后刷新。".into()),
+            Navigation::Mention(hit) => (!e.reveal_mention(&hit, cx))
+                .then(|| "来源笔记已变化，已打开笔记；请重新查看未链接提及。".into()),
             Navigation::Write => {
                 e.start_writing(window, cx);
                 None
@@ -354,6 +542,16 @@ impl WorkspaceView {
         });
         if let Some(error) = error {
             window.push_notification(Notification::info(error).title("Aero"), cx);
+        }
+        // 同篇笔记里换了块：只把当前条目挪到新位置，不新增条目
+        if !self.restoring_history
+            && let Some(open) = self.open.as_mut()
+        {
+            let (path, ordinal) = {
+                let editor = editor.read(cx);
+                (editor.path().clone(), editor.position_ordinal())
+            };
+            open.tabs[ix].history.touch(&path, ordinal);
         }
     }
 
@@ -366,6 +564,9 @@ impl WorkspaceView {
         let Some(open) = self.open.as_mut() else { return };
         let ix = ix.min(open.tabs.len() - 1);
         let leaving = open.editor().cloned().filter(|_| open.active != ix);
+        if let Some(panes) = &mut open.panes {
+            panes.activate(open.tabs[ix].id);
+        }
         open.active = ix;
         // Save events index the exact completed write. Switching never waits on disk.
         if let Some(editor) = leaving {
@@ -389,7 +590,15 @@ impl WorkspaceView {
             open.recent.insert(0, path.clone());
             open.recent.truncate(20);
         }
-        let backlinks = open.backlinks.clone();
+        let backlinks = if open.panes.is_some() {
+            editor
+                .as_ref()
+                .and_then(|editor| editor.read(cx).reference_view())
+                .unwrap_or_else(|| open.shared_backlinks.clone())
+        } else {
+            open.shared_backlinks.clone()
+        };
+        open.backlinks = backlinks.clone();
         backlinks.update(cx, |v, cx| v.set_note(path.clone(), cx));
         open.tree.update(cx, |t, cx| t.select(path, cx));
         match &editor {
@@ -419,10 +628,23 @@ impl WorkspaceView {
             .map(|tab| tab.path(cx).map(|p| p.as_str().to_owned()).unwrap_or_default())
             .collect();
         let active = open.active;
+        let editor_split = open.panes.and_then(|panes| {
+            Some([
+                open.tabs.iter().position(|tab| tab.id == panes.left)?,
+                open.tabs.iter().position(|tab| tab.id == panes.right)?,
+            ])
+        });
+        let fraction = open.panes.map(|panes| panes.fraction);
         let ui = self.state.workspaces.entry(open.workspace.id().to_owned()).or_default();
-        if ui.tabs != tabs || ui.active_tab != active {
+        if ui.tabs != tabs
+            || ui.active_tab != active
+            || ui.editor_split != editor_split
+            || ui.editor_split_fraction != fraction
+        {
             ui.tabs = tabs;
             ui.active_tab = active;
+            ui.editor_split = editor_split;
+            ui.editor_split_fraction = fraction;
             self.state.save(&self.data_dir);
         }
     }
@@ -433,6 +655,7 @@ impl WorkspaceView {
         let saved = self.state.workspaces.get(open.workspace.id()).cloned().unwrap_or_default();
         let workspace = open.workspace.clone();
         let mut tabs = Vec::new();
+        let mut restored = std::collections::HashMap::new();
         let mut active = 0;
         for (ix, rel) in saved.tabs.iter().enumerate() {
             let path = match rel.as_str() {
@@ -447,6 +670,7 @@ impl WorkspaceView {
             }
             let mut tab = Tab::empty(self.next_tab_id());
             tab.path = path;
+            restored.insert(ix, tab.id);
             tabs.push(tab);
         }
         if tabs.is_empty() {
@@ -476,9 +700,39 @@ impl WorkspaceView {
             .detach();
             return;
         }
+        let panes = saved.editor_split.and_then(|[left, right]| {
+            let (&left, &right) = restored.get(&left).zip(restored.get(&right))?;
+            if left == right {
+                return None;
+            }
+            let fraction =
+                saved.editor_split_fraction.filter(|value| value.is_finite()).unwrap_or(0.5).clamp(0.2, 0.8);
+            Some(EditorPanes {
+                left,
+                right,
+                active: if tabs.get(active).is_some_and(|tab| tab.id == right) {
+                    EditorPane::Right
+                } else {
+                    EditorPane::Left
+                },
+                fraction,
+            })
+        });
         let Some(open) = self.open.as_mut() else { return };
         open.tabs = tabs;
+        open.panes = panes;
         self.activate_tab(active, window, cx);
+        if let Some(open) = &self.open
+            && let Some(panes) = open.panes
+        {
+            let indices: Vec<_> = [panes.left, panes.right]
+                .iter()
+                .filter_map(|id| open.tabs.iter().position(|tab| tab.id == *id))
+                .collect();
+            for index in indices {
+                self.load_editor(index, window, cx);
+            }
+        }
     }
 
     /// 关闭一页前先落盘；落不了盘就不关，免得丢掉内容。
@@ -548,6 +802,14 @@ impl WorkspaceView {
             return;
         }
         let keep_focus = (ix != open.active).then(|| window.focused(cx)).flatten();
+        let removed = open.tabs[ix].id;
+        let remaining = open
+            .panes
+            .filter(|panes| panes.left == removed || panes.right == removed)
+            .map(|panes| if panes.left == removed { panes.right } else { panes.left });
+        if remaining.is_some() {
+            open.panes = None;
+        }
         open.tabs.remove(ix);
         if open.tabs.is_empty() {
             open.tabs.push(Tab::empty(id));
@@ -558,7 +820,10 @@ impl WorkspaceView {
         } else {
             open.active
         };
-        let active = active.min(open.tabs.len() - 1);
+        let active = remaining
+            .and_then(|id| open.tabs.iter().position(|tab| tab.id == id))
+            .unwrap_or(active)
+            .min(open.tabs.len() - 1);
         self.activate_tab(active, window, cx);
         if let Some(focus) = keep_focus {
             window.focus(&focus, cx);
@@ -820,6 +1085,38 @@ impl WorkspaceView {
                 )
                 .debug_selector(|| "new-tab-button".into()),
             )
+            .child(
+                stop_title_drag(
+                    Button::new("editor-split")
+                        .ghost()
+                        .xsmall()
+                        .label(if open.panes.is_some() { "合并视图" } else { "分栏" })
+                        .tooltip_with_action(
+                            if open.panes.is_some() {
+                                "合并为单栏，不关闭笔记"
+                            } else {
+                                "左右分栏查看另一篇笔记"
+                            },
+                            &SplitEditor,
+                            None,
+                        )
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(SplitEditor), cx)),
+                )
+                .debug_selector(|| "editor-split-button".into()),
+            )
+            .when(open.panes.is_some(), |element| {
+                element.child(
+                    stop_title_drag(
+                        Button::new("focus-other-editor")
+                            .ghost()
+                            .xsmall()
+                            .label("另一栏")
+                            .tooltip_with_action("切换到另一栏", &FocusOtherEditor, None)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(FocusOtherEditor), cx)),
+                    )
+                    .debug_selector(|| "focus-other-editor-button".into()),
+                )
+            })
     }
 
     fn render_tab(&self, ix: usize, tab: &Tab, active: bool, cx: &mut Context<Self>) -> AnyElement {

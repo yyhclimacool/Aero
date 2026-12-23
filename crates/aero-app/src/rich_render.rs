@@ -18,7 +18,7 @@ pub(super) const PDF_VERSION: &str = "hayro-0.7.1-v3";
 const MAX_SIDE: u32 = 16_384;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 
-fn fonts() -> Arc<fontdb::Database> {
+pub(super) fn fonts() -> Arc<fontdb::Database> {
     static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
     FONTS
         .get_or_init(|| {

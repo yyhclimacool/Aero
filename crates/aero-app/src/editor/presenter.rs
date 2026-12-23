@@ -47,6 +47,8 @@ pub(super) struct Presenter {
     pub enter_newline: bool,
     /// 链接文字在控件文字里的区间与地址
     pub links: Vec<(Range<usize>, String)>,
+    /// 正文标签（`#tag`）在控件文字里的区间与归一后的名字
+    pub tags: Vec<(Range<usize>, String)>,
     pub(super) formulas: Vec<Range<usize>>,
     /// 不折行时文字的宽度。只给居中、靠右的单元格量，它们按这个宽度摆位置。
     pub natural_width: Option<Pixels>,
@@ -140,8 +142,9 @@ impl Editor {
                         ));
                     }
                 }
-                BlockKind::Table if presents_table(&text) => {
-                    let Some(grid) = table::parse(&text) else { continue };
+                BlockKind::Table => {
+                    let prefix = aero_core::containers::continuation(&self.doc, unit.id);
+                    let Some(grid) = table::parse_prefixed(&text, &prefix) else { continue };
                     let align = grid.align();
                     for (row, cells) in grid.data_rows().enumerate() {
                         for (col, cell) in cells.iter().enumerate() {
@@ -169,6 +172,7 @@ impl Editor {
         !preview::is_image_embed(trimmed)
             && !preview::is_note_embed(trimmed)
             && aero_core::rich_content::pdf_embed(text).is_none()
+            && aero_core::rich_content::link_card(text).is_none()
     }
 
     fn ensure_presenter(&mut self, spec: Spec, window: &mut Window, cx: &mut Context<Self>) {
@@ -204,6 +208,7 @@ impl Editor {
                 range: spec.range.clone(),
                 enter_newline: spec.enter_newline,
                 links: Vec::new(),
+                tags: Vec::new(),
                 formulas: Vec::new(),
                 natural_width: None,
                 text: String::new(),
@@ -349,7 +354,17 @@ impl Editor {
             );
         }
         let links = analysis.links.clone();
+        let tags: Vec<(Range<usize>, String)> = if p.extra.code {
+            Vec::new()
+        } else {
+            aero_core::index::tag_spans(&text).into_iter().map(|span| (span.range, span.tag)).collect()
+        };
         let mut markup = self.presenter_markup(&text, &analysis, &p.extra, cx);
+        for (range, _) in &tags {
+            markup
+                .styles
+                .push((range.clone(), HighlightStyle { color: Some(cx.theme().link), ..Default::default() }));
+        }
         let previewing = preview.is_some();
         if let Some((range, slot, color)) = preview {
             let color = crate::colors::token(slot, &color, dark);
@@ -367,8 +382,10 @@ impl Editor {
         let resolved_links = link_styles(&links);
         let (mut objects, formulas, pending_math) = if prose {
             let em = match block.map(|b| &b.kind) {
-                Some(BlockKind::Heading { level, .. }) => f32::from(heading_size(*level)),
-                _ => BODY_FONT_SIZE,
+                Some(BlockKind::Heading { level, .. }) => {
+                    f32::from(heading_size(*level, self.appearance.body_font_size))
+                }
+                _ => self.appearance.body_font_size,
             };
             self.inline_math(&text, em, math_color, &mut markup, cx)
         } else {
@@ -400,6 +417,7 @@ impl Editor {
         };
         let p = self.presenters.get_mut(&key).expect("checked above");
         p.links = links;
+        p.tags = tags;
         p.formulas = formulas;
         p.styled = (!previewing).then_some(stamp);
         p.textarea.update(cx, |ta, cx| ta.set_text_presentation(markup, presentation, cx));
@@ -596,11 +614,26 @@ impl Editor {
         })
     }
 
+    /// 没在编辑的一段里，指针下的正文标签与它的矩形。
+    fn tag_at(&self, key: Key, position: Point<Pixels>, cx: &App) -> Option<(String, Bounds<Pixels>)> {
+        let p = self.presenters.get(&key)?;
+        if p.tags.is_empty() {
+            return None;
+        }
+        let ta = p.textarea.read(cx);
+        p.tags.iter().find_map(|(range, tag)| {
+            let bounds = ta.range_bounds_on_row(range, position.y)?;
+            bounds.contains(&position).then(|| (tag.clone(), bounds))
+        })
+    }
+
     /// 一段文字的控件，外面包着认领焦点与链接的处理。
     pub(super) fn render_presenter(&self, key: Key, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.presenters.get(&key)?;
         let focused = self.focused.as_ref().is_some_and(|f| f.textarea == p.textarea);
         let has_links = !p.links.is_empty();
+        let has_tags = !p.tags.is_empty();
+        let clickable = !focused && (has_links || has_tags);
         let mut el = div()
             .id(SharedString::from(format!("text-{}-{:?}", key.id.0, key.part)))
             .relative()
@@ -613,7 +646,7 @@ impl Editor {
                     this.presenter_mouse_down(key, window, cx);
                 }),
             );
-        if !p.formulas.is_empty() || (!focused && has_links) {
+        if !p.formulas.is_empty() || clickable {
             el = el.capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 if event.button != MouseButton::Left || event.modifiers.shift || event.click_count > 1 {
                     return;
@@ -638,19 +671,35 @@ impl Editor {
                     cx.stop_propagation();
                     window.prevent_default();
                     this.pending_link = Some((key, url));
+                    return;
+                }
+                if !focused && let Some((tag, _)) = this.tag_at(key, event.position, cx) {
+                    this.close_block_menu(cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    this.pending_tag = Some((key, tag));
                 }
             }));
         }
-        if !focused && has_links {
+        if clickable {
             el = el.on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-                    let Some((pending, url)) = this.pending_link.take() else { return };
-                    if pending != key || this.link_at(key, event.position, cx).is_none_or(|(u, _)| u != url) {
+                    if let Some((pending, url)) = this.pending_link.take() {
+                        if pending == key
+                            && this.link_at(key, event.position, cx).is_some_and(|(u, _)| u == url)
+                        {
+                            cx.stop_propagation();
+                            this.follow_link(&url, window, cx);
+                        }
+                        return;
+                    }
+                    let Some((pending, tag)) = this.pending_tag.take() else { return };
+                    if pending != key || this.tag_at(key, event.position, cx).is_none_or(|(t, _)| t != tag) {
                         return;
                     }
                     cx.stop_propagation();
-                    this.follow_link(&url, window, cx);
+                    cx.emit(EditorEvent::TagClicked { tag });
                 }),
             );
         }
@@ -756,7 +805,7 @@ impl Editor {
 
 /// 围栏代码块里代码本身的区间（不含开头的 ```` ```lang ```` 行与结尾的围栏）。没有代码行时为 `None`：
 /// 那时一打字就会写到结尾围栏的同一行上，仍用源码编辑。
-fn fence_body(src: &str, prefix: &str) -> Option<Range<usize>> {
+pub(super) fn fence_body(src: &str, prefix: &str) -> Option<Range<usize>> {
     let src = src.trim_end_matches(['\n', '\r']);
     let first = src.find('\n')?;
     let open = src[..first].trim_start();
@@ -775,11 +824,6 @@ fn fence_body(src: &str, prefix: &str) -> Option<Range<usize>> {
         start + closing - 1
     };
     Some(start..end)
-}
-
-/// 这张表按单元格画、按单元格编辑。
-pub(super) fn presents_table(text: &str) -> bool {
-    table::parse(text).is_some()
 }
 
 /// 引用里只有段落（没有列表、代码、嵌套引用）时按文字画；复杂的仍用源码编辑。

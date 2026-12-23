@@ -1,9 +1,9 @@
 # M2 标签视图验收
 
-更新日期：2026-09-22。对应 [UI 设计 4.3](../ui_design.md) 与搜索语法 [4.2](../ui_design.md)。标签补全见 [标签补全验收](m2-tags.md)。
+更新日期：2026-12-22。对应 [UI 设计 4.3](../ui_design.md) 与搜索语法 [4.2](../ui_design.md)。标签补全见 [标签补全验收](m2-tags.md)。
 
-已交付：左侧栏「标签」页的分级树、每项计数、点击后到搜索视图执行 `tag:#…`。
-还没做：右键重命名标签（M4）、正文 / 属性条里点标签跳搜索。
+已交付：左侧栏「标签」页的分级树、每项计数、点击后到搜索视图执行 `tag:#…`；正文里的 `#tag` 点击跳搜索（2026-12-22，见文末）；右键重命名标签（2026-12-22，见文末）。
+还没做：标签树里的键盘走位与真实窗口核对。
 
 ## 范围
 
@@ -31,8 +31,79 @@ cargo test --locked -p aero-core -p aero-index -p aero-app
 
 ## 尚未实现 / 已知限制
 
-- 右键重命名标签（全库替换）在 M4。
-- 正文里的 `#tag`、属性条 chips 点击仍是编辑，不会跳搜索。
+- 属性条 chips 点击跳搜索已实现（2026-12-22，见文末）；属性条里改 `tags` 的值仍要回源码，标签 chips 只读可点。
 - 一篇笔记同时写了 `#rust` 和 `#rust/cli` 时，父节点篇数会把这篇算两次（目录不自动生成祖先，这种情况少）。
 - 未保存的新标签要等落盘进索引后才出现在树上。
 - 原生窗口视觉、大库滚动与键盘在树里走位尚未人工验收。
+
+## 正文标签点击搜索（2026-12-22，无头回归）
+
+行为：
+
+- 浏览态（那一段没在编辑）里点正文 `#tag`：按下记下标签，松开时指针还在同一枚标签上才发出 `EditorEvent::TagClicked { tag }`，工作区切到搜索视图并立刻执行 `tag:#标签`。点标签不进编辑、不放光标。
+- 正在编辑那一段时点标签只是放光标，不发事件；同一处先命中公式、再命中链接、最后才是标签。
+- 认标签的规则与索引完全一致（`aero_core::index::tag_spans`，与 `note_tags` 共用同一个遍历器）：标题、代码、图片 alt、链接地址、`[[…]]` 锚点、`{…}` 属性、URL 里的 `#`、转义的 `\#`、数字开头都不算；标签名归一成小写。
+- 正文标签在预览里按链接色显示（不加下划线）；代码块里的内容不认标签。
+
+已知限制：只有无头回归，真实窗口未核对。
+
+自动化（新增 3 项回归）：
+
+- `tag_spans_report_inline_tag_ranges_with_normalized_names`（`crates/aero-core/src/index.rs`）：给出源码区间与归一后的名字，只认正文里的 `#rust/cli`、`#RUST`，其余上下文全部排除。
+- `clicking_an_inline_tag_emits_tag_clicked_only_while_browsing`（`crates/aero-app/src/editor/tests.rs`）：真实点击发出一次 `TagClicked`、不进编辑；聚焦后再点不发事件。
+- `body_tag_click_in_the_editor_searches_that_tag`（`crates/aero-app/src/workspace.rs`）：编辑器发出事件后侧栏切到搜索、查询为 `tag:#rust`、命中两篇。
+
+```sh
+cargo test -p aero-core -- tag_spans
+cargo test -p aero-app -- clicking_an_inline_tag body_tag_click_in_the_editor
+```
+
+## 属性条标签 chips（2026-12-22，无头回归）
+
+行为：
+
+- 属性条把 front matter 的 `tags` / `tag` 展开成 `#标签` chips，规则与索引收录属性标签一致（`aero_core::index::tags_from_text`：按 `,` 与空白切分、去掉前导 `#`、规范化后去重、数字开头的丢掉）。
+- 点 chip 发出 `EditorEvent::TagClicked { tag }`，走与正文标签同一条路：工作区切到搜索视图并执行 `tag:#标签`。点 chip 不改文档、不进编辑。
+- 其余属性显示成 `键：值` chip；单行标量可点开就地改值，列表与映射只读。
+
+已知限制：只有无头回归，真实窗口未核对；属性条里的标签值本身不能在界面里增删（`tags` 是列表形状，只读）。
+
+自动化（新增 4 项回归）：
+
+- `tags_from_text_matches_the_front_matter_tag_rules`（`crates/aero-core/src/index.rs`）：属性值里的标签与索引同一套规则。
+- `property_bar_edits_a_value_in_place_and_tag_chips_emit_tag_clicked`（`crates/aero-app/src/editor/tests.rs`）：标签 chip 发出一次 `TagClicked`、文档不变；点标量 chip 改值只动那一处，提交后收起输入框，`⌘Z` 一次还原。
+- `property_bar_adds_and_removes_properties_and_keeps_complex_shapes_read_only`：新增 / 删除属性；列表与映射点不出输入框。
+- `property_bar_is_hidden_without_front_matter`：没有 front matter 时不显示属性条。
+
+```sh
+cargo test -p aero-core -- tags_from_text
+cargo test -p aero-app -- property_bar
+```
+
+## 标签重命名（2026-12-22，无头回归）
+
+行为：
+
+- 标签树里右键一行 →「重命名标签」：那一行换成输入框，预填整条标签路径并全选，焦点在输入框里。`⏎` 提交，`Esc` 或失焦收起且什么都不写。
+- 新名字按索引的规则校验（`aero_core::tag_rename::normalize`）：去掉首尾空白与前导 `#`，只允许字母、数字与 `- _ /`，不能以数字开头，统一写成小写。不合法时弹出「重命名标签」错误提示、不写任何文件；规范化后与旧名相同则什么都不做。
+- 改写范围是**精确匹配**那个标签：`rust` 不会动 `rust/cli`。行内 `#tag` 走与索引同一个遍历器（`tag_spans`，标题、代码、链接地址、属性、URL 里的 `#`、转义与数字开头都不算）；front matter 只改顶层的 `tags` / `tag`，按 YAML 读：注释（行首或空白后的 `#`）、其他键、引号与原样排版都留在原处，`"rust cli"` 这种值按索引的规则拆成两个标签。编辑只替换命中标签的那几个字节，BOM 与 CRLF 原样保留。
+- 读不懂的形状不猜：映射、重复键、跨行的流式列表、带转义的引号都整条属性不动，并在提交后用 warning 提示哪些笔记的 `tags` 需要回源码整理；同一篇里读得懂的部分（行内标签）照改。
+- 改写走文件操作队列：先让各标签页落盘，再用一个带日志的多文件事务提交；命中的笔记在打开的编辑器里重新载入，并记进工作区历史（`workspace/history.rs`），按那次操作的 token 撤销可以一次还原全部笔记。
+- 没有任何笔记能改写时报错（`没有笔记使用 #…`，或只有读不懂的属性时列出那些笔记）。
+
+已知限制：
+
+- 只有无头回归，真实窗口未核对；回归里用 `window.dispatch_action(RenameTag)` 触发重命名，右键菜单项本身的点击没有被自动化覆盖。
+- 改名后标签树随索引刷新，这一点没有在回归里断言树内容；在编辑器里按 `⌘Z` 能否直接回到这次改名没有核对（回归里走的是按 token 撤销）。
+- 只改顶层 `tags` / `tag`；嵌套结构里的标签要回源码改。
+
+自动化（新增 9 项回归：core 7、app 2）：
+
+- `crates/aero-core/src/tag_rename.rs`：`renames_front_matter_and_inline_tags_without_touching_anything_else`、`keeps_quotes_and_splits_values_the_way_the_index_does`、`front_matter_comments_and_other_keys_are_not_tags`、`inline_rules_follow_the_index`、`renames_case_insensitively_and_writes_the_normalized_name`、`refuses_invalid_names_and_reports_shapes_it_cannot_rewrite`、`edits_round_trip_through_bom_and_crlf`。
+- `tag_rename_rewrites_front_matter_and_inline_tags_and_undoes`（`crates/aero-app/src/workspace.rs`）：a.md 的 `tags` 列表与行内 `#rust` 一起改成 `systems`；`#rust/cli` 不动；c.md 读不懂的 `tags` 原样留着、行内标签照改；随后按 token 撤销，两篇都回到原样。
+- `tag_row_rename_rewrites_the_workspace`（`crates/aero-app/src/workspace.rs`）：从标签树发起重命名，输入框画出来，输入 `systems` 并 `⏎` 后 a.md 落盘。
+
+```sh
+cargo test -p aero-core -- tag_rename
+cargo test -p aero-app -- tag_rename tag_row_rename
+```

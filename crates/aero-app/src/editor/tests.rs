@@ -35,6 +35,311 @@ fn hover_block(id: aero_core::BlockId, cx: &mut VisualTestContext) {
     settle(cx);
 }
 
+fn character_point(
+    editor: &Entity<Editor>,
+    unit: usize,
+    offset: usize,
+    cx: &mut VisualTestContext,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
+    use gpui_kit::{EntityInputHandler, point, px};
+    cx.update(|window, cx| {
+        let e = editor.read(cx);
+        let input =
+            e.presenters.get(&super::presenter::Key::unit(e.units[unit].id)).unwrap().textarea.clone();
+        let bounds = input.read(cx).input_bounds();
+        let source = input.read(cx).value();
+        let utf16 = source[..offset].encode_utf16().count();
+        let caret =
+            input.update(cx, |input, cx| input.bounds_for_range(utf16..utf16, bounds, window, cx)).unwrap();
+        point(caret.left() + px(0.1), caret.top() + caret.size.height / 2.)
+    })
+}
+
+fn drag_characters(
+    editor: &Entity<Editor>,
+    first: (usize, usize),
+    last: (usize, usize),
+    cx: &mut VisualTestContext,
+) {
+    let from = character_point(editor, first.0, first.1, cx);
+    let to = character_point(editor, last.0, last.1, cx);
+    cx.simulate_mouse_down(from, gpui_kit::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(to, Some(gpui_kit::MouseButton::Left), Default::default());
+    cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, Default::default());
+    settle(cx);
+}
+
+#[gpui_kit::test]
+fn cross_character_drag_copies_and_cuts_only_selected_characters(cx: &mut TestAppContext) {
+    let source = "abcde\n\nuvwxyz\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    drag_characters(&editor, (0, 2), (1, 3), cx);
+    cx.simulate_keystrokes("cmd-c");
+    cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("cde\n\nuvw")));
+    assert_eq!(text(&editor, cx), source);
+    cx.simulate_keystrokes("cmd-x");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "abxyz\n");
+    cx.update(|_, cx| {
+        assert!(editor.read(cx).io.pending_cuts.is_empty(), "字符剪切不能建立整块身份移动令牌")
+    });
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn cross_character_drag_replaces_partial_endpoints_in_either_direction(cx: &mut TestAppContext) {
+    let source = "abcde\n\nuvwxyz\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    for (from, to) in [((0, 2), (1, 3)), ((1, 3), (0, 2))] {
+        drag_characters(&editor, from, to, cx);
+        cx.simulate_input("新");
+        settle(cx);
+        assert_eq!(text(&editor, cx), "ab新xyz\n");
+        cx.simulate_keystrokes("cmd-z");
+        settle(cx);
+        assert_eq!(text(&editor, cx), source);
+    }
+}
+
+#[gpui_kit::test]
+fn cross_character_shift_extends_endpoints_instead_of_selecting_whole_blocks(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) = open(cx, "abcde\n\nuvwxyz\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    cx.update(|_, cx| {
+        editor
+            .read(cx)
+            .focused
+            .as_ref()
+            .unwrap()
+            .textarea
+            .clone()
+            .update(cx, |input, cx| input.set_selected_range(2..2, cx))
+    });
+    cx.simulate_keystrokes("shift-down cmd-c");
+    cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("cde\n\nuv")));
+    cx.simulate_keystrokes("backspace");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "abwxyz\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "abcde\n\nuvwxyz\n");
+}
+
+#[gpui_kit::test]
+fn cross_character_paste_and_escape_preserve_unselected_text(cx: &mut TestAppContext) {
+    let source = "abcde\n\nuvwxyz\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    drag_characters(&editor, (0, 2), (1, 3), cx);
+    cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("新".into())));
+    cx.simulate_keystrokes("cmd-v");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "ab新xyz\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    drag_characters(&editor, (0, 2), (1, 3), cx);
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+    cx.simulate_input("!");
+    assert_eq!(text(&editor, cx), "abcde\n\nuvw!xyz\n", "Esc 在活动端恢复普通文字光标");
+}
+
+#[gpui_kit::test]
+fn cross_character_ime_preedit_does_not_modify_the_document(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let source = "abcde\n\nuvwxyz\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    drag_characters(&editor, (0, 2), (1, 3), cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| e.replace_and_mark_text_in_range(None, "xin", None, window, cx))
+    });
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+    let input = cx
+        .update(|_, cx| editor.read(cx).focused.as_ref().expect("组合输入应有真实输入控件").textarea.clone());
+    cx.update(|window, cx| {
+        assert!(input.update(cx, |input, cx| input.marked_text_range(window, cx)).is_some())
+    });
+    cx.update(|window, cx| input.update(cx, |input, cx| input.replace_text_in_range(None, "新", window, cx)));
+    settle(cx);
+    assert_eq!(text(&editor, cx), "ab新xyz\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn cross_character_selection_clears_when_focusing_or_reloading_a_document(cx: &mut TestAppContext) {
+    let source = "abcde\n\nuvwxyz\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    drag_characters(&editor, (0, 2), (1, 3), cx);
+    focus_unit(&editor, 1, cx);
+    cx.update(|_, cx| assert!(editor.read(cx).text_selection.is_none()));
+    drag_characters(&editor, (0, 2), (1, 3), cx);
+    cx.update(|_, cx| {
+        editor.update(cx, |e, cx| {
+            e.install_document(aero_core::Document::from_text("short\n"), e.stamp, cx);
+            assert!(e.text_selection.is_none());
+        })
+    });
+    cx.simulate_keystrokes("cmd-c backspace");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "short\n", "旧坐标不能操作重载后的内容");
+}
+
+#[gpui_kit::test]
+fn cross_character_input_client_reports_selection_and_anchor_bounds(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let (_dir, _workspace, _path, editor) = open(cx, "abcde\n\nuvwxyz\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    drag_characters(&editor, (0, 2), (1, 3), cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            let selection = e.selected_text_range(false, window, cx).expect("原生输入法需要可用选区");
+            assert_eq!(selection.range, 0..8);
+            let mut adjusted = None;
+            assert_eq!(e.text_for_range(0..8, &mut adjusted, window, cx).as_deref(), Some("cde\n\nuvw"));
+            let bounds = e
+                .presenters
+                .get(&super::presenter::Key::unit(e.units[0].id))
+                .unwrap()
+                .textarea
+                .read(cx)
+                .input_bounds();
+            let caret = e.bounds_for_range(0..0, bounds, window, cx).expect("候选窗需要锚点矩形");
+            assert!(caret.top() >= bounds.top() && caret.bottom() <= bounds.bottom());
+            assert!(caret.size.width < bounds.size.width, "不能把整个选区画布当作光标矩形");
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn cross_character_arrows_collapse_to_the_selected_edges(cx: &mut TestAppContext) {
+    let source = "abcde\n\nuvwxyz\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    for (key, expected) in [("left", "ab!cde\n\nuvwxyz\n"), ("right", "abcde\n\nuvw!xyz\n")] {
+        drag_characters(&editor, (0, 2), (1, 3), cx);
+        cx.simulate_keystrokes(key);
+        cx.simulate_input("!");
+        assert_eq!(text(&editor, cx), expected);
+        cx.simulate_keystrokes("cmd-z");
+        settle(cx);
+        assert_eq!(text(&editor, cx), source);
+    }
+}
+
+#[gpui_kit::test]
+fn cross_character_enter_replaces_the_range_with_a_paragraph_break(cx: &mut TestAppContext) {
+    let source = "abcde\n\nuvwxyz\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    drag_characters(&editor, (0, 2), (1, 3), cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "ab\n\nxyz\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn cross_character_code_drag_copies_literal_body_and_replaces_in_either_direction(cx: &mut TestAppContext) {
+    let source = "abcde\n\n```rust\nuvw**xyz**\n```\n\nlast\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    for (from, to) in [((0, 2), (1, 3)), ((1, 3), (0, 2))] {
+        drag_characters(&editor, from, to, cx);
+        cx.simulate_keystrokes("cmd-c");
+        cx.update(|_, cx| {
+            assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("cde\n\nuvw"))
+        });
+        cx.simulate_input("新");
+        settle(cx);
+        assert_eq!(text(&editor, cx), "ab新\n\n```rust\n**xyz**\n```\n\nlast\n");
+        cx.simulate_keystrokes("cmd-z");
+        settle(cx);
+        assert_eq!(text(&editor, cx), source);
+    }
+}
+
+#[gpui_kit::test]
+fn cross_character_code_shift_and_enter_preserve_the_fenced_body(cx: &mut TestAppContext) {
+    let source = "```rust\nabcde\n```\n\nuvwxyz\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let from = character_point(&editor, 0, 2, cx);
+    cx.simulate_mouse_down(from, gpui_kit::MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(from, gpui_kit::MouseButton::Left, Default::default());
+    cx.simulate_keystrokes("shift-down cmd-c");
+    cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("cde\n\nuvw")));
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "```rust\nab\n\n```\n\nxyz\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn cross_character_code_ime_uses_the_body_range_not_the_fence(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let source = "```rust\nab中😀cd\n```\n\nuvwxyz\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    drag_characters(&editor, (0, "ab中😀".len()), (1, 3), cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| e.replace_and_mark_text_in_range(None, "xin", None, window, cx))
+    });
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+    let input = cx.update(|_, cx| editor.read(cx).focused.as_ref().unwrap().textarea.clone());
+    cx.update(|window, cx| input.update(cx, |input, cx| input.replace_text_in_range(None, "新", window, cx)));
+    settle(cx);
+    assert_eq!(text(&editor, cx), "```rust\nab中😀新\n```\n\nxyz\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn cross_character_code_copy_omits_hidden_quote_prefixes(cx: &mut TestAppContext) {
+    let source = "> ```rust\n> **abc**\n> def\n> ```\n>\n> uvwxyz\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    drag_characters(&editor, (0, "> **ab".len()), (1, 3), cx);
+    cx.simulate_keystrokes("cmd-c");
+    cx.update(|_, cx| {
+        assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("c**\ndef\n\nuvw"))
+    });
+    cx.simulate_keystrokes("backspace");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "> ```rust\n> **ab\n> ```\n>\n> xyz\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
 #[gpui_kit::test]
 fn enter_inside_formatted_heading_preserves_identity_and_saves_both_halves(cx: &mut TestAppContext) {
     let id = aero_core::identity::new_block_id();
@@ -1149,6 +1454,40 @@ fn write_attachment(dir: &tempfile::TempDir, rel: &str, width: u32, height: u32)
     let path = dir.path().join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, image_bytes(width, height)).unwrap();
+}
+
+#[gpui_kit::test]
+fn body_font_size_and_column_width_follow_the_appearance_preference(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    let (_dir, _workspace, _path, editor) = open(cx, "one {.red}\n\nlast\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    cx.simulate_resize(size(px(1400.), px(900.)));
+    settle(cx);
+    focus_unit(&editor, 0, cx);
+    cx.simulate_keystrokes("enter escape");
+    settle(cx);
+    let offset = cx.update(|_, cx| editor.read(cx).empty_slots[0].range.start);
+    let slot = Box::leak(format!("empty-paragraph-{offset}").into_boxed_str());
+    // 排版高度按整像素取整，断言留半像素余量
+    let slot_height =
+        |cx: &mut VisualTestContext| f32::from(cx.debug_bounds(slot).expect("空段落").size.height);
+    assert_eq!(cx.debug_bounds("editor-body-column").expect("正文列").size.width, px(864.));
+    assert!((slot_height(cx) - 16. * 1.7).abs() < 0.51, "默认字号 16 的空段落高度");
+
+    cx.update(|_, cx| {
+        crate::appearance::set_appearance(
+            crate::appearance::Appearance::normalized(Some(20.), Some(600.)),
+            cx,
+        )
+    });
+    settle(cx);
+    assert_eq!(cx.debug_bounds("editor-body-column").unwrap().size.width, px(744.));
+    assert!((slot_height(cx) - 20. * 1.7).abs() < 0.51, "字号 20 的空段落高度");
+
+    cx.update(|_, cx| crate::appearance::set_appearance(crate::appearance::Appearance::default(), cx));
+    settle(cx);
+    assert_eq!(cx.debug_bounds("editor-body-column").unwrap().size.width, px(864.));
+    assert!((slot_height(cx) - 16. * 1.7).abs() < 0.51, "改回默认后的空段落高度");
 }
 
 /// 渲染要好几跳：绘制才会排队（枚举附件 → 解析 → 渲染），后台完成后又要重绘。
@@ -2658,6 +2997,149 @@ fn highlight_wrapped_table_cells_reserve_height_before_next_row(cx: &mut TestApp
             assert!(quad.bounds.bottom() <= next.top(), "{width}: highlight overlaps next row");
         }
     }
+    assert_eq!(text(&editor, cx), source);
+}
+
+fn open_table_cell_menu(row: usize, column: usize, cx: &mut VisualTestContext) {
+    use gpui_kit::{Modifiers, MouseButton};
+    let bounds = cx.debug_bounds(Box::leak(format!("table-cell-{row}-{column}").into_boxed_str())).unwrap();
+    cx.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::default());
+    settle(cx);
+    assert!(cx.debug_bounds("block-menu-table-list").is_some(), "单元格菜单应显示行列操作");
+}
+
+#[gpui_kit::test]
+fn table_row_menu_preserves_identity_and_each_change_has_one_undo(cx: &mut TestAppContext) {
+    let id = aero_core::identity::new_block_id();
+    let source =
+        format!("| A | B |\n| :------ | ---: |\n| **一** | 二 |\n\n{{.red custom=value}} ^{id}\n\nlast\n");
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let table_id = cx.update(|_, cx| editor.read(cx).units[0].id);
+    for (action, expected) in [
+        ("table-row-before", source.replace("| **一** | 二 |", "|  |  |\n| **一** | 二 |")),
+        ("table-row-after", source.replace("| **一** | 二 |", "| **一** | 二 |\n|  |  |")),
+        ("table-delete-row", source.replace("\n| **一** | 二 |", "")),
+    ] {
+        open_table_cell_menu(1, 1, cx);
+        let bounds = cx.debug_bounds(action).unwrap();
+        cx.simulate_click(bounds.center(), Default::default());
+        settle(cx);
+        assert_eq!(text(&editor, cx), expected);
+        cx.update(|_, cx| {
+            let e = editor.read(cx);
+            let table = e.doc.blocks().find(table_id).expect("表格身份不能变化");
+            assert_eq!(table.persisted_id.as_deref(), Some(id.as_str()));
+            assert!(table.attrs.pairs.iter().any(|(key, value)| key == "custom" && value == "value"));
+            assert!(matches!(
+                e.presenter_key_of(&e.focused.as_ref().unwrap().textarea).unwrap().part,
+                super::presenter::Part::Cell(_, 1)
+            ));
+        });
+        cx.simulate_keystrokes("cmd-z");
+        settle(cx);
+        assert_eq!(text(&editor, cx), source);
+    }
+    open_table_cell_menu(0, 0, cx);
+    let at = cx.debug_bounds("table-delete-row").unwrap().center();
+    cx.simulate_click(at, Default::default());
+    settle(cx);
+    assert_eq!(text(&editor, cx), source, "不允许删除表头");
+}
+
+#[gpui_kit::test]
+fn table_column_menu_preserves_alignment_and_focuses_inserted_or_remaining_cells(cx: &mut TestAppContext) {
+    let source = "| A | B |\n| :------ | ---: |\n| `a\\|b` | 中 |\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    for (action, expected, column) in [
+        ("table-column-before", "| A |  | B |\n| :------ | --- | ---: |\n| `a\\|b` |  | 中 |\n", 1),
+        ("table-column-after", "| A | B |  |\n| :------ | ---: | --- |\n| `a\\|b` | 中 |  |\n", 2),
+        ("table-delete-column", "| A |\n| :------ |\n| `a\\|b` |\n", 0),
+    ] {
+        open_table_cell_menu(1, 1, cx);
+        let at = cx.debug_bounds(action).unwrap().center();
+        cx.simulate_click(at, Default::default());
+        settle(cx);
+        assert_eq!(text(&editor, cx), expected);
+        cx.update(|_, cx| {
+            let e = editor.read(cx);
+            assert_eq!(
+                e.presenter_key_of(&e.focused.as_ref().unwrap().textarea).unwrap().part,
+                super::presenter::Part::Cell(1, column)
+            );
+        });
+        cx.simulate_input("新");
+        assert!(text(&editor, cx).contains('新'));
+        cx.simulate_keystrokes("cmd-z cmd-z");
+        settle(cx);
+        assert_eq!(text(&editor, cx), source);
+    }
+}
+
+#[gpui_kit::test]
+fn table_menu_keeps_nested_quote_prefixes_and_outer_container(cx: &mut TestAppContext) {
+    let source = "> | A | B |\n> | --- | ---: |\n> | 一 | 二 |\n\nlast\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    open_table_cell_menu(1, 1, cx);
+    let at = cx.debug_bounds("table-row-after").unwrap().center();
+    cx.simulate_click(at, Default::default());
+    settle(cx);
+    let added = source.replace("> | 一 | 二 |", "> | 一 | 二 |\n> |  |  |");
+    assert_eq!(text(&editor, cx), added);
+    cx.update(|_, cx| {
+        let e = editor.read(cx);
+        assert_eq!(e.doc.blocks().roots[0].kind, aero_core::BlockKind::BlockQuote);
+        assert_eq!(e.doc.blocks().roots[0].children[0].kind, aero_core::BlockKind::Table);
+    });
+    cx.simulate_input("新");
+    assert_eq!(text(&editor, cx), added.replace("> |  |  |", "> |  |  新|"));
+    cx.simulate_keystrokes("cmd-z cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn table_menu_rejects_stale_targets_and_deleting_the_only_column(cx: &mut TestAppContext) {
+    let source = "| A |\n| --- |\n| 一 |\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    open_table_cell_menu(1, 0, cx);
+    let at = cx.debug_bounds("table-delete-column").unwrap().center();
+    cx.simulate_click(at, Default::default());
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+    let at = cx.debug_bounds("table-row-after").unwrap().center();
+    cx.update(|_, cx| {
+        editor.update(cx, |e, _| {
+            e.doc.edit(aero_core::Edit::insert(0, "before\n\n")).unwrap();
+        })
+    });
+    cx.simulate_click(at, Default::default());
+    settle(cx);
+    assert_eq!(text(&editor, cx), format!("before\n\n{source}"), "旧菜单不能修改重定位后的表格");
+    cx.update(|_, cx| assert!(editor.read(cx).block_menu.is_none()));
+}
+
+#[gpui_kit::test]
+fn table_menu_preserves_list_indentation(cx: &mut TestAppContext) {
+    let source = "- | A | B |\n  | --- | ---: |\n  | 一 | 二 |\n\nlast\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    open_table_cell_menu(1, 1, cx);
+    let at = cx.debug_bounds("table-column-after").unwrap().center();
+    cx.simulate_click(at, Default::default());
+    settle(cx);
+    assert_eq!(text(&editor, cx), "- | A | B |  |\n  | --- | ---: | --- |\n  | 一 | 二 |  |\n\nlast\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
     assert_eq!(text(&editor, cx), source);
 }
 
@@ -4778,7 +5260,117 @@ fn external_change_reloads_when_clean(cx: &mut TestAppContext) {
     });
 }
 
-/// 外部改了文件、这里有未保存修改：磁盘版本另存为冲突副本，本地版本照常落盘。
+#[gpui_kit::test]
+fn disjoint_external_changes_merge_with_local_edits_and_keep_undo(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    let original = "first\n\nmiddle\n\nlast\n";
+    let (dir, _workspace, _path, editor) = open(cx, original);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    cx.simulate_input(" local");
+    std::fs::write(dir.path().join("a.md"), "first\n\nmiddle\n\nlast remote\n").unwrap();
+    editor.update(cx, |e, cx| e.check_external(cx));
+    cx.run_until_parked();
+    assert_eq!(text(&editor, cx), "first local\n\nmiddle\n\nlast remote\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.md")).unwrap(),
+        "first local\n\nmiddle\n\nlast remote\n"
+    );
+    assert!(conflict_copies(dir.path()).is_empty());
+    cx.update(|window, cx| {
+        let e = editor.read(cx);
+        assert_eq!(e.banner(), Some(&super::Banner::Merged));
+        let focused = e.focused.as_ref().expect("保留当前编辑块");
+        assert!(focused.textarea.focus_handle(cx).is_focused(window));
+    });
+    editor.update_in(cx, |e, window, cx| e.on_undo(&crate::actions::DocUndo, window, cx));
+    assert_eq!(text(&editor, cx), "first local\n\nmiddle\n\nlast\n", "外部合并是独立撤销组");
+    editor.update_in(cx, |e, window, cx| e.on_undo(&crate::actions::DocUndo, window, cx));
+    assert_eq!(text(&editor, cx), original, "原本的本地撤销仍然存在");
+}
+
+#[gpui_kit::test]
+fn merged_external_changes_keep_generated_pairs_in_an_unchanged_editing_block(cx: &mut TestAppContext) {
+    let (dir, _workspace, _path, editor) = open(cx, "body\n\nother\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    cx.simulate_input("(");
+    assert_eq!(text(&editor, cx), "body()\n\nother\n");
+    std::fs::write(dir.path().join("a.md"), "body\n\nother remote\n").unwrap();
+    editor.update(cx, |e, cx| e.check_external(cx));
+    cx.run_until_parked();
+    cx.simulate_input(")");
+    assert_eq!(text(&editor, cx), "body()\n\nother remote\n", "未被修改的编辑块保留自动配对来源");
+}
+
+#[gpui_kit::test]
+fn merged_external_insertions_preserve_the_selected_block_identity(cx: &mut TestAppContext) {
+    let (dir, _workspace, _path, editor) = open(cx, "first\n\nmiddle\n\nlast\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    editor.update_in(cx, |e, window, cx| e.select_blocks(2, 2, window, cx));
+    editor.update(cx, |e, cx| {
+        e.doc.edit(aero_core::Edit::insert(5, " local")).unwrap();
+        e.after_doc_change(cx);
+    });
+    std::fs::write(dir.path().join("a.md"), "first\n\ninserted\n\nmiddle\n\nlast\n").unwrap();
+    editor.update(cx, |e, cx| e.check_external(cx));
+    cx.run_until_parked();
+    assert!(text(&editor, cx).contains("inserted"));
+    cx.simulate_keystrokes("backspace");
+    let result = text(&editor, cx);
+    assert!(!result.contains("last"), "应删除原来选中的块：{result}");
+    assert!(result.contains("inserted") && result.contains("middle"), "不要误删插入后的其他块：{result}");
+}
+
+#[gpui_kit::test]
+fn late_merged_save_preserves_new_input_and_keeps_a_recovery_copy(cx: &mut TestAppContext) {
+    let (dir, workspace, path, editor) = open(cx, "first\n\nlast\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    cx.simulate_input(" local");
+    let local = "first local\n\nlast\n";
+    let disk = "first local\n\nlast remote\n";
+    let stamp = workspace.write_bytes(&path, disk.as_bytes()).unwrap();
+    editor.update(cx, |e, cx| {
+        e.rebase_saved(
+            super::io::Saved {
+                stamp,
+                text: aero_core::Rope::from_str(disk),
+                bom: false,
+                ending: aero_core::LineEnding::Lf,
+                merge_base: Some(aero_core::Rope::from_str(local)),
+            },
+            crate::diagnostics::Operation::new("test_merge", Default::default()),
+            cx,
+        )
+    });
+    cx.simulate_input(" newer");
+    cx.run_until_parked();
+    assert_eq!(text(&editor, cx), "first local newer\n\nlast\n", "迟到结果不覆盖更新的输入");
+    let copies = conflict_copies(dir.path());
+    assert_eq!(copies.len(), 1);
+    assert_eq!(std::fs::read_to_string(dir.path().join(&copies[0])).unwrap(), disk);
+}
+
+#[gpui_kit::test]
+fn successful_save_updates_the_merge_baseline(cx: &mut TestAppContext) {
+    let (dir, _workspace, _path, editor) = open(cx, "first\n\nmiddle\n\nlast\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    cx.simulate_input(" saved");
+    editor.update(cx, |e, cx| e.save_now(cx));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), "first saved\n\nmiddle\n\nlast\n");
+    focus_unit(&editor, 2, cx);
+    cx.simulate_input(" local");
+    std::fs::write(dir.path().join("a.md"), "first remote\n\nmiddle\n\nlast\n").unwrap();
+    editor.update(cx, |e, cx| e.check_external(cx));
+    cx.run_until_parked();
+    assert_eq!(text(&editor, cx), "first remote\n\nmiddle\n\nlast local\n");
+    assert!(conflict_copies(dir.path()).is_empty());
+}
+
 #[gpui_kit::test]
 fn external_change_while_dirty_writes_conflict_copy(cx: &mut TestAppContext) {
     let (dir, _workspace, _path, editor) = open(cx, "base\n");
@@ -4978,6 +5570,30 @@ fn failed_conflict_backup_preserves_both_versions_and_can_retry(cx: &mut TestApp
     let copies = conflict_copies(dir.path());
     assert_eq!(copies.len(), 1);
     assert_eq!(std::fs::read_to_string(dir.path().join(&copies[0])).unwrap(), "theirs from disk\n");
+}
+
+#[gpui_kit::test]
+fn explicit_disk_choice_keeps_the_selected_snapshot_and_backs_up_newer_disk_changes(cx: &mut TestAppContext) {
+    let (dir, _workspace, _path, editor) = open(cx, "first\n\nlast\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let chosen = "first\n\nlast copy\n";
+    let newer = "first remote\n\nlast\n";
+    std::fs::write(dir.path().join("a.conflict-choice.md"), chosen).unwrap();
+    std::fs::write(dir.path().join("a.md"), newer).unwrap();
+    editor.update(cx, |e, cx| {
+        e.banner =
+            Some(super::Banner::Conflict { copy: WorkspacePath::new("a.conflict-choice.md").unwrap() });
+        e.take_disk_version(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(text(&editor, cx), chosen, "显式选择的是整篇版本，而不是新的合并基线");
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), chosen);
+    assert!(
+        conflict_copies(dir.path())
+            .iter()
+            .any(|copy| std::fs::read_to_string(dir.path().join(copy)).unwrap() == newer)
+    );
 }
 
 #[gpui_kit::test]
@@ -5361,24 +5977,13 @@ fn first_input_in_a_selected_empty_quote_keeps_its_container(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 fn dragging_text_across_containers_deletes_only_the_selected_children(cx: &mut TestAppContext) {
-    use gpui_kit::{Modifiers, MouseButton, point, px};
     let source = ":::highlight\nfirst ^first\n:::\n\n> second ^second\n\nafter\n";
     let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
-    let ids = cx.update(|_, cx| editor.read(cx).units.iter().map(|u| u.id).collect::<Vec<_>>());
-    let body = |cx: &mut VisualTestContext, index: usize| {
-        let selector = Box::leak(format!("unit-{}", ids[index].0).into_boxed_str());
-        let row = cx.debug_bounds(selector).unwrap();
-        row.origin + point(px(10.), px(10.))
-    };
-    let from = body(cx, 0);
-    let to = body(cx, 1);
-    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
-    settle(cx);
-    assert_eq!(selected(&editor, cx), Some(0..2));
+    drag_characters(&editor, (0, 0), (1, "second".len()), cx);
+    assert_eq!(selected(&editor, cx), None);
+    cx.update(|_, cx| assert!(editor.read(cx).text_selection.is_some()));
     cx.simulate_keystrokes("backspace");
     assert_eq!(text(&editor, cx), ":::highlight\n:::\n\n> \n\nafter\n");
     cx.simulate_keystrokes("cmd-z");
@@ -5743,9 +6348,8 @@ fn container_handles_stay_in_the_editor_gutter_and_target_the_container(cx: &mut
     }
 }
 
-/// 编辑态里 ⇧↑ / ⇧↓ 在首 / 末行升级为块选区；不在边上时仍是控件内的字符选区。
 #[gpui_kit::test]
-fn shift_arrows_upgrade_to_block_selection_at_block_edges(cx: &mut TestAppContext) {
+fn shift_arrows_preserve_character_endpoints_at_block_edges(cx: &mut TestAppContext) {
     let (_dir, _workspace, _path, editor) = open(cx, "first\n\nline a\nline b\n\nthird\n");
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
 
@@ -5762,19 +6366,28 @@ fn shift_arrows_upgrade_to_block_selection_at_block_edges(cx: &mut TestAppContex
             "character selection inside the block"
         );
     });
-    // 再一次已在首行：升级为块选区（当前块 + 上一块）
     cx.simulate_keystrokes("shift-up");
-    assert_eq!(selected(&editor, cx), Some(0..2));
-    cx.update(|_, cx| assert!(editor.read(cx).focused.is_none()));
+    assert_eq!(selected(&editor, cx), None);
+    cx.update(|_, cx| {
+        let e = editor.read(cx);
+        let selection = e.text_selection.unwrap().range();
+        assert_eq!(selection.end, e.units[1].range.end);
+        assert!(selection.start <= e.units[0].range.end);
+    });
 
-    // 末行 ⇧↓：当前块 + 下一块
     focus_unit(&editor, 1, cx);
     cx.simulate_keystrokes("shift-down");
-    assert_eq!(selected(&editor, cx), Some(1..3));
-    // 最后一块末行 ⇧↓：只选中自己
+    assert_eq!(selected(&editor, cx), None);
+    cx.update(|_, cx| {
+        let e = editor.read(cx);
+        let selection = e.text_selection.unwrap().range();
+        assert_eq!(selection.start, e.units[1].range.end);
+        assert!(selection.end >= e.units[2].range.start);
+    });
     focus_unit(&editor, 2, cx);
     cx.simulate_keystrokes("shift-down");
-    assert_eq!(selected(&editor, cx), Some(2..3));
+    assert_eq!(selected(&editor, cx), None);
+    cx.update(|_, cx| assert!(editor.read(cx).text_selection.is_none()));
     assert_eq!(text(&editor, cx), "first\n\nline a\nline b\n\nthird\n");
 }
 
@@ -6544,4 +7157,394 @@ fn large_wiki_query_cancels_old_work_and_defers_enter(cx: &mut TestAppContext) {
     // Current unsaved metadata replaces the supplied title, so no result is a
     // deliberate unresolved link; Enter must wait for this query, never Target 0.
     assert_eq!(text(&editor, cx), "body [[Target Z]]\n");
+}
+
+/// 专注模式那条 2 px 指示用的标记：冲突、磁盘上被删或保存失败时都要看得见，干净时不打扰。
+#[gpui_kit::test]
+fn attention_flag_reports_conflict_deletion_and_failed_save(cx: &mut TestAppContext) {
+    let (dir, workspace, _path, editor) = open(cx, "base\n");
+    let copy = WorkspacePath::new("a.conflict-backup.md").unwrap();
+    workspace.create_bytes(&copy, b"disk version\n").unwrap();
+    cx.update(|cx| {
+        assert!(!editor.read(cx).needs_attention(), "干净时不需要提示");
+        editor.update(cx, |e, cx| e.set_banner(Some(super::Banner::Conflict { copy: copy.clone() }), cx));
+        assert!(editor.read(cx).needs_attention(), "冲突要提示");
+        editor.update(cx, |e, cx| e.set_banner(Some(super::Banner::Deleted), cx));
+        assert!(editor.read(cx).needs_attention(), "磁盘上被删要提示");
+        editor.update(cx, |e, cx| e.set_banner(None, cx));
+        assert!(!editor.read(cx).needs_attention());
+    });
+
+    // 保存失败：把笔记换成同名目录（读不了也写不了），再要求落盘
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    cx.simulate_input("!");
+    let file = dir.path().join("a.md");
+    std::fs::rename(&file, dir.path().join("original.md")).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    editor.update(cx, |e, cx| e.save_now(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let e = editor.read(cx);
+        assert!(matches!(e.save_state(), super::SaveState::Failed(_)));
+        assert!(e.needs_attention(), "保存失败要提示");
+    });
+}
+
+// ---- 文档内查找（`ui_design.md` 5.8）----
+
+/// 匹配基于源码文本（`[[` 也搜得到），忽略大小写，跨块计数。
+#[gpui_kit::test]
+fn find_matches_source_text_across_blocks_ignoring_case(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) = open(cx, "alpha [[beta]]\n\nbeta again\n\nBETA last\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.open_find(false, window, cx);
+            e.set_find_query("beta", window, cx);
+        })
+    });
+    cx.update(|_, cx| assert_eq!(editor.read(cx).find_count(), 3, "源码里的 [[beta]]、beta、BETA 都算"));
+
+    cx.update(|window, cx| editor.update(cx, |e, cx| e.set_find_query("[[", window, cx)));
+    cx.update(|_, cx| assert_eq!(editor.read(cx).find_count(), 1, "匹配基于源码文本"));
+
+    cx.update(|window, cx| editor.update(cx, |e, cx| e.set_find_query("zzz", window, cx)));
+    cx.update(|_, cx| assert_eq!(editor.read(cx).find_count(), 0));
+}
+
+/// ⏎ / ⇧⏎ 在匹配之间跳转并定位到所在块，到头绕回。
+#[gpui_kit::test]
+fn find_next_and_previous_walk_matches_and_reveal_their_blocks(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) = open(cx, "alpha [[beta]]\n\nbeta again\n\nBETA last\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.open_find(false, window, cx);
+            e.set_find_query("beta", window, cx);
+        })
+    });
+    let ordinal = |cx: &mut VisualTestContext| cx.update(|_, cx| editor.read(cx).position_ordinal());
+
+    cx.update(|_, cx| editor.update(cx, |e, cx| e.find_next(cx)));
+    assert_eq!(ordinal(cx), Some(0));
+    cx.update(|_, cx| editor.update(cx, |e, cx| e.find_next(cx)));
+    assert_eq!(ordinal(cx), Some(1));
+    cx.update(|_, cx| editor.update(cx, |e, cx| e.find_next(cx)));
+    assert_eq!(ordinal(cx), Some(2));
+    cx.update(|_, cx| editor.update(cx, |e, cx| e.find_next(cx)));
+    assert_eq!(ordinal(cx), Some(0), "到头绕回第一条");
+    cx.update(|_, cx| editor.update(cx, |e, cx| e.find_prev(cx)));
+    assert_eq!(ordinal(cx), Some(2), "往回也绕");
+}
+
+/// 替换当前一条与全部替换都是可撤销的文档编辑。
+#[gpui_kit::test]
+fn replace_current_and_replace_all_edit_the_document_and_can_be_undone(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) = open(cx, "one two one\n\ntwo\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.open_find(true, window, cx);
+            e.set_find_query("one", window, cx);
+            e.set_replace_text("1", window, cx);
+            e.find_next(cx);
+        })
+    });
+    cx.update(|_, cx| editor.update(cx, |e, cx| e.replace_current(cx)));
+    assert_eq!(text(&editor, cx), "1 two one\n\ntwo\n");
+
+    cx.update(|_, cx| editor.update(cx, |e, cx| e.replace_all(cx)));
+    assert_eq!(text(&editor, cx), "1 two 1\n\ntwo\n");
+
+    for _ in 0..2 {
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.on_undo(&crate::actions::DocUndo, window, cx)));
+    }
+    assert_eq!(text(&editor, cx), "one two one\n\ntwo\n");
+}
+
+// ---- 标题跳转（`ui_design.md` 9 / 14）----
+
+/// ⌘⇧O：空查询按文档顺序列出全部标题；输入后按子序列模糊匹配；⏎ 定位到选中的标题。
+#[gpui_kit::test]
+fn heading_jump_lists_headings_filters_fuzzily_and_reveals_the_selected_one(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) =
+        open(cx, "# Alpha\n\ntext\n\n## Beta gamma\n\ntext\n\n### Delta\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    cx.update(|window, cx| editor.update(cx, |e, cx| e.open_heading_jump(window, cx)));
+    cx.update(|_, cx| {
+        assert_eq!(
+            editor.read(cx).heading_jump_rows(),
+            vec!["Alpha".to_owned(), "Beta gamma".to_owned(), "Delta".to_owned()],
+            "空查询按文档顺序列出全部标题"
+        );
+    });
+
+    cx.update(|window, cx| editor.update(cx, |e, cx| e.set_heading_jump_query("bg", window, cx)));
+    cx.update(|_, cx| {
+        assert_eq!(editor.read(cx).heading_jump_rows(), vec!["Beta gamma".to_owned()], "子序列模糊匹配");
+    });
+
+    cx.update(|window, cx| editor.update(cx, |e, cx| e.confirm_heading_jump(window, cx)));
+    cx.update(|_, cx| {
+        assert_eq!(editor.read(cx).position_ordinal(), Some(2), "定位到选中的标题所在块");
+        assert!(!editor.read(cx).heading_jump_open(), "确认后收起");
+    });
+}
+
+/// 没有匹配的标题时 ⏎ 什么都不动，菜单留着。
+#[gpui_kit::test]
+fn heading_jump_without_a_match_confirms_nothing(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) = open(cx, "# Alpha\n\ntext\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.open_heading_jump(window, cx);
+            e.set_heading_jump_query("zzz", window, cx);
+            e.confirm_heading_jump(window, cx);
+        })
+    });
+    cx.update(|_, cx| {
+        assert!(editor.read(cx).heading_jump_rows().is_empty());
+        assert!(editor.read(cx).heading_jump_open(), "没有匹配时菜单留着");
+        assert_eq!(editor.read(cx).position_ordinal(), None, "什么都不定位");
+    });
+}
+
+/// 没在编辑的一段里点正文标签：发出 `TagClicked`，工作区据此按标签搜索；正在编辑时只是放光标。
+#[gpui_kit::test]
+fn clicking_an_inline_tag_emits_tag_clicked_only_while_browsing(cx: &mut TestAppContext) {
+    use super::EditorEvent;
+    use super::presenter::Key;
+    let (_dir, _workspace, _path, editor) = open(cx, "第一段 #rust/cli 与 #Rust\n\n第二段\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let clicked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let sink = clicked.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&editor, move |_, event: &EditorEvent, _| {
+            if let EditorEvent::TagClicked { tag } = event {
+                sink.borrow_mut().push(tag.clone());
+            }
+        })
+        .detach();
+    });
+    let (tags, point) = cx.update(|_, cx| {
+        let e = editor.read(cx);
+        let id = e.units[0].id;
+        let p = e.presenters.get(&Key::unit(id)).expect("段落用文字控件画");
+        let tags: Vec<String> = p.tags.iter().map(|(_, tag)| tag.clone()).collect();
+        let range = p.tags[0].0.clone();
+        (tags, p.textarea.read(cx).range_to_bounds(&range).expect("标签有矩形").center())
+    });
+    assert_eq!(tags, ["rust/cli", "rust"], "正文标签按索引同一套规则认出并归一");
+    cx.simulate_click(point, gpui_kit::Modifiers::default());
+    assert_eq!(*clicked.borrow(), ["rust/cli"], "浏览时点标签发出事件");
+    assert!(cx.update(|_, cx| editor.read(cx).focused.is_none()), "点标签不进编辑");
+    focus_unit(&editor, 0, cx);
+    settle(cx);
+    clicked.borrow_mut().clear();
+    cx.simulate_click(point, gpui_kit::Modifiers::default());
+    assert!(clicked.borrow().is_empty(), "正在编辑时点标签只是放光标");
+    assert!(cx.update(|_, cx| editor.read(cx).focused.is_some()));
+}
+
+/// 属性条：chips 列出 front matter 的键值；点 chip 改值只动那一处；标签 chips 点击发出 `TagClicked`。
+#[gpui_kit::test]
+fn property_bar_edits_a_value_in_place_and_tag_chips_emit_tag_clicked(cx: &mut TestAppContext) {
+    use super::EditorEvent;
+    let source = "---\ntitle: 旧标题  # 备注\ntags: [rust, cli]\ncreated: 2026-09-14\n---\n\n正文\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    for selector in ["property-chip:title", "property-chip:created", "property-tag:rust", "property-tag:cli"]
+    {
+        assert!(
+            cx.debug_bounds(Box::leak(selector.to_owned().into_boxed_str())).is_some(),
+            "{selector} 在属性条里"
+        );
+    }
+    let clicked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let sink = clicked.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&editor, move |_, event: &EditorEvent, _| {
+            if let EditorEvent::TagClicked { tag } = event {
+                sink.borrow_mut().push(tag.clone());
+            }
+        })
+        .detach();
+    });
+    let tag = cx.debug_bounds("property-tag:rust").unwrap();
+    cx.simulate_click(tag.center(), gpui_kit::Modifiers::default());
+    assert_eq!(*clicked.borrow(), ["rust"], "属性条里的标签 chips 点了就搜");
+    assert_eq!(text(&editor, cx), source, "点标签不改文档");
+
+    let chip = cx.debug_bounds("property-chip:title").unwrap();
+    cx.simulate_click(chip.center(), gpui_kit::Modifiers::default());
+    settle(cx);
+    assert!(cx.debug_bounds("property-value-input").is_some(), "点 chip 展开值输入框");
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("新标题");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(
+        text(&editor, cx),
+        "---\ntitle: 新标题  # 备注\ntags: [rust, cli]\ncreated: 2026-09-14\n---\n\n正文\n",
+        "只改目标键的值，其余原样"
+    );
+    assert!(cx.debug_bounds("property-value-input").is_none(), "提交后收起输入框");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text(&editor, cx), source, "改属性是一个撤销组");
+}
+
+/// 属性条：新增一条属性、删掉一条属性；列表 / 映射形状只读，点不出输入框。
+#[gpui_kit::test]
+fn property_bar_adds_and_removes_properties_and_keeps_complex_shapes_read_only(cx: &mut TestAppContext) {
+    let source = "---\ntitle: 旧\naliases: [a, b]\nweird:\n  nested: 1\n---\n\n正文\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    for key in ["aliases", "weird"] {
+        let chip = cx.debug_bounds(Box::leak(format!("property-chip:{key}").into_boxed_str())).unwrap();
+        cx.simulate_click(chip.center(), gpui_kit::Modifiers::default());
+        settle(cx);
+        assert!(cx.debug_bounds("property-value-input").is_none(), "{key} 是列表 / 映射，只读");
+    }
+    let add = cx.debug_bounds("property-add").unwrap();
+    cx.simulate_click(add.center(), gpui_kit::Modifiers::default());
+    settle(cx);
+    cx.simulate_input("status");
+    let value = cx.debug_bounds("property-value-input").unwrap();
+    cx.simulate_click(value.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("草稿");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(
+        text(&editor, cx),
+        "---\ntitle: 旧\naliases: [a, b]\nweird:\n  nested: 1\nstatus: 草稿\n---\n\n正文\n",
+        "新属性追加在 front matter 末尾"
+    );
+    let chip = cx.debug_bounds("property-chip:status").unwrap();
+    cx.simulate_click(chip.center(), gpui_kit::Modifiers::default());
+    settle(cx);
+    let remove = cx.debug_bounds("property-remove").unwrap();
+    cx.simulate_click(remove.center(), gpui_kit::Modifiers::default());
+    settle(cx);
+    assert_eq!(text(&editor, cx), source, "删掉整条记录");
+}
+
+/// 没有 front matter 时不显示属性条。
+#[gpui_kit::test]
+fn property_bar_is_hidden_without_front_matter(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    assert!(cx.debug_bounds("property-bar").is_none());
+    assert!(cx.update(|_, cx| editor.read(cx).property_edit.is_none()));
+}
+
+/// 未链接提及定位：与反链同一套校验——来源版本没变、命中区间整个落在某个编辑单位里才定位。
+#[gpui_kit::test]
+fn standalone_url_card_opens_the_browser_without_changing_the_note(cx: &mut TestAppContext) {
+    let source =
+        "https://example.com/notes#start\n\n正文 https://example.com/in-text\n\n`https://example.com/code`\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let card = cx.debug_bounds("link-card:https://example.com/notes#start").expect("独占段落 URL 应显示卡片");
+    assert!(cx.debug_bounds("link-card:https://example.com/in-text").is_none());
+    assert!(cx.debug_bounds("link-card:https://example.com/code").is_none());
+    cx.simulate_click(card.center(), Default::default());
+    settle(cx);
+    assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/notes#start"));
+    assert_eq!(text(&editor, cx), source);
+    assert!(cx.update(|_, cx| editor.read(cx).focused.is_none()), "打开链接不进编辑态");
+    focus_unit(&editor, 0, cx);
+    settle(cx);
+    assert!(cx.debug_bounds("link-card:https://example.com/notes#start").is_none(), "编辑态仍显示原始 URL");
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn plain_text_paste_shortcut_preserves_literal_html_and_undoes(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("<b>原文</b>".into())));
+    cx.simulate_keystrokes("cmd-shift-v");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "正文<b>原文</b>\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "正文\n");
+}
+
+#[gpui_kit::test]
+fn html_paste_does_not_change_the_document_when_find_input_has_focus(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    editor.update_in(cx, |e, window, cx| e.on_open_find(&crate::actions::OpenFind, window, cx));
+    settle(cx);
+    editor.update_in(cx, |e, window, cx| assert!(!e.paste_html("<b>word</b>", window, cx)));
+    assert_eq!(text(&editor, cx), "正文\n");
+}
+
+#[gpui_kit::test]
+fn html_paste_in_code_leaves_conversion_to_plain_text_paste(cx: &mut TestAppContext) {
+    let source = "```\ncode\n```\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    editor.update_in(cx, |e, window, cx| assert!(!e.paste_html("<b>word</b>", window, cx)));
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn html_paste_replaces_the_selection_as_markdown_and_undoes_once(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) = open(cx, "前文 old 后文\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    select_inline_text(&editor, "old", cx);
+    editor.update_in(cx, |e, window, cx| {
+        assert!(e.paste_html("<strong>新文字</strong>", window, cx));
+    });
+    settle(cx);
+    assert_eq!(text(&editor, cx), "前文 **新文字** 后文\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "前文 old 后文\n");
+}
+
+#[gpui_kit::test]
+fn reveal_mention_locates_the_block_and_refuses_stale_or_foreign_hits(cx: &mut TestAppContext) {
+    let (_dir, _workspace, path, editor) = open(cx, "第一段。\n\n提到 Rust 笔记。\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let hit = cx.update(|_, cx| {
+        let e = editor.read(cx);
+        let start = e.doc.to_string().find("Rust 笔记").unwrap();
+        crate::mentions::Mention {
+            path: path.clone(),
+            title: "a".into(),
+            range: start..start + "Rust 笔记".len(),
+            name: "Rust 笔记".into(),
+            body: String::new(),
+            source: String::new(),
+            source_hash: e.stamp.hash,
+        }
+    });
+    let second = cx.update(|_, cx| editor.read(cx).units[1].id);
+    assert!(cx.update(|_, cx| editor.update(cx, |e, cx| e.reveal_mention(&hit, cx))));
+    cx.update(|_, cx| assert_eq!(editor.read(cx).highlighted_block(), Some(second)));
+
+    let mut stale = hit.clone();
+    stale.source_hash += 1;
+    assert!(!cx.update(|_, cx| editor.update(cx, |e, cx| e.reveal_mention(&stale, cx))));
+    let mut other = hit.clone();
+    other.path = WorkspacePath::new("b.md").unwrap();
+    assert!(!cx.update(|_, cx| editor.update(cx, |e, cx| e.reveal_mention(&other, cx))));
+    let mut spanning = hit.clone();
+    spanning.range = 0..cx.update(|_, cx| editor.read(cx).doc.len());
+    assert!(!cx.update(|_, cx| editor.update(cx, |e, cx| e.reveal_mention(&spanning, cx))));
 }

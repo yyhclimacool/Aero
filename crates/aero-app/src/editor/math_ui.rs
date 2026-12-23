@@ -18,7 +18,7 @@ impl super::Editor {
         if latex.is_empty() {
             return math_source(source, cx);
         }
-        let em = super::BODY_FONT_SIZE;
+        let em = self.appearance.body_font_size;
         let (foreground, muted, danger) = (cx.theme().foreground, cx.theme().muted, cx.theme().danger);
         let scale = self.scale;
         let state = service.update(cx, |service, cx| service.math(&latex, true, em, scale, foreground, cx));

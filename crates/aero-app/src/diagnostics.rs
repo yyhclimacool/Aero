@@ -72,6 +72,7 @@ pub struct Operation(Arc<OperationInner>);
 pub struct Scope {
     previous: Option<Operation>,
     _span: tracing::span::EnteredSpan,
+    _dispatch: Option<tracing::dispatcher::DefaultGuard>,
 }
 impl Drop for Scope {
     fn drop(&mut self) {
@@ -93,7 +94,15 @@ impl Operation {
             }
         });
         let id = NEXT_OPERATION.fetch_add(1, Ordering::Relaxed);
-        let span = tracing::info_span!(target: "aero::diagnostics", "operation", operation_id = id);
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let span = if dispatch.is::<tracing::subscriber::NoSubscriber>() {
+            tracing::Span::none()
+        } else {
+            tracing::dispatcher::with_default(
+                &dispatch,
+                || tracing::info_span!(target: "aero::diagnostics", "operation", operation_id = id),
+            )
+        };
         let operation = Self(Arc::new(OperationInner {
             id,
             parent,
@@ -113,9 +122,12 @@ impl Operation {
     }
 
     pub fn enter(&self) -> Scope {
+        let dispatch =
+            self.0.span.with_subscriber(|(_, dispatch)| tracing::dispatcher::set_default(dispatch));
         Scope {
             previous: CURRENT.with(|current| current.replace(Some(self.clone()))),
             _span: self.0.span.clone().entered(),
+            _dispatch: dispatch,
         }
     }
 
@@ -144,13 +156,17 @@ impl Operation {
                     count = facts.count, queue_us = facts.queue_us);
             };
         }
-        if phase == "finished" && outcome == "failed" {
-            record!(warn);
-        } else if matches!(phase, "accepted" | "finished") {
-            record!(info);
-        } else {
-            record!(debug);
-        }
+        self.0.span.with_subscriber(|(_, dispatch)| {
+            tracing::dispatcher::with_default(dispatch, || {
+                if phase == "finished" && outcome == "failed" {
+                    record!(warn);
+                } else if matches!(phase, "accepted" | "finished") {
+                    record!(info);
+                } else {
+                    record!(debug);
+                }
+            });
+        });
     }
 }
 
@@ -165,10 +181,14 @@ pub fn stage_current(phase: &'static str, facts: Facts) {
 impl Drop for OperationInner {
     fn drop(&mut self) {
         if self.id != 0 && !self.finished.load(Ordering::Relaxed) {
-            tracing::info!(target: "aero::diagnostics", parent: &self.span,
-                event = "operation", operation_id = self.id, parent_id = self.parent,
-                kind = self.kind, phase = "finished", outcome = "cancelled",
-                duration_us = self.started.elapsed().as_micros() as u64, doc_id = self.facts.doc_id);
+            self.span.with_subscriber(|(_, dispatch)| {
+                tracing::dispatcher::with_default(dispatch, || {
+                    tracing::info!(target: "aero::diagnostics", parent: &self.span,
+                        event = "operation", operation_id = self.id, parent_id = self.parent,
+                        kind = self.kind, phase = "finished", outcome = "cancelled",
+                        duration_us = self.started.elapsed().as_micros() as u64, doc_id = self.facts.doc_id);
+                });
+            });
         }
     }
 }
@@ -587,6 +607,17 @@ impl Visit for SafeVisitor<'_> {
 
 struct DiagnosticLayer(Arc<Recorder>);
 impl<S: Subscriber> Layer<S> for DiagnosticLayer {
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if *metadata.level() > tracing::Level::INFO {
+            tracing::subscriber::Interest::sometimes()
+        } else {
+            tracing::subscriber::Interest::always()
+        }
+    }
+
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let metadata = event.metadata();
         if !metadata.target().starts_with("aero") {

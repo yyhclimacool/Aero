@@ -54,8 +54,32 @@ cargo test --locked --offline -p aero-app --bin aero cli::
 cargo test --locked --offline -p aero-core -p aero-index -p aero-app
 ```
 
-## 后续代码覆盖与限制
+## 后续代码覆盖与限制（2026-09-26 历史）
 
 当前源码另含 `export_writes_markdown_html_and_json` 与 `file_commands_work_while_the_index_lock_is_held`，分别覆盖三种导出和索引被占用时的文件操作 / 搜索回退。上面的 512 项仅为 2026-09-22 的结果；最近全工作区记录见 [2026-09-26 性能验收](performance-followup-2026-09-26.md)。
 
 无参数启动仍是窗口，帮助用 `aero --help`；CLI 尚无语义搜索或 MCP 服务。索引副本不能保证与正在写入的 GUI 完全同步。
+
+## GUI 导出与源码打印（2026-12-22）
+
+- 文件菜单与命令面板增加「导出 Markdown…」「导出 HTML…」「导出 JSON…」，使用当前编辑器在打开对话框时的快照，包括未保存内容，不要求先保存。
+- 系统保存对话框默认建议 `<笔记名>-导出.<后缀>`；用户确认后在后台用临时文件原子发布。取消不写文件；明确禁止覆盖当前笔记（包括指向它的现有路径），导出不改变原笔记或编辑器状态。
+- Markdown 保留当前缓冲的文本与尾部换行；HTML 是带 UTF-8 声明的完整页面，标题转义，内容复用 core 渲染，颜色转为浅色样式；JSON 包含路径、标题、Markdown 和块列表。它们不是附件打包器，不复制附件或自动解决导出目录中的相对资源地址。
+- macOS 增加「打印 Markdown 源码…」，用当前快照构建原生文本视图，必须先显示系统打印确认面板；取消不提交作业，未覆盖 `⌘P` 快速打开或 `⌘⇧E` 文件定位。当前是源码打印，尚不是编辑器富文本 / 图片 / 表格的同版式打印，也没有单独的 GUI PDF 导出格式。
+- 打印视图解除初始 frame 的最小尺寸限制；162 字节短文的高度从 720 降为 104，原生预览由 2 页（后一页空白）变为 1 页。该项以本机尺寸诊断与原生面板复测验证，不计为新增无头测试。
+
+自动化：`gui_export_uses_the_unsaved_snapshot_and_cancellation_writes_nothing` 验证三种导出都含未保存编辑、取消不写、原笔记不变、不能覆盖原笔记；`print_command_is_available_for_an_open_note` 验证打印命令范围，不模拟或提交真实打印作业。
+
+```sh
+cargo test -p aero-app -- gui_export
+cargo test -p aero-app -- print_command_is_available
+```
+
+真实窗口已核对导出 / 打印命令、保存对话框的建议名字、打印确认面板和短文分页。保存路径选择与落盘、取消和覆盖保护由无头回归验证；本机没有点击系统面板的「保存」或「打印」，打印任务实际提交、长文分页、其他平台与完整打印排版仍未验收。测试结束停止隔离应用，不影响用户笔记或打印队列。
+
+- [导出命令](file:///tmp/aero-ui/shots/view/export-command~48.png)
+- [原生保存面板](file:///tmp/aero-ui/shots/export-panel-native-1.png)
+- [打印命令](file:///tmp/aero-ui/shots/view/print-command~50.png)
+- [修正后的单页打印预览](file:///tmp/aero-ui/shots/print-panel-native-fixed.png)
+
+导出 / 打印入口接入阶段完整门禁 1170 项通过、4 项忽略；后续 O1 元数据缓存接入后全量为 1176 项通过，四个正式 crate 的 Clippy 和 core 文档检查通过。过程中一次诊断详细阶段记录断言失败，单项、8 线程诊断组、32 线程全应用及完整门禁复跑均通过，未改诊断生产逻辑；保留失败记录信息，不能称为已定位并修复该偶发问题。

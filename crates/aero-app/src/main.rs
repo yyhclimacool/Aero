@@ -8,6 +8,7 @@
 //! - [`actions`]：快捷键总表（第 14 节）中 M1a 的部分
 
 mod actions;
+mod appearance;
 mod backlinks;
 mod branding;
 mod catalog;
@@ -17,8 +18,10 @@ mod demo_workspace;
 mod diagnostics;
 mod editor;
 mod file_tree;
+mod local_graph;
 mod matching;
 mod mcp;
+mod mentions;
 mod paths;
 mod quick_open;
 mod render;
@@ -38,7 +41,7 @@ mod workspace;
 
 use std::path::PathBuf;
 
-use gpui_kit::component::{Root, Theme, TitleBar};
+use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::*;
 
 use crate::workspace::WorkspaceView;
@@ -52,8 +55,7 @@ fn ui_parked() -> bool {
 }
 
 fn sync_window_theme(window: &mut Window, cx: &mut App) {
-    Theme::sync_system_appearance(Some(window), cx);
-    colors::apply_text_selection(cx);
+    appearance::apply_theme(appearance::appearance(cx).theme, Some(window), cx);
 }
 
 fn main() {

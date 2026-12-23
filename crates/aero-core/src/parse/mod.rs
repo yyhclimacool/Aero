@@ -73,6 +73,7 @@ pub struct ParseReport {
 pub struct ParseOutput {
     pub blocks: Vec<ParsedBlock>,
     pub report: ParseReport,
+    pub embeds: Vec<crate::links::EmbedSpan>,
 }
 
 /// comrak 选项：与 ADR 0002 一致。`alerts` 关闭——callout 由 [`markers::callout_header`]
@@ -107,27 +108,23 @@ pub fn parse(text: &str) -> ParseOutput {
     let mut cx = Cx { text, line_starts: line_starts(text), report: ParseReport::default() };
     let mut roots = cx.convert_children(root, 0..text.len());
     cx.fill_gaps(&mut roots);
-    ParseOutput { blocks: roots, report: cx.report }
+    ParseOutput { blocks: roots, report: cx.report, embeds: crate::links::scan_embeds_tree(root, text) }
 }
 
 /// 一次 comrak 解析同时得到：可能含 `#tag` 的文本片段（标题、图片 alt、链接 URL、wikilink 目标、
 /// 代码、`{...}` 属性都排除）与全部 wikilink 区间。索引每篇笔记时两者都要，合在一起省一次解析。
 pub(crate) fn inline_scan(text: &str) -> (Vec<&str>, Vec<crate::links::LinkSpan>) {
+    let (ranges, links) = inline_scan_ranges(text);
+    (ranges.iter().filter_map(|range| text.get(range.clone())).collect(), links)
+}
+
+/// [`inline_scan`] 的区间版本：可能含 `#tag` 的正文片段在 `text` 里的字节区间。
+pub(crate) fn inline_scan_ranges(text: &str) -> (Vec<Range<usize>>, Vec<crate::links::LinkSpan>) {
     let arena = Arena::new();
     let root = parse_document(&arena, text, &comrak_options());
     let links = crate::links::scan_tree(root, text);
     let cx = Cx { text, line_starts: line_starts(text), report: ParseReport::default() };
-    // 属性值中的 Markdown 会把一段属性拆成多个 Text 节点，须按原文区间排除。
-    let attributes: Vec<Range<usize>> = text
-        .match_indices('{')
-        .filter_map(|(start, _)| {
-            if text[..start].chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 {
-                return None;
-            }
-            let end = start + text[start..].find('}')? + 1;
-            Attrs::parse_inner(&text[start + 1..end - 1]).map(|_| start..end)
-        })
-        .collect();
+    let attributes = attribute_ranges(text);
     let mut sources = Vec::new();
     for node in root.descendants().filter(|node| matches!(node.data().value, NodeValue::Text(_))) {
         if node.ancestors().any(|parent| match &parent.data().value {
@@ -142,22 +139,59 @@ pub(crate) fn inline_scan(text: &str) -> (Vec<&str>, Vec<crate::links::LinkSpan>
             continue;
         }
         let Some(range) = cx.sourcepos_range(node.data().sourcepos) else { continue };
-        let mut start = range.start;
-        for attr in attributes.iter().filter(|attr| attr.end > range.start && attr.start < range.end) {
-            if start < attr.start
-                && let Some(source) = text.get(start..attr.start)
-            {
-                sources.push(source);
-            }
-            start = start.max(attr.end).min(range.end);
-        }
-        if start < range.end
-            && let Some(source) = text.get(start..range.end)
-        {
-            sources.push(source);
-        }
+        push_visible(&attributes, range, &mut sources);
     }
     (sources, links)
+}
+
+/// 正文里看得见的文字区间：front matter、代码、图片 alt、任何链接（wikilink、Markdown 链接的
+/// 标签与地址、自动链接）与 `{...}` 属性都排除；标题算正文。未链接提及按这些区间找名字。
+pub(crate) fn plain_text_ranges(text: &str) -> Vec<Range<usize>> {
+    let arena = Arena::new();
+    let root = parse_document(&arena, text, &comrak_options());
+    let cx = Cx { text, line_starts: line_starts(text), report: ParseReport::default() };
+    let attributes = attribute_ranges(text);
+    let mut sources = Vec::new();
+    for node in root.descendants().filter(|node| matches!(node.data().value, NodeValue::Text(_))) {
+        if node.ancestors().any(|parent| {
+            matches!(
+                parent.data().value,
+                NodeValue::Link(_) | NodeValue::Image(_) | NodeValue::WikiLink(_) | NodeValue::Code(_)
+            )
+        }) {
+            continue;
+        }
+        let Some(range) = cx.sourcepos_range(node.data().sourcepos) else { continue };
+        push_visible(&attributes, range, &mut sources);
+    }
+    sources
+}
+
+/// `{...}` 属性在 `text` 里的字节区间；转义过的 `\{` 不算。
+fn attribute_ranges(text: &str) -> Vec<Range<usize>> {
+    text.match_indices('{')
+        .filter_map(|(start, _)| {
+            if text[..start].chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 {
+                return None;
+            }
+            let end = start + text[start..].find('}')? + 1;
+            Attrs::parse_inner(&text[start + 1..end - 1]).map(|_| start..end)
+        })
+        .collect()
+}
+
+/// 属性值中的 Markdown 会把一段属性拆成多个 Text 节点，须按原文区间切开。
+fn push_visible(attributes: &[Range<usize>], range: Range<usize>, out: &mut Vec<Range<usize>>) {
+    let mut start = range.start;
+    for attr in attributes.iter().filter(|attr| attr.end > range.start && attr.start < range.end) {
+        if start < attr.start {
+            out.push(start..attr.start);
+        }
+        start = start.max(attr.end).min(range.end);
+    }
+    if start < range.end {
+        out.push(start..range.end);
+    }
 }
 
 fn line_starts(text: &str) -> Vec<usize> {
@@ -295,10 +329,24 @@ impl<'t> Cx<'t> {
 
     fn convert_node<'a>(&mut self, node: &'a AstNode<'a>, parent: &Range<usize>) -> Option<ParsedBlock> {
         let ast = node.data();
-        let Some(raw_range) = self.sourcepos_range(ast.sourcepos) else {
+        let Some(mut raw_range) = self.sourcepos_range(ast.sourcepos) else {
             self.report.dropped += 1;
             return None;
         };
+        let ends_with_table = matches!(ast.value, NodeValue::Table(_))
+            || (matches!(ast.value, NodeValue::Item(_) | NodeValue::TaskItem(_))
+                && node.descendants().any(|child| {
+                    let child = child.data();
+                    matches!(child.value, NodeValue::Table(_))
+                        && child.sourcepos.end.line == ast.sourcepos.end.line
+                }));
+        if ends_with_table {
+            // comrak 的表格及其列表项终点未计入外层前缀。
+            let line = self.line_starts[(ast.sourcepos.end.line - 1).min(self.line_starts.len() - 1)];
+            let end = self.text[line..].find('\n').map_or(self.text.len(), |offset| line + offset);
+            raw_range.end =
+                if self.text.as_bytes().get(end.saturating_sub(1)) == Some(&b'\r') { end - 1 } else { end };
+        }
         let range = self.sanitize(raw_range, parent, &ast.value);
         let attrs = ast
             .attrs
@@ -518,6 +566,42 @@ mod tests {
     }
 
     #[test]
+    fn nested_table_range_includes_the_complete_last_row() {
+        let text = "> | A | B |\n> | --- | ---: |\n> | 一 | 二 |\n\nlast\n";
+        let out = parse(text);
+        let quote = &out.blocks[0];
+        let table = &quote.children[0];
+        assert_eq!(quote.kind, BlockKind::BlockQuote);
+        assert_eq!(table.kind, BlockKind::Table);
+        assert_eq!(
+            &text[table.range.clone()],
+            "| A | B |\n> | --- | ---: |\n> | 一 | 二 |",
+            "table {:?}, quote {:?}",
+            table.range,
+            quote.range
+        );
+    }
+
+    #[test]
+    fn list_table_range_includes_the_complete_last_row() {
+        let text = "- | A | B |\n  | --- | ---: |\n  | 一 | 二 |\n\nlast\n";
+        let out = parse(text);
+        let list = &out.blocks[0];
+        let item = &list.children[0];
+        let table = &item.children[0];
+        assert_eq!(table.kind, BlockKind::Table);
+        assert_eq!(
+            &text[table.range.clone()],
+            "| A | B |\n  | --- | ---: |\n  | 一 | 二 |",
+            "table {:?}, item {:?}, list {:?}, report {:?}",
+            table.range,
+            item.range,
+            list.range,
+            out.report
+        );
+    }
+
+    #[test]
     fn basic_blocks() {
         let text = "---\ntitle: x\n---\n\n# H1 {.red}\n\npara\n\n- a\n- [x] b\n\n```rust\nfn f() {}\n```\n\n---\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
         let out = parse(text);
@@ -620,6 +704,56 @@ mod tests {
         assert_eq!(outer.attrs.pairs, [("gap".to_string(), "2".to_string())]);
         assert_eq!(outer.children.len(), 2);
         assert_eq!(outer.children[1].kind, BlockKind::Directive { name: "column".into() });
+    }
+
+    #[test]
+    fn main_parse_embeds_match_the_standalone_scanner_context_rules() {
+        for source in [
+            "![[a**b**|200]]",
+            "![[a[[b]]]]",
+            "![[a[b]c]]",
+            "![[a\\]b]]",
+            "![outer ![[x]]](image.png)",
+            "[outer ![[x]]](note.md)",
+            "---\ntitle: ![[x]]\n---\n\n![[y]]\n",
+            "[ref]: ![[x]]\n",
+            "```\n![[x]]\n```\n\n![[y]]",
+            "$![[x]]$ ![[y]]",
+            "\\![[x]] \\\\![[y]]",
+            "> [!tip]\n> ![[x]]\n",
+            "- item ![[x]]\n  - ![[y|200]]",
+            "https://host/![[x]] ![[y]]",
+            "[^n]: ![[first]]\n\n正文 ![[second]] [^n]\n",
+            "![[outer ![[inner]]]] ![[tail]]",
+            "![[note|[label]]] ![[tail]]",
+            "![[unfinished\n\n![[valid]]",
+            "![[bad\n![[valid]]",
+            "![[bad\nline]]\n![[valid]]",
+            "| a | b |\n| --- | --- |\n| ![[photo.png|200]] | x |",
+        ] {
+            assert_eq!(parse(source).embeds, crate::links::scan_embeds(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn main_parse_includes_embed_spans_with_original_byte_ranges() {
+        let source = "中文 ![[image.png|400]] ![[note#标题]]\n\n| 图 |\n| --- |\n| ![[paper.pdf#page=3\\|600]] |\n\n`![[code]]`\n\n$![[math]]$\n\n\\![[escaped]]\n\n[x](https://host/![[url]])\n";
+        let out = parse(source);
+        let embeds: Vec<_> = out
+            .embeds
+            .iter()
+            .map(|span| (span.target.as_str(), span.fragment.as_deref(), span.parameter.as_deref()))
+            .collect();
+        assert_eq!(
+            embeds,
+            vec![
+                ("image.png", None, Some("400")),
+                ("note", Some("标题"), None),
+                ("paper.pdf", Some("page=3"), Some("600"))
+            ]
+        );
+        assert_eq!(&source[out.embeds[0].range.clone()], "![[image.png|400]]");
+        assert_eq!(&source[out.embeds[2].range.clone()], "![[paper.pdf#page=3\\|600]]");
     }
 
     #[test]

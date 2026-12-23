@@ -2,7 +2,286 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct TextSelection {
+    pub anchor: usize,
+    pub head: usize,
+}
+
+impl TextSelection {
+    pub fn range(self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+}
+
 impl Editor {
+    pub(super) fn text_position_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
+        let id = self.unit_under_pointer(position)?;
+        let unit = &self.units[self.unit_index(id)?];
+        let range = unit.selection_range(&self.doc)?;
+        let presenter = self.presenters.get(&presenter::Key::unit(id))?;
+        if presenter.range != range {
+            return None;
+        }
+        let input = presenter.textarea.read(cx);
+        let bounds = input.input_bounds();
+        let point = point(
+            position.x.clamp(bounds.left(), bounds.right()),
+            position.y.clamp(bounds.top(), bounds.bottom()),
+        );
+        input.offset_for_point(point).map(|offset| presenter.range.start + offset)
+    }
+
+    pub(super) fn clear_text_selection(&mut self, cx: &mut Context<Self>) {
+        if self.text_selection.take().is_none() {
+            return;
+        }
+        for presenter in self.presenters.values() {
+            presenter.textarea.update(cx, |input, cx| {
+                input.set_selection_focus(None, cx);
+                input.set_selected_range(0..0, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sync_text_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.text_selection else { return };
+        let range = selection.range();
+        let focus = self.focus_handle.clone();
+        for presenter in self.presenters.values() {
+            let start = range.start.max(presenter.range.start);
+            let end = range.end.min(presenter.range.end);
+            presenter.textarea.update(cx, |input, cx| {
+                if start < end {
+                    input.set_selected_range_with_direction(
+                        start - presenter.range.start..end - presenter.range.start,
+                        selection.head < selection.anchor,
+                        cx,
+                    );
+                    input.set_selection_focus(Some(focus.clone()), cx);
+                } else {
+                    input.set_selected_range(0..0, cx);
+                    input.set_selection_focus(None, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn extend_text_selection(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (anchor, head) = if let Some(selection) = self.text_selection {
+            (selection.anchor, selection.head)
+        } else {
+            let Some(focused) = &self.focused else { return false };
+            if self
+                .presenter_for(focused.id, &focused.range)
+                .is_none_or(|key| key.part != presenter::Part::Unit)
+            {
+                return false;
+            }
+            let input = focused.textarea.read(cx);
+            let range = input.selected_range();
+            let anchor = if input.is_selection_reversed() { range.end } else { range.start };
+            (focused.range.start + anchor, focused.range.start + input.cursor())
+        };
+        let Some(index) =
+            self.units.iter().position(|unit| unit.range.start <= head && head <= unit.range.end)
+        else {
+            return false;
+        };
+        let Some(range) = self.units[index].selection_range(&self.doc) else { return false };
+        let Some(presenter) = self.presenters.get(&presenter::Key::unit(self.units[index].id)) else {
+            return false;
+        };
+        if presenter.range != range || head < range.start || head > range.end {
+            return false;
+        }
+        let input = presenter.textarea.clone();
+        let bounds = input.read(cx).input_bounds();
+        let local = head - presenter.range.start;
+        let utf16 = input.read(cx).value()[..local].encode_utf16().count();
+        let Some(caret) =
+            input.update(cx, |input, cx| input.bounds_for_range(utf16..utf16, bounds, window, cx))
+        else {
+            return false;
+        };
+        let y = if delta < 0 {
+            caret.top() - caret.size.height / 2.
+        } else {
+            caret.bottom() + caret.size.height / 2.
+        };
+        let target_index = if y >= bounds.top() && y < bounds.bottom() {
+            if self.text_selection.is_none() {
+                cx.propagate();
+                return true;
+            }
+            index
+        } else {
+            let Some(next) = index.checked_add_signed(delta).filter(|index| *index < self.units.len()) else {
+                return true;
+            };
+            next
+        };
+        let Some(range) = self.units[target_index].selection_range(&self.doc) else {
+            return self.text_selection.is_some();
+        };
+        let Some(target) = self.presenters.get(&presenter::Key::unit(self.units[target_index].id)) else {
+            return false;
+        };
+        if target.range != range {
+            return self.text_selection.is_some();
+        }
+        let target_bounds = target.textarea.read(cx).input_bounds();
+        let y = if target_index == index {
+            y
+        } else if delta < 0 {
+            target_bounds.bottom() - caret.size.height / 2.
+        } else {
+            target_bounds.top() + caret.size.height / 2.
+        };
+        let position = point(caret.left().clamp(target_bounds.left(), target_bounds.right()), y);
+        let Some(end) =
+            target.textarea.read(cx).offset_for_point(position).map(|offset| target.range.start + offset)
+        else {
+            return false;
+        };
+        self.select_text_range(anchor, end, window, cx);
+        true
+    }
+
+    pub(super) fn select_text_range(
+        &mut self,
+        anchor: usize,
+        head: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.units.iter().position(|unit| unit.range.start <= anchor && anchor <= unit.range.end);
+        if let Some(index) = owner
+            .filter(|index| self.units[*index].range.start <= head && head <= self.units[*index].range.end)
+        {
+            self.clear_text_selection(cx);
+            let start = self.units[index].range.start;
+            self.focus_unit(index, head - start, window, cx);
+            if let Some(focused) = &self.focused {
+                let start = focused.range.start;
+                focused.textarea.update(cx, |input, cx| {
+                    input.set_selected_range_with_direction(
+                        anchor.min(head) - start..anchor.max(head) - start,
+                        head < anchor,
+                        cx,
+                    )
+                });
+            }
+            return;
+        }
+        self.exit_edit(cx);
+        self.selection = None;
+        self.selected_node = None;
+        self.selected_image = None;
+        self.text_selection = Some(TextSelection { anchor, head });
+        self.sync_text_selection(cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub(super) fn copy_selected_text(&self, cx: &mut Context<Self>) -> bool {
+        let Some(selection) = self.text_selection else { return false };
+        let range = selection.range();
+        let parts: Vec<String> = self
+            .units
+            .iter()
+            .filter_map(|unit| {
+                let body = unit.selection_range(&self.doc)?;
+                let start = range.start.max(body.start);
+                let end = range.end.min(body.end);
+                if start >= end {
+                    return None;
+                }
+                if !unit.is_text() {
+                    let mut selected = self.doc.slice(start..end).to_string();
+                    let source = self.doc.slice(body.clone()).to_string();
+                    let prefix = aero_core::containers::continuation(&self.doc, unit.id);
+                    for hidden in aero_core::containers::prefix_ranges(&source, &prefix).into_iter().rev() {
+                        let from = (body.start + hidden.start).max(start);
+                        let to = (body.start + hidden.end).min(end);
+                        if from < to {
+                            selected.replace_range(from - start..to - start, "");
+                        }
+                    }
+                    return Some(selected);
+                }
+                let source = self.doc.slice(body.clone()).to_string();
+                let (left, _) =
+                    aero_core::inline_format::split_preserving_whitespace(&source, end - body.start);
+                let (_, selected) = aero_core::inline_format::split_preserving_whitespace(
+                    &left,
+                    (start - body.start).min(left.len()),
+                );
+                Some(selected)
+            })
+            .collect();
+        cx.write_to_clipboard(ClipboardItem::new_string(parts.join("\n\n")));
+        true
+    }
+
+    pub(super) fn replace_selected_text(
+        &mut self,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(selection) = self.text_selection else { return false };
+        if self.io.suspended || self.input_composing(window, cx) {
+            return true;
+        }
+        self.ensure_current_parse();
+        let paragraph_break = replacement == "\n"
+            && self
+                .units
+                .iter()
+                .find(|unit| {
+                    unit.range.start <= selection.range().start && selection.range().start <= unit.range.end
+                })
+                .is_some_and(Unit::is_text);
+        let Some(mut plan) = ops::replace_text_range(
+            &self.doc,
+            &self.units,
+            selection.range(),
+            if paragraph_break { "" } else { replacement },
+        ) else {
+            return true;
+        };
+        if paragraph_break {
+            let mut next = self.doc.clone();
+            if next.edit(plan.edit).is_err() {
+                return true;
+            }
+            next.reparse();
+            let units = units::units(&next);
+            let index = units::unit_at(&units, plan.focus_offset);
+            let unit = index.map(|index| &units[index]);
+            let range = unit.map_or(plan.focus_offset..plan.focus_offset, |unit| unit.range.clone());
+            let split = ops::split(&next, unit, &range, plan.focus_offset.saturating_sub(range.start));
+            if next.edit(split.edit).is_err() {
+                return true;
+            }
+            let Some(edit) = text_ops::minimal_edit(0, &self.doc.to_string(), &next.to_string()) else {
+                return true;
+            };
+            plan = Plan { edit, focus_offset: split.focus_offset };
+        }
+        self.clear_text_selection(cx);
+        self.last_edit_at = None;
+        self.structural_edit(plan.edit, plan.focus_offset, window, cx);
+        true
+    }
+
     pub(super) fn selected_edit_unit(&self, cx: &App) -> Option<usize> {
         let editable = |unit: &units::Unit| {
             !matches!(unit.kind, BlockKind::ThematicBreak | BlockKind::MathBlock)
@@ -54,8 +333,27 @@ impl Editor {
         }
         if self.focused.is_none() {
             self.ensure_current_parse();
-            let ix = self.selected_edit_unit(cx)?;
-            self.focus_unit(ix, self.units[ix].range.len(), window, cx);
+            if let Some(selection) = self.text_selection {
+                let range = selection.range();
+                let ix = self
+                    .units
+                    .iter()
+                    .position(|unit| unit.range.start <= range.start && range.start <= unit.range.end)?;
+                let start = self.units[ix].range.start;
+                self.focus_unit(ix, range.start - start, window, cx);
+                if let Some(focused) = &self.focused {
+                    let start = focused.range.start;
+                    let end = focused.range.end;
+                    focused.textarea.update(cx, |input, cx| {
+                        input.set_selected_range(range.start - start..end - start, cx)
+                    });
+                }
+                self.text_selection = Some(selection);
+                self.sync_text_selection(cx);
+            } else {
+                let ix = self.selected_edit_unit(cx)?;
+                self.focus_unit(ix, self.units[ix].range.len(), window, cx);
+            }
         }
         self.focused.as_ref().map(|f| f.textarea.clone())
     }
@@ -66,7 +364,9 @@ impl EntityInputHandler for Editor {
         !self.io.suspended
             && self.block_menu.is_none()
             && self.color_menu.is_none()
-            && (self.focused.is_some() || self.selected_edit_unit(cx).is_some())
+            && (self.focused.is_some()
+                || self.text_selection.is_some()
+                || self.selected_edit_unit(cx).is_some())
     }
 
     fn text_for_range(
@@ -76,6 +376,21 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.focused.is_none()
+            && let Some(selection) = self.text_selection
+        {
+            let text: Vec<u16> = self.doc.slice(selection.range()).to_string().encode_utf16().collect();
+            let mut start = range.start.min(text.len());
+            let mut end = range.end.min(text.len()).max(start);
+            if text.get(start).is_some_and(|value| (0xdc00..0xe000).contains(value)) {
+                start = start.saturating_sub(1);
+            }
+            if text.get(end).is_some_and(|value| (0xdc00..0xe000).contains(value)) {
+                end += 1;
+            }
+            *adjusted = Some(start..end);
+            return String::from_utf16(&text[start..end]).ok();
+        }
         let input = self.focused.as_ref()?.textarea.clone();
         input.update(cx, |ta, cx| ta.text_for_range(range, adjusted, window, cx))
     }
@@ -88,6 +403,10 @@ impl EntityInputHandler for Editor {
     ) -> Option<UTF16Selection> {
         if let Some(input) = self.focused.as_ref().map(|f| f.textarea.clone()) {
             return input.update(cx, |ta, cx| ta.selected_text_range(ignore_disabled_input, window, cx));
+        }
+        if let Some(selection) = self.text_selection {
+            let length = self.doc.slice(selection.range()).to_string().encode_utf16().count();
+            return Some(UTF16Selection { range: 0..length, reversed: selection.head < selection.anchor });
         }
         self.selected_edit_unit(cx).map(|_| UTF16Selection { range: 0..0, reversed: false })
     }
@@ -110,6 +429,15 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.text_selection.is_some()
+            && let Some(input) = self.focused.as_ref().map(|focused| focused.textarea.clone())
+        {
+            input.update(cx, |input, cx| input.replace_text_in_range(range, text, window, cx));
+            return;
+        }
+        if self.replace_selected_text(text, window, cx) {
+            return;
+        }
         let range = self.focused.is_some().then_some(range).flatten();
         if (!text.is_empty() || self.focused.is_some())
             && let Some(input) = self.begin_selected_input(window, cx)
@@ -144,6 +472,15 @@ impl EntityInputHandler for Editor {
         if let Some(input) = self.focused.as_ref().map(|f| f.textarea.clone()) {
             let bounds = input.read(cx).input_bounds();
             return input.update(cx, |ta, cx| ta.bounds_for_range(range, bounds, window, cx));
+        }
+        if let Some(selection) = self.text_selection {
+            let at = selection.range().start;
+            let unit = self.units.iter().find(|unit| unit.range.start <= at && at <= unit.range.end)?;
+            let presenter = self.presenters.get(&presenter::Key::unit(unit.id))?;
+            let input = presenter.textarea.clone();
+            let local = self.doc.slice(presenter.range.start..at).to_string().encode_utf16().count();
+            let bounds = input.read(cx).input_bounds();
+            return input.update(cx, |input, cx| input.bounds_for_range(local..local, bounds, window, cx));
         }
         let id = self.units[self.selected_edit_unit(cx)?].id;
         Some(self.unit_bounds.iter().find(|(block, _)| *block == id).map_or(bounds, |(_, bounds)| *bounds))

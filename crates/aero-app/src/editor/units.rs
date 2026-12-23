@@ -55,6 +55,23 @@ impl Unit {
     pub fn is_text(&self) -> bool {
         matches!(self.kind, BlockKind::Paragraph | BlockKind::Heading { .. })
     }
+
+    pub(super) fn selection_range(&self, doc: &Document) -> Option<Range<usize>> {
+        if self.is_text() {
+            return Some(self.range.clone());
+        }
+        let BlockKind::CodeFence { info } = &self.kind else { return None };
+        if info.split_whitespace().next() == Some("mermaid")
+            && let Some(source) = aero_core::containers::local_source(doc, self.id)
+            && aero_core::rich_content::mermaid_source(&source).is_some()
+        {
+            return None;
+        }
+        let source = doc.slice(self.range.clone()).to_string();
+        let prefix = aero_core::containers::continuation(doc, self.id);
+        let body = super::presenter::fence_body(&source, &prefix)?;
+        Some(self.range.start + body.start..self.range.start + body.end)
+    }
 }
 
 /// 是否把这个块当作一个整体单位（不再深入子块）。

@@ -1,4 +1,4 @@
-//! 文档底部双标签引用列表；链接随文本快照更新，滚动交给外层 Editor。
+//! 文档底部的入链、出链、未链接提及与局部图谱，滚动交给外层 Editor。
 
 use std::time::Duration;
 
@@ -128,8 +128,18 @@ fn markdown_label_end(src: &str, start: usize) -> Option<usize> {
 pub enum ReferenceOpened {
     Backlink(Backlink),
     Outgoing(String),
+    Mention(crate::mentions::Mention),
+    Graph(WorkspacePath),
 }
 impl EventEmitter<ReferenceOpened> for BacklinksView {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReferenceTab {
+    Incoming,
+    Outgoing,
+    Mentions,
+    Graph,
+}
 
 pub struct BacklinksView {
     service: Entity<SearchService>,
@@ -137,7 +147,19 @@ pub struct BacklinksView {
     hits: Vec<Backlink>,
     total: Option<u64>,
     matched: u64,
-    show_outgoing: bool,
+    /// 每页取多少条；测试里调小，正常使用 [`LIMIT`]。
+    page_size: usize,
+    /// 已翻到最后一页（这一页不足 `page_size` 条），再点也取不到更多。
+    exhausted: bool,
+    tab: ReferenceTab,
+    mentions: Option<crate::mentions::MentionPage>,
+    mentions_error: Option<String>,
+    mentions_task: Option<Task<()>>,
+    mentions_generation: u64,
+    graph: Option<crate::local_graph::Graph>,
+    graph_error: Option<String>,
+    graph_task: Option<Task<()>>,
+    graph_generation: u64,
     selected_block: Option<String>,
     only_block: bool,
     editor_subscription: Option<Subscription>,
@@ -163,7 +185,17 @@ impl BacklinksView {
             hits: Vec::new(),
             total: None,
             matched: 0,
-            show_outgoing: false,
+            page_size: LIMIT,
+            exhausted: false,
+            tab: ReferenceTab::Incoming,
+            mentions: None,
+            mentions_error: None,
+            mentions_task: None,
+            mentions_generation: 0,
+            graph: None,
+            graph_error: None,
+            graph_task: None,
+            graph_generation: 0,
             selected_block: None,
             only_block: false,
             editor_subscription: None,
@@ -180,12 +212,25 @@ impl BacklinksView {
         }
     }
 
+    pub(crate) fn presentation(&self) -> ReferenceTab {
+        self.tab
+    }
+
+    pub(crate) fn set_presentation(&mut self, tab: ReferenceTab, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.refresh(cx);
+        }
+    }
+
     pub fn set_note(&mut self, note: Option<WorkspacePath>, cx: &mut Context<Self>) {
         if self.note == note {
             return;
         }
         self.note = note;
-        self.show_outgoing = false;
+        if self.tab != ReferenceTab::Graph {
+            self.tab = ReferenceTab::Incoming;
+        }
         self.selected_block = None;
         self.only_block = false;
         self.editor_subscription = None;
@@ -289,12 +334,27 @@ impl BacklinksView {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.graph_generation += 1;
+        self.graph_task = None;
+        self.graph = None;
+        self.graph_error = None;
+        if self.tab == ReferenceTab::Graph {
+            self.load_graph(cx);
+        }
+        self.mentions_generation += 1;
+        self.mentions_task = None;
+        self.mentions = None;
+        self.mentions_error = None;
+        if self.tab == ReferenceTab::Mentions {
+            self.load_mentions(cx);
+        }
         self.generation += 1;
         self.query = None;
         self.error = None;
         self.hits.clear();
         self.total = None;
         self.matched = 0;
+        self.exhausted = false;
         self.loading = false;
         cx.notify();
         let Some(note) = self.note.clone() else { return };
@@ -304,7 +364,8 @@ impl BacklinksView {
         self.loading = true;
         let generation = self.generation;
         let fragment = self.selected_block.as_ref().filter(|_| self.only_block).map(|id| format!("^{id}"));
-        let task = self.service.read(cx).backlinks(note, fragment, LIMIT, cx);
+        let page_size = self.page_size;
+        let task = self.service.read(cx).backlinks_page(note, fragment, page_size, 0, cx);
         self.query = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -316,6 +377,7 @@ impl BacklinksView {
                     Ok(page) => {
                         this.total = Some(page.total);
                         this.matched = page.matched;
+                        this.exhausted = page.hits.len() < page_size;
                         this.hits = page.hits;
                     }
                     Err(error) => {
@@ -326,6 +388,239 @@ impl BacklinksView {
                 cx.notify();
             });
         }));
+    }
+
+    /// 还有没列出的反链时取下一页，追加到现有列表后面；翻页期间不改筛选条件。
+    pub fn load_more(&mut self, cx: &mut Context<Self>) {
+        if self.loading || self.error.is_some() || self.exhausted || self.hits.len() as u64 >= self.matched {
+            return;
+        }
+        let Some(note) = self.note.clone() else { return };
+        if !matches!(self.service.read(cx).phase(), Phase::Idle) {
+            return;
+        }
+        self.loading = true;
+        cx.notify();
+        let generation = self.generation;
+        let fragment = self.selected_block.as_ref().filter(|_| self.only_block).map(|id| format!("^{id}"));
+        let page_size = self.page_size;
+        let offset = self.hits.len();
+        let task = self.service.read(cx).backlinks_page(note, fragment, page_size, offset, cx);
+        self.query = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.generation {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    Ok(page) => {
+                        this.total = Some(page.total);
+                        this.matched = page.matched;
+                        this.exhausted = page.hits.len() < page_size;
+                        for hit in page.hits {
+                            // 来源在两页之间被改过的话，同一条引用可能落在两页里。
+                            if !this.hits.iter().any(|existing| {
+                                existing.path == hit.path
+                                    && existing.range == hit.range
+                                    && existing.source_hash == hit.source_hash
+                            }) {
+                                this.hits.push(hit);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        this.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn load_graph(&mut self, cx: &mut Context<Self>) {
+        if self.graph_task.is_some() || self.graph.is_some() {
+            return;
+        }
+        let Some(note) = self.note.clone() else { return };
+        self.graph_generation += 1;
+        let generation = self.graph_generation;
+        let task = self.service.read(cx).local_graph(note, cx);
+        self.graph_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.graph_generation != generation {
+                    return;
+                }
+                this.graph_task = None;
+                match result {
+                    Ok(graph) => this.graph = Some(graph),
+                    Err(error) => this.graph_error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn render_graph(&self, graph: &crate::local_graph::Graph, cx: &Context<Self>) -> AnyElement {
+        let positions: Vec<_> = (0..graph.neighbors.len())
+            .map(|ix| {
+                let angle = std::f32::consts::TAU * ix as f32 / graph.neighbors.len() as f32;
+                point(0.5 + 0.36 * angle.cos(), 0.5 + 0.36 * angle.sin())
+            })
+            .collect();
+        let edges = positions.clone();
+        let border = cx.theme().border;
+        let background = cx.theme().background;
+        let center = self.note.as_ref().expect("graph has an active note").clone();
+        div()
+            .id("local-graph")
+            .debug_selector(|| "local-graph".into())
+            .relative()
+            .w_full()
+            .h(px(300.))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let center = bounds.origin + point(bounds.size.width * 0.5, bounds.size.height * 0.5);
+                        let mut builder = PathBuilder::stroke(px(1.));
+                        for position in &edges {
+                            builder.move_to(center);
+                            builder.line_to(
+                                bounds.origin
+                                    + point(bounds.size.width * position.x, bounds.size.height * position.y),
+                            );
+                        }
+                        if let Ok(path) = builder.build() {
+                            window.paint_path(path, border);
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("graph-center:{center}"))
+                    .absolute()
+                    .left(relative(0.5))
+                    .top(relative(0.5))
+                    .ml(px(-46.))
+                    .mt(px(-22.))
+                    .w(px(92.))
+                    .h(px(44.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .bg(cx.theme().accent)
+                    .border_1()
+                    .border_color(border)
+                    .text_sm()
+                    .child(div().truncate().child(graph.title.clone())),
+            )
+            .children(graph.neighbors.iter().zip(positions).enumerate().map(|(ix, (neighbor, position))| {
+                let path = neighbor.path.clone();
+                let selector = format!("graph-node:{path}");
+                let direction = match (neighbor.incoming, neighbor.outgoing) {
+                    (true, true) => "入链 · 出链",
+                    (true, false) => "入链",
+                    _ => "出链",
+                };
+                v_flex()
+                    .id(("graph-node", ix))
+                    .debug_selector(move || selector.clone())
+                    .absolute()
+                    .left(relative(position.x))
+                    .top(relative(position.y))
+                    .ml(px(-46.))
+                    .mt(px(-22.))
+                    .w(px(92.))
+                    .h(px(44.))
+                    .px_2()
+                    .gap_1()
+                    .justify_center()
+                    .rounded_md()
+                    .bg(background)
+                    .border_1()
+                    .border_color(border)
+                    .text_sm()
+                    .cursor_pointer()
+                    .child(div().truncate().text_color(cx.theme().info).child(neighbor.title.clone()))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(direction))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.emit(ReferenceOpened::Graph(path.clone()));
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    fn load_mentions(&mut self, cx: &mut Context<Self>) {
+        if self.mentions_task.is_some() || self.mentions.is_some() {
+            return;
+        }
+        let Some(note) = self.note.clone() else { return };
+        self.mentions_generation += 1;
+        let generation = self.mentions_generation;
+        let task = self.service.read(cx).unlinked_mentions(note, cx);
+        self.mentions_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.mentions_generation != generation {
+                    return;
+                }
+                this.mentions_task = None;
+                match result {
+                    Ok(page) => this.mentions = Some(page),
+                    Err(error) => this.mentions_error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    fn mentions(&self) -> &[crate::mentions::Mention] {
+        self.mentions.as_ref().map_or(&[], |page| page.hits.as_slice())
+    }
+
+    #[cfg(test)]
+    fn mentions_loading(&self) -> bool {
+        self.mentions_task.is_some()
+    }
+
+    fn render_mention(&self, hit: &crate::mentions::Mention, ix: usize, cx: &Context<Self>) -> AnyElement {
+        let hit = hit.clone();
+        let link_color = cx.theme().info;
+        let hover = cx.theme().list_hover;
+        v_flex()
+            .id(("mention", ix))
+            .debug_selector(move || format!("mention-{ix}"))
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .py_2()
+            .text_sm()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(div().text_color(link_color).child(hit.title.clone()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{} · {}", hit.path, hit.name)),
+            )
+            .child(div().truncate().child(hit.body.clone()))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
+                cx.emit(ReferenceOpened::Mention(hit.clone()));
+            }))
+            .into_any_element()
     }
 
     #[cfg(test)]
@@ -420,11 +715,12 @@ impl Render for BacklinksView {
                         "还没有其他笔记链接到这里。".into()
                     }
                 }
-                Phase::Idle if self.matched > self.hits.len() as u64 => format!(
-                    "共 {} 条反向链接，显示 {} 条；其余超出上限或来源已变化。",
-                    self.matched,
-                    self.hits.len()
-                ),
+                Phase::Idle if self.matched > self.hits.len() as u64 && self.exhausted => {
+                    format!("共 {} 条反向链接，显示 {} 条；其余来源已变化。", self.matched, self.hits.len())
+                }
+                Phase::Idle if self.matched > self.hits.len() as u64 => {
+                    format!("共 {} 条反向链接，显示 {} 条。", self.matched, self.hits.len())
+                }
                 Phase::Idle => format!("{} 条反向链接", self.matched),
             }
         };
@@ -435,11 +731,14 @@ impl Render for BacklinksView {
             format!("{}{}", self.outgoing.links.len(), if self.outgoing.truncated { "+" } else { "" })
         };
         let foreground = cx.theme().foreground;
-        let tab = |outgoing: bool, label: String| {
-            let active = self.show_outgoing == outgoing;
-            let id = if outgoing { "references-tab-outgoing" } else { "references-tab-incoming" };
-            let active_id =
-                if outgoing { "references-outgoing-active" } else { "references-incoming-active" };
+        let tab = |tab: ReferenceTab, label: String| {
+            let active = self.tab == tab;
+            let (id, active_id) = match tab {
+                ReferenceTab::Incoming => ("references-tab-incoming", "references-incoming-active"),
+                ReferenceTab::Outgoing => ("references-tab-outgoing", "references-outgoing-active"),
+                ReferenceTab::Mentions => ("references-tab-mentions", "references-mentions-active"),
+                ReferenceTab::Graph => ("references-tab-graph", "references-graph-active"),
+            };
             div()
                 .id(id)
                 .debug_selector(move || id.into())
@@ -463,30 +762,98 @@ impl Render for BacklinksView {
                     )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.show_outgoing != outgoing {
-                        this.show_outgoing = outgoing;
+                    if this.tab != tab {
+                        this.tab = tab;
+                        match tab {
+                            ReferenceTab::Mentions => this.load_mentions(cx),
+                            ReferenceTab::Graph => this.load_graph(cx),
+                            _ => {}
+                        }
                         cx.notify();
                     }
                 }))
         };
-        let rows: Vec<_> = if self.show_outgoing {
-            (0..self.outgoing.links.len()).map(|ix| self.render_outgoing(ix, cx)).collect()
-        } else {
-            (0..self.hits.len()).map(|ix| self.render_hit(ix, cx)).collect()
+        let rows: Vec<_> = match self.tab {
+            ReferenceTab::Graph => {
+                self.graph.as_ref().map_or_else(Vec::new, |graph| vec![self.render_graph(graph, cx)])
+            }
+            ReferenceTab::Outgoing => {
+                (0..self.outgoing.links.len()).map(|ix| self.render_outgoing(ix, cx)).collect()
+            }
+            ReferenceTab::Incoming => (0..self.hits.len()).map(|ix| self.render_hit(ix, cx)).collect(),
+            ReferenceTab::Mentions => self.mentions.as_ref().map_or_else(Vec::new, |page| {
+                page.hits.iter().enumerate().map(|(ix, hit)| self.render_mention(hit, ix, cx)).collect()
+            }),
         };
-        let status = if self.show_outgoing {
-            (self.outgoing_loading
+        let has_more = self.tab == ReferenceTab::Incoming
+            && self.error.is_none()
+            && !self.exhausted
+            && self.matched > self.hits.len() as u64;
+        let more = has_more.then(|| {
+            let remaining = self.matched - self.hits.len() as u64;
+            div()
+                .id("backlinks-load-more")
+                .debug_selector(|| "backlinks-load-more".into())
+                .w_full()
+                .py_2()
+                .text_sm()
+                .text_color(cx.theme().info)
+                .cursor_pointer()
+                .child(format!("加载更多（还有 {remaining} 条）"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.load_more(cx);
+                }))
+                .into_any_element()
+        });
+        let status = match self.tab {
+            ReferenceTab::Graph => Some(if self.note.is_none() {
+                "打开一篇笔记以查看局部图谱。".into()
+            } else if let Some(error) = &self.graph_error {
+                format!("无法读取局部图谱：{error}")
+            } else if let Some(graph) = &self.graph {
+                if graph.neighbors.is_empty() {
+                    "本文还没有一跳关联笔记。".into()
+                } else if graph.truncated {
+                    "仅显示前 8 篇一跳关联笔记，点击节点打开。".into()
+                } else {
+                    format!("{} 篇一跳关联笔记，点击节点打开。", graph.neighbors.len())
+                }
+            } else {
+                "正在读取局部图谱…".into()
+            }),
+            ReferenceTab::Outgoing => (self.outgoing_loading
                 || self.outgoing_key.is_none()
                 || self.outgoing.links.is_empty()
                 || self.outgoing.truncated)
-                .then_some(outgoing_status)
-        } else {
-            (self.loading
+                .then_some(outgoing_status),
+            ReferenceTab::Incoming => (self.loading
                 || self.error.is_some()
                 || self.matched == 0
                 || self.matched > self.hits.len() as u64
                 || !matches!(self.service.read(cx).phase(), Phase::Idle))
-            .then_some(status)
+            .then_some(status),
+            ReferenceTab::Mentions => Some(if self.note.is_none() {
+                "打开一篇笔记以查看未链接提及。".into()
+            } else if let Some(error) = &self.mentions_error {
+                format!("无法读取未链接提及：{error}")
+            } else if let Some(page) = &self.mentions {
+                if page.hits.is_empty() {
+                    "还没有其他笔记提到本文的名字。".into()
+                } else if page.truncated {
+                    format!("仅显示前 {} 条未链接提及。", page.hits.len())
+                } else {
+                    format!("{} 条未链接提及", page.hits.len())
+                }
+            } else {
+                "正在查找未链接提及…".into()
+            }),
+        };
+        let results_id = match self.tab {
+            ReferenceTab::Incoming => "backlink-results",
+            ReferenceTab::Outgoing => "outgoing-links",
+            ReferenceTab::Mentions => "mention-results",
+            ReferenceTab::Graph => "graph-results",
         };
         v_flex()
             .id("document-links")
@@ -501,55 +868,59 @@ impl Render for BacklinksView {
                 h_flex()
                     .w_full()
                     .gap_6()
+                    .flex_wrap()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(tab(false, format!("本文被引用({incoming_count})")))
-                    .child(tab(true, format!("本文引用({outgoing_count})"))),
+                    .child(tab(ReferenceTab::Incoming, format!("本文被引用({incoming_count})")))
+                    .child(tab(ReferenceTab::Outgoing, format!("本文引用({outgoing_count})")))
+                    .child(tab(ReferenceTab::Mentions, "未链接提及".into()))
+                    .child(tab(ReferenceTab::Graph, "局部图谱".into())),
             )
-            .when_some(self.selected_block.clone().filter(|_| !self.show_outgoing), |el, block| {
-                el.child(
-                    gpui_kit::component::h_flex()
-                        .px_3()
-                        .pt_2()
-                        .gap_2()
-                        .text_xs()
-                        .child(
-                            div()
-                                .id("backlinks-all")
-                                .cursor_pointer()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .when(!self.only_block, |el| el.bg(cx.theme().accent))
-                                .child("整篇笔记")
-                                .on_click(cx.listener(|this, _, _, cx| this.filter(false, cx))),
-                        )
-                        .child(
-                            div()
-                                .id("backlinks-block")
-                                .debug_selector(|| "backlinks-block".into())
-                                .cursor_pointer()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .when(self.only_block, |el| el.bg(cx.theme().accent))
-                                .child(format!("此块的引用 · ^{block}"))
-                                .on_click(cx.listener(|this, _, _, cx| this.filter(true, cx))),
-                        ),
-                )
-            })
+            .when_some(
+                self.selected_block.clone().filter(|_| self.tab == ReferenceTab::Incoming),
+                |el, block| {
+                    el.child(
+                        gpui_kit::component::h_flex()
+                            .px_3()
+                            .pt_2()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .id("backlinks-all")
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .when(!self.only_block, |el| el.bg(cx.theme().accent))
+                                    .child("整篇笔记")
+                                    .on_click(cx.listener(|this, _, _, cx| this.filter(false, cx))),
+                            )
+                            .child(
+                                div()
+                                    .id("backlinks-block")
+                                    .debug_selector(|| "backlinks-block".into())
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .when(self.only_block, |el| el.bg(cx.theme().accent))
+                                    .child(format!("此块的引用 · ^{block}"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.filter(true, cx))),
+                            ),
+                    )
+                },
+            )
             .when_some(status, |el, status| el.child(div().py_2().text_xs().text_color(muted).child(status)))
             .child(
                 v_flex()
-                    .id(if self.show_outgoing { "outgoing-links" } else { "backlink-results" })
-                    .debug_selector({
-                        let outgoing = self.show_outgoing;
-                        move || if outgoing { "outgoing-links" } else { "backlink-results" }.into()
-                    })
+                    .id(results_id)
+                    .debug_selector(move || results_id.into())
                     .w_full()
                     .min_w_0()
                     .pt_2()
-                    .children(rows),
+                    .children(rows)
+                    .children(more),
             )
     }
 }
@@ -882,5 +1253,141 @@ mod tests {
         let page = extract_outgoing(&format!("{source}[more](overflow.md)"));
         assert_eq!(page.links.len(), 200);
         assert!(page.truncated);
+    }
+
+    fn wait_idle(cx: &mut TestAppContext, service: &Entity<SearchService>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            cx.run_until_parked();
+            let phase = cx.update(|cx| service.read(cx).phase());
+            if phase == crate::search::Phase::Idle {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "索引一直没就绪：{phase:?}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    /// 未链接提及：打开这一页才扫盘；点一行发出 `ReferenceOpened::Mention`。
+    #[gpui_kit::test]
+    fn mentions_tab_scans_on_open_and_clicking_a_row_emits_the_mention(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, VisualTestContext};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rust.md"), "---\ntitle: Rust 笔记\n---\n\n正文\n").unwrap();
+        std::fs::write(dir.path().join("a.md"), "我喜欢 Rust 笔记。\n").unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
+        let view = cx.new(|cx| BacklinksView::new(service.clone(), cx));
+        view.update(cx, |view, cx| view.set_note(Some(WorkspacePath::new("rust.md").unwrap()), cx));
+        let (_, cx) = cx.add_window_view(|_, _| ReferenceFixture(view.clone()));
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let opened = opened.clone();
+            cx.subscribe(&view, move |_, event: &super::ReferenceOpened, _| {
+                if let super::ReferenceOpened::Mention(hit) = event {
+                    opened.borrow_mut().push((hit.path.to_string(), hit.name.clone()));
+                }
+            })
+            .detach();
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        draw(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.mentions().is_empty(), "没打开这一页时不扫盘");
+            assert!(!view.mentions_loading());
+        });
+        let tab = cx.debug_bounds("references-tab-mentions").expect("未链接提及标签页");
+        cx.simulate_click(tab.center(), Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |view, _| assert_eq!(view.mentions().len(), 1));
+        assert!(cx.debug_bounds("mention-0").is_some());
+        assert!(cx.debug_bounds("backlink-results").is_none());
+        let row = cx.debug_bounds("mention-0").unwrap();
+        cx.simulate_click(row.center(), Modifiers::default());
+        draw(cx);
+        assert_eq!(*opened.borrow(), vec![("a.md".to_owned(), "Rust 笔记".to_owned())]);
+        cx.update(|_, cx| service.read(cx).close_blocking());
+    }
+
+    #[gpui_kit::test]
+    fn mentions_refresh_and_note_switch_discard_previous_results(cx: &mut TestAppContext) {
+        use super::ReferenceTab;
+        let f = fixture(cx);
+        std::fs::write(f._dir.path().join("a.md"), "正文\n").unwrap();
+        std::fs::write(f._dir.path().join("b.md"), "提到 a。\n").unwrap();
+        f.view.update(cx, |view, cx| {
+            view.tab = ReferenceTab::Mentions;
+            view.load_mentions(cx);
+        });
+        cx.run_until_parked();
+        f.view.read_with(cx, |view, _| assert_eq!(view.mentions().len(), 1));
+        std::fs::write(f._dir.path().join("b.md"), "没有提及。\n").unwrap();
+        f.view.update(cx, |view, cx| view.refresh(cx));
+        cx.run_until_parked();
+        f.view.read_with(cx, |view, _| assert!(view.mentions().is_empty()));
+        f.view.update(cx, |view, cx| {
+            view.refresh(cx);
+            view.set_note(Some(WorkspacePath::new("b.md").unwrap()), cx);
+        });
+        cx.run_until_parked();
+        f.view.read_with(cx, |view, _| {
+            assert!(view.mentions.is_none(), "旧任务不能填回旧笔记结果");
+            assert_eq!(view.tab, ReferenceTab::Incoming);
+            assert!(!view.mentions_loading());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn load_more_appends_the_next_page_until_every_backlink_is_listed(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, VisualTestContext};
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("target.md"), "body\n").unwrap();
+        std::fs::write(dir.path().join("source.md"), "[[target]] ".repeat(5)).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
+        wait_idle(cx, &service);
+        let view = cx.new(|cx| BacklinksView::new(service.clone(), cx));
+        view.update(cx, |view, cx| {
+            view.page_size = 2;
+            view.set_note(Some(WorkspacePath::new("target.md").unwrap()), cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| ReferenceFixture(view.clone()));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        draw(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.hits().len(), 2, "第一页按页大小取");
+            assert_eq!(view.matched, 5);
+        });
+        let more = cx.debug_bounds("backlinks-load-more").expect("还有未显示的反链时给出加载更多");
+        cx.simulate_click(more.center(), Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.hits().len(), 4);
+            assert_eq!(view.matched, 5);
+        });
+        let more = cx.debug_bounds("backlinks-load-more").expect("第二页后仍可继续加载");
+        cx.simulate_click(more.center(), Modifiers::default());
+        draw(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.hits().len(), 5);
+            assert_eq!(view.matched, 5);
+            let ranges: std::collections::BTreeSet<_> =
+                view.hits().iter().map(|hit| (hit.range.start, hit.range.end)).collect();
+            assert_eq!(ranges.len(), 5, "翻页不能重复同一条引用");
+        });
+        assert!(cx.debug_bounds("backlinks-load-more").is_none(), "全部列出后不再给加载更多");
+        cx.update(|_, cx| service.read(cx).close_blocking());
     }
 }

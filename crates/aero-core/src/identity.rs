@@ -47,7 +47,7 @@ fn valid_id(id: &str, prefix: &str) -> bool {
         && ulid::Ulid::from_string(value).is_ok()
 }
 
-fn front_matter(doc: &Document) -> Option<Range<usize>> {
+pub(crate) fn front_matter(doc: &Document) -> Option<Range<usize>> {
     let block = doc.blocks().roots.first().filter(|b| b.kind == BlockKind::FrontMatter)?;
     let range = doc.range_of(block);
     let text = doc.slice(range.clone()).to_string();

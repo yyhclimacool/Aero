@@ -290,12 +290,19 @@ impl super::Editor {
                     for copy in copies {
                         resolver.remove_identity(&copy);
                     }
+                    let root_embeds = overlays
+                        .get(&origin)
+                        .and_then(|doc| doc.parsed_embeds())
+                        .map(|embeds| embeds.to_vec())
+                        .unwrap_or_else(|| snapshot.parse().embeds);
                     let mut targets = HashSet::new();
                     let mut resolved = HashMap::new();
                     let mut navigation = HashMap::new();
-                    let mut queue = std::collections::VecDeque::from([(origin, source, 0u8)]);
-                    while let Some((origin, source, depth)) = queue.pop_front() {
-                        let embeds = aero_core::links::scan_embeds(&source)
+                    let mut queue =
+                        std::collections::VecDeque::from([(origin, source, 0u8, Some(root_embeds))]);
+                    while let Some((origin, source, depth, parsed_embeds)) = queue.pop_front() {
+                        let embeds = parsed_embeds
+                            .unwrap_or_else(|| aero_core::links::scan_embeds(&source))
                             .into_iter()
                             .filter(|e| aero_core::attachments::Kind::for_path(&e.target).is_none())
                             .map(|e| (e.target, e.fragment, true));
@@ -342,7 +349,7 @@ impl super::Editor {
                                 })
                             });
                             if let Ok(source) = &result {
-                                queue.push_back((path, source.markdown.clone(), depth + 1));
+                                queue.push_back((path, source.markdown.clone(), depth + 1, None));
                             }
                             resolved.insert(key, result);
                         }

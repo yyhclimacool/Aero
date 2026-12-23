@@ -1,6 +1,6 @@
 [package]
 name = "aero-embedding"
-description = "Bounded, offline CPU embeddings and explicit pinned-model installation"
+description = "Bounded offline CPU and opt-in remote embeddings with explicit model installation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy
 ureq = { version = "=3.4.2", default-features = false, features = ["rustls"] }
 url = "2"
 sha2 = "0.10"
+serde_json = "1"
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

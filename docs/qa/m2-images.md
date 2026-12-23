@@ -57,3 +57,50 @@ cargo test --locked -p aero-core -p aero-index -p aero-app
 - 拖放到编辑区已实现，见 [拖放导入验收](m2-drop.md)。块菜单的宽度预设（小 / 中 / 大 / 原始）未实现，改宽度要手写 `|400`。
 - 磁盘缓存没有容量上限与淘汰，只能整体删除；渲染任务也还没按"滚动到视口附近才排队"做优先级与取消（当前是首帧即排队，服务被丢弃时取消）。
 - 笔记 / 章节 / 块嵌入渲染、PDF 页面、`.assets/` 在文件树里的折叠展示、附件引用计数与孤儿检测仍未实现（M2 剩余项）。
+
+## HTML 剪贴板转换（2026-12-22）
+
+- macOS 上 `⌘V` 从原生剪贴板读取 HTML，使用 core 的 `html::to_markdown` 转为 Markdown；不修改 GPUI Base 层。没有 HTML 时沿用原纯文本 / 附件流程，Aero 自身的结构化复制与剪切仍优先处理。
+- 保留标题、段落、粗体 / 斜体 / 删除线、链接、列表（含嵌套和起始编号）、引用、行内代码、代码围栏与简单表格；实体解码，转义原文字面的 Markdown 标记。代码围栏长度避开内容里的反引号。
+- 去掉脚本、样式、iframe / object / template、事件属性与危险 URL；只保留 HTTP(S)、mailto 与相对地址，不下载图片或读取远程资源。HTML 图片只写 Markdown 地址，不自动导入附件。
+- 在文本选区处替换，或在浏览态选中块处替换；一次粘贴是一个撤销组。`⌘⇧V` 强制纯文本，代码块不进行 HTML 格式转换；查找框等辅助输入框聚焦时不改正文。
+- 输入上限为 2 MiB、嵌套深度上限 256；超限显示错误且不修改文档。复杂 CSS、合并表格单元格与完整网页布局不保留；其他平台仍是纯文本粘贴。大 HTML 转换耗时与原生菜单点击尚未验收。
+
+回归：core 5 项转换、转义、危险内容、列表和预算测试；编辑器 4 项文本选区与单步撤销、代码上下文、查找焦点保护和纯文本快捷键测试。无头测试不读取用户的系统剪贴板，原生读取另外在真实窗口验证。
+
+```sh
+cargo test -p aero-core -- html::
+cargo test -p aero-app -- html_paste
+cargo test -p aero-app -- plain_text_paste_shortcut
+```
+
+真实窗口：临时写入同时带 HTML 与纯文本表示的系统剪贴板，`⌘V` 将选中的 `old` 换成 `**HTML 新文字** & *格式*`，脚本内容不进入笔记，浅色 / 深色显示正确，`⌘Z` 一次恢复；最终版本复测 `⌘⇧V` 使用纯文本表示、没有粗体标记。每次测试结束恢复原剪贴板的所有数据类型。截图为本机临时证据：
+
+- [原生 HTML 粘贴](file:///tmp/aero-ui/shots/view/html-native~29.png)
+- [深色显示](file:///tmp/aero-ui/shots/view/html-dark~25.png)
+- [强制纯文本粘贴](file:///tmp/aero-ui/shots/view/html-plain-native~30.png)
+- [一次撤销](file:///tmp/aero-ui/shots/view/html-final-undo~31.png)
+
+## SVG / HEIC 图片附件（2026-12-22）
+
+- SVG 原有 resvg 渲染已接通，本次补齐文件后缀识别（BOM 与长注释头部不再误入位图解码）、系统字体、非预乘 RGBA 输出，并禁止 SVG 读取外部图片路径。内嵌图像与 SVG 内部引用不受影响。
+- HEIC / HEIF 在 macOS 上使用 NSImage 解码，经 TIFF 内存表示进入原图片缩放和缓存管线；原始附件不改写，不调用外部转换进程。其他平台返回明确的暂不支持提示。测试使用系统 `sips` 现场生成 HEIC 样本，正式渲染不依赖 `sips`。
+- 新图像缓存使用 `v2-` 前缀，避免继续复用旧 SVG 的预乘透明度缓存；无需改写笔记或删除旧缓存。其他重内容缓存不受影响。
+- 导入、补全、独占段落嵌入、宽度、看图、监听与重试均复用现有附件流程。扩展名层此前已识别 SVG / HEIC，不重新引入另一条导入管线。
+
+新增 5 项回归：SVG 外部资源与透明度、旧缓存拒绝、系统字体、BOM / 长注释头部、HEIC 原生缩放与磁盘缓存（验证原件字节不变）。
+
+```sh
+cargo test -p aero-app -- svg_
+cargo test -p aero-app -- heic_native
+bash scripts/check-m1.sh
+```
+
+本次最终全量门禁 1166 项通过、4 项忽略，无失败；四个正式 crate 的 Clippy（全部 targets / features，警告作为错误）与 core 文档检查通过。原生 IME、正式签名与大库性能验收仍开放。
+
+本机真实窗口核对：HEIC 蓝橙样本、带半透明区域与文字的 SVG 在浅色 / 深色均正确显示；HEIC 双击进入看图，Esc 退出；损坏 HEIC 显示错误与重试入口，外部换成有效图片后自动恢复。宽度及原有缓存流程没有另起实现。截图为临时证据：
+
+- [浅色图片与错误状态](file:///tmp/aero-ui/shots/view/images-light~34.png)
+- [深色图片](file:///tmp/aero-ui/shots/view/images-dark~36.png)
+- [HEIC 看图](file:///tmp/aero-ui/shots/view/heic-viewer~37.png)
+- [外部修复后的恢复](file:///tmp/aero-ui/shots/view/images-recovered~38.png)

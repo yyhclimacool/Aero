@@ -47,6 +47,17 @@ pub enum LinkPreviewMode {
     Off,
 }
 
+/// 外观主题（`ui_design.md` 13.1）。存在应用级 `state.toml` 里。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemePreference {
+    /// 跟随系统外观
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 /// 应用级持久状态，`state.toml`。
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,6 +73,15 @@ pub struct PersistedState {
     pub link_preview: LinkPreviewMode,
     /// 聚焦块显示源码（9.1）。默认关闭：聚焦时隐藏标记。
     pub focus_shows_source: bool,
+    /// 外观主题（13.1）
+    pub theme: ThemePreference,
+    /// 正文字体（13.2）；没写过就是跟随主题的界面字体
+    pub body_font_family: Option<String>,
+    /// 正文字号 / 正文列宽（13.2）；没写过就是默认值
+    pub body_font_size: Option<f32>,
+    pub column_width: Option<f32>,
+    /// 自定义快捷键（14）：快捷键 id → 键位，只存与默认不同的项
+    pub keybindings: std::collections::BTreeMap<String, String>,
     /// 按 workspace_id 记住的界面状态（`ui_design.md` 2.1：不写入 workspace）
     #[serde(alias = "vaults")]
     pub workspaces: std::collections::BTreeMap<String, WorkspaceUi>,
@@ -70,10 +90,13 @@ pub struct PersistedState {
 /// 一个 workspace 的标签页与收藏。路径都是 workspace 内的相对路径。
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct WorkspaceUi {
     /// 打开的标签页，从左到右；空串是空白的「新标签页」
     pub tabs: Vec<String>,
     pub active_tab: usize,
+    pub editor_split: Option<[usize; 2]>,
+    pub editor_split_fraction: Option<f32>,
     /// 收藏的笔记，按收藏的先后
     pub favorites: Vec<String>,
 }
@@ -156,6 +179,53 @@ mod tests {
         assert_eq!(PersistedState::load(dir.path()).link_preview, LinkPreviewMode::Command);
         fs::write(dir.path().join("state.toml"), "recent_workspaces = []\n").unwrap();
         assert_eq!(PersistedState::load(dir.path()).link_preview, LinkPreviewMode::Hover);
+    }
+
+    #[test]
+    fn theme_preference_roundtrips_and_defaults_to_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = PersistedState::default();
+        assert_eq!(state.theme, ThemePreference::System);
+        state.theme = ThemePreference::Dark;
+        state.save(dir.path());
+        assert_eq!(PersistedState::load(dir.path()).theme, ThemePreference::Dark);
+        fs::write(dir.path().join("state.toml"), "recent_workspaces = []\n").unwrap();
+        assert_eq!(PersistedState::load(dir.path()).theme, ThemePreference::System);
+    }
+
+    #[test]
+    fn body_appearance_roundtrips_and_defaults_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = PersistedState::default();
+        assert_eq!(state.body_font_family, None);
+        assert_eq!(state.body_font_size, None);
+        assert_eq!(state.column_width, None);
+        state.body_font_family = Some("Menlo".into());
+        state.body_font_size = Some(20.);
+        state.column_width = Some(600.);
+        state.save(dir.path());
+        let loaded = PersistedState::load(dir.path());
+        assert_eq!(loaded.body_font_family.as_deref(), Some("Menlo"));
+        assert_eq!(loaded.body_font_size, Some(20.));
+        assert_eq!(loaded.column_width, Some(600.));
+        fs::write(dir.path().join("state.toml"), "recent_workspaces = []\n").unwrap();
+        let loaded = PersistedState::load(dir.path());
+        assert_eq!(loaded.body_font_family, None);
+        assert_eq!(loaded.body_font_size, None);
+        assert_eq!(loaded.column_width, None);
+    }
+
+    #[test]
+    fn custom_keybindings_roundtrip_and_default_to_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = PersistedState::default();
+        assert!(state.keybindings.is_empty());
+        state.keybindings.insert("quick-open".into(), "cmd-alt-p".into());
+        state.save(dir.path());
+        let loaded = PersistedState::load(dir.path());
+        assert_eq!(loaded.keybindings.get("quick-open").map(String::as_str), Some("cmd-alt-p"));
+        fs::write(dir.path().join("state.toml"), "recent_workspaces = []\n").unwrap();
+        assert!(PersistedState::load(dir.path()).keybindings.is_empty());
     }
 
     #[test]
