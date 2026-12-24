@@ -46,6 +46,350 @@ fn close_index(cx: &mut VisualTestContext, workspace: &Entity<WorkspaceView>) {
 }
 
 #[gpui_kit::test]
+fn editor_split_same_note_shares_edits_and_undo_without_new_tab(cx: &mut TestAppContext) {
+    let (_dir, _data, workspace) = open(cx, Some("first\n\nsecond\n"));
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::SplitEditor), cx));
+    draw(cx);
+    let editor = cx.update(|_, cx| {
+        let open = workspace.read(cx).open.as_ref().unwrap();
+        assert_eq!(open.tabs.len(), 1, "同篇分栏不能创建新编辑缓冲");
+        assert_eq!(open.panes.as_ref().unwrap().layout.tab(0), open.panes.as_ref().unwrap().layout.tab(1));
+        open.editor().unwrap().clone()
+    });
+    assert!(cx.debug_bounds("editor-mirror").is_some());
+    for word in ["LEFT", "RIGHT"] {
+        editor.update_in(cx, |e, window, cx| e.start_writing(window, cx));
+        cx.simulate_input(word);
+        draw(cx);
+        cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::FocusOtherEditor), cx));
+        draw(cx);
+    }
+    cx.update(|_, cx| assert!(editor.read(cx).index_snapshot().1.contains("RIGHT")));
+    cx.simulate_keystrokes("cmd-z");
+    draw(cx);
+    cx.update(|_, cx| assert!(!editor.read(cx).index_snapshot().1.contains("RIGHT")));
+    assert_eq!(cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editors().count()), 1);
+    close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
+fn editor_split_same_note_click_routes_input_to_the_clicked_block(cx: &mut TestAppContext) {
+    let (_dir, _data, workspace) = open(cx, Some("first\n\nsecond\n"));
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::SplitSameEditor), cx));
+    draw(cx);
+    let editor = cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editor().unwrap().clone());
+    let id = cx.update(|_, cx| editor.read(cx).mirror_fragments()[0].0);
+    let selector = Box::leak(format!("mirror-block:{}", id.0).into_boxed_str());
+    let bounds = cx.debug_bounds(selector).expect("同篇镜像应能定位点击块");
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    for _ in 0..4 {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+    cx.update(|_, cx| {
+        assert_eq!(workspace.read(cx).open.as_ref().unwrap().panes.as_ref().unwrap().active, 1);
+        assert!(editor.read(cx).is_editing(), "点击镜像必须建立原编辑器的输入焦点");
+    });
+    cx.simulate_input("!");
+    draw(cx);
+    cx.update(|_, cx| assert_eq!(editor.read(cx).index_snapshot().1, "first!\n\nsecond\n"));
+    close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
+fn editor_split_same_note_restores_cursor_after_edits_before_its_block(cx: &mut TestAppContext) {
+    let (_dir, _data, workspace) = open(cx, Some("first\n\nsecond\n"));
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::SplitSameEditor), cx));
+    draw(cx);
+    let editor = cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editor().unwrap().clone());
+    editor.update_in(cx, |e, window, cx| e.test_focus_unit(1, window, cx));
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::FocusOtherEditor), cx));
+    for _ in 0..3 {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+    editor.update_in(cx, |e, window, cx| e.test_focus_unit(0, window, cx));
+    cx.simulate_input("+++");
+    draw(cx);
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::FocusOtherEditor), cx));
+    for _ in 0..3 {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+    cx.simulate_input("!");
+    draw(cx);
+    cx.update(|_, cx| assert_eq!(editor.read(cx).index_snapshot().1, "first+++\n\nsecond!\n"));
+    close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
+fn dragging_a_tab_into_an_editor_pane_reassigns_without_closing_documents(cx: &mut TestAppContext) {
+    let (dir, _data, workspace) = open(cx, Some("first\n"));
+    std::fs::write(dir.path().join("b.md"), "second\n").unwrap();
+    std::fs::write(dir.path().join("c.md"), "third\n").unwrap();
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    for path in ["b.md", "c.md"] {
+        workspace.update_in(cx, |w, window, cx| w.open_note(note(path), window, cx));
+        cx.run_until_parked();
+    }
+    workspace.update_in(cx, |w, window, cx| w.activate_tab(0, window, cx));
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::SplitEditor), cx));
+    draw(cx);
+    let from = cx.debug_bounds("tab:2").unwrap().center();
+    let target = cx.debug_bounds("editor-pane-right").unwrap().center();
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(from + point(px(12.), px(8.)), Some(MouseButton::Left), Modifiers::default());
+    draw(cx);
+    cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::default());
+    draw(cx);
+    cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::default());
+    draw(cx);
+    cx.update(|_, cx| {
+        let open = workspace.read(cx).open.as_ref().unwrap();
+        assert_eq!(
+            open.panes.as_ref().unwrap().layout.tab(1),
+            Some(open.tabs[2].id),
+            "拖动标签应分配到目标栏"
+        );
+        assert_eq!(open.tabs.len(), 3);
+        assert_eq!(open.editors().count(), 3);
+    });
+    close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
+fn editor_layout_splits_active_panes_recursively_and_closes_only_the_view(cx: &mut TestAppContext) {
+    let (_dir, _data, workspace) = open(cx, Some("body\n"));
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    for action in [
+        Box::new(crate::actions::SplitActiveHorizontal) as Box<dyn gpui_kit::Action>,
+        Box::new(crate::actions::SplitActiveVertical),
+    ] {
+        cx.update(|window, cx| window.dispatch_action(action, cx));
+        draw(cx);
+    }
+    let leaves =
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().panes.as_ref().unwrap().layout.leaves());
+    assert_eq!(leaves.len(), 3, "可以继续拆分活动栏");
+    for (pane, _) in &leaves {
+        assert!(cx.debug_bounds(Box::leak(format!("editor-pane:{pane}").into_boxed_str())).is_some());
+    }
+    assert_eq!(cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editors().count()), 1);
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::CloseEditorPane), cx));
+    draw(cx);
+    assert_eq!(
+        cx.update(|_, cx| workspace
+            .read(cx)
+            .open
+            .as_ref()
+            .unwrap()
+            .panes
+            .as_ref()
+            .unwrap()
+            .layout
+            .leaves()
+            .len()),
+        2
+    );
+    assert_eq!(cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().tabs.len()), 1);
+    close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
+fn editor_layout_restores_nested_directions_and_remaps_removed_tabs(cx: &mut TestAppContext) {
+    let (dir, data, workspace) = open(cx, Some("first\n"));
+    std::fs::write(dir.path().join("b.md"), "second\n").unwrap();
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    workspace.update_in(cx, |w, window, cx| w.open_note(note("b.md"), window, cx));
+    cx.run_until_parked();
+    workspace.update_in(cx, |w, window, cx| w.activate_tab(0, window, cx));
+    for action in [
+        Box::new(crate::actions::SplitActiveHorizontal) as Box<dyn gpui_kit::Action>,
+        Box::new(crate::actions::SplitActiveVertical),
+    ] {
+        cx.update(|window, cx| window.dispatch_action(action, cx));
+        draw(cx);
+    }
+    let key = cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().workspace.id().to_owned());
+    let saved = crate::paths::PersistedState::load(data.path());
+    assert_eq!(saved.workspaces[&key].editor_layout.as_ref().unwrap().leaves().len(), 3);
+    workspace.update_in(cx, |w, window, cx| w.restore_tabs(window, cx));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        cx.update(|_, cx| workspace
+            .read(cx)
+            .open
+            .as_ref()
+            .unwrap()
+            .panes
+            .as_ref()
+            .unwrap()
+            .layout
+            .leaves()
+            .len()),
+        3
+    );
+    let leaves =
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().panes.as_ref().unwrap().layout.leaves());
+    let first = cx.debug_bounds(Box::leak(format!("editor-pane:{}", leaves[0].0).into_boxed_str())).unwrap();
+    let lower = cx.debug_bounds(Box::leak(format!("editor-pane:{}", leaves[1].0).into_boxed_str())).unwrap();
+    let right = cx.debug_bounds(Box::leak(format!("editor-pane:{}", leaves[2].0).into_boxed_str())).unwrap();
+    assert!(first.bottom() <= lower.top());
+    assert!(first.right() <= right.left());
+    close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
+fn editor_layout_each_same_note_view_retains_its_own_cursor(cx: &mut TestAppContext) {
+    let (_dir, _data, workspace) = open(cx, Some("first\n\nsecond\n\nthird\n"));
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    for action in [
+        Box::new(crate::actions::SplitActiveHorizontal) as Box<dyn gpui_kit::Action>,
+        Box::new(crate::actions::SplitActiveVertical),
+    ] {
+        cx.update(|window, cx| window.dispatch_action(action, cx));
+        draw(cx);
+    }
+    let editor = cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editor().unwrap().clone());
+    let leaves =
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().panes.as_ref().unwrap().layout.leaves());
+    for (unit, (pane, _)) in leaves.iter().copied().enumerate() {
+        workspace.update_in(cx, |w, window, cx| w.activate_editor_pane(pane, window, cx));
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        }
+        editor.update_in(cx, |e, window, cx| e.test_focus_unit(unit, window, cx));
+    }
+    for ((pane, _), word) in leaves.iter().copied().zip(["A", "B", "C"]) {
+        workspace.update_in(cx, |w, window, cx| w.activate_editor_pane(pane, window, cx));
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        }
+        cx.simulate_input(word);
+        draw(cx);
+    }
+    cx.update(|_, cx| assert_eq!(editor.read(cx).index_snapshot().1, "firstA\n\nsecondB\n\nthirdC\n"));
+    assert_eq!(cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editors().count()), 1);
+    close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
+fn editor_layout_rejects_duplicate_pane_ids_and_overflowing_nodes_from_settings(cx: &mut TestAppContext) {
+    let (_dir, _data, workspace) = open(cx, Some("body\n"));
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    for node in [2, u64::MAX] {
+        workspace.update_in(cx, |w, window, cx| {
+            let key = w.open.as_ref().unwrap().workspace.id().to_owned();
+            w.state.workspaces.insert(
+                key,
+                crate::paths::WorkspaceUi {
+                    tabs: vec!["a.md".into()],
+                    editor_layout: Some(super::tabs::EditorLayout::Split {
+                        node,
+                        vertical: false,
+                        fraction: 0.5,
+                        first: Box::new(super::tabs::EditorLayout::Leaf { pane: 0, tab: 0 }),
+                        second: Box::new(super::tabs::EditorLayout::Leaf { pane: 0, tab: 0 }),
+                    }),
+                    ..Default::default()
+                },
+            );
+            w.restore_tabs(window, cx);
+            assert!(w.open.as_ref().unwrap().panes.is_none(), "非法布局不能重复挂载控件或导致 id 溢出");
+        });
+    }
+    close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
+fn editor_layout_restoration_deduplicates_document_buffers_for_repeated_paths(cx: &mut TestAppContext) {
+    let (_dir, _data, workspace) = open(cx, Some("body\n"));
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    workspace.update_in(cx, |w, window, cx| {
+        let key = w.open.as_ref().unwrap().workspace.id().to_owned();
+        w.state.workspaces.insert(
+            key,
+            crate::paths::WorkspaceUi {
+                tabs: vec!["a.md".into(), "a.md".into()],
+                active_tab: 1,
+                editor_layout: Some(super::tabs::EditorLayout::Split {
+                    node: 2,
+                    vertical: false,
+                    fraction: 0.5,
+                    first: Box::new(super::tabs::EditorLayout::Leaf { pane: 0, tab: 0 }),
+                    second: Box::new(super::tabs::EditorLayout::Leaf { pane: 1, tab: 1 }),
+                }),
+                editor_active_pane: 1,
+                ..Default::default()
+            },
+        );
+        w.restore_tabs(window, cx);
+        assert_eq!(w.open.as_ref().unwrap().tabs.len(), 1, "同篇多视图必须复用同一标签的缓冲");
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let open = workspace.read(cx).open.as_ref().unwrap();
+        let leaves = open.panes.as_ref().unwrap().layout.leaves();
+        assert_eq!(leaves[0].1, leaves[1].1);
+        assert_eq!(open.editors().count(), 1);
+    });
+    close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
+fn editor_split_vertical_places_panes_above_and_below(cx: &mut TestAppContext) {
+    let (_dir, data, workspace) = open(cx, Some("first\n"));
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::SplitEditorVertical), cx));
+    draw(cx);
+    let top = cx.debug_bounds("editor-pane-left").expect("上栏");
+    let bottom = cx.debug_bounds("editor-pane-right").expect("下栏");
+    assert!(top.bottom() <= bottom.top());
+    assert!(top.size.height > px(150.) && bottom.size.height > px(150.));
+    workspace.update_in(cx, |w, window, cx| {
+        w.restore_tabs(window, cx);
+    });
+    draw(cx);
+    let top = cx.debug_bounds("editor-pane-left").unwrap();
+    let bottom = cx.debug_bounds("editor-pane-right").unwrap();
+    assert!(top.bottom() <= bottom.top(), "方向必须随会话恢复");
+    let _ = data;
+    close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
 fn editor_split_shows_distinct_documents_and_keeps_one_buffer_per_path(cx: &mut TestAppContext) {
     let (dir, _data, workspace) = open(cx, Some("# Left\n\nleft body\n"));
     std::fs::write(dir.path().join("b.md"), "# Right\n\nright body\n").unwrap();
@@ -74,6 +418,10 @@ fn editor_split_shows_distinct_documents_and_keeps_one_buffer_per_path(cx: &mut 
     cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::CloseEditorSplit), cx));
     draw(cx);
     assert!(cx.debug_bounds("editor-pane-right").is_none());
+    cx.update(|_, cx| {
+        assert!(workspace.read(cx).pane_views.is_empty());
+        assert!(workspace.read(cx).pane_owners.is_empty());
+    });
     assert_eq!(
         cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editors().count()),
         2,
@@ -168,8 +516,9 @@ fn editor_split_divider_resizes_and_persists_the_ratio(cx: &mut TestAppContext) 
     assert!(left.size.width > right.size.width);
     let key = cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().workspace.id().to_owned());
     let saved = crate::paths::PersistedState::load(data.path());
-    assert_eq!(saved.workspaces[&key].editor_split, Some([0, 1]));
-    assert!(saved.workspaces[&key].editor_split_fraction.unwrap() > 0.5);
+    let layout = saved.workspaces[&key].editor_layout.as_ref().unwrap();
+    assert_eq!(layout.leaves(), [(0, 0), (1, 1)]);
+    assert!(layout.root_split().unwrap().2 > 0.5);
     close_index(cx, &workspace);
 }
 
@@ -186,8 +535,14 @@ fn editor_split_restore_remaps_missing_tabs_and_restores_the_active_pane(cx: &mu
             crate::paths::WorkspaceUi {
                 tabs: vec!["a.md".into(), "missing.md".into(), "b.md".into()],
                 active_tab: 2,
-                editor_split: Some([0, 2]),
-                editor_split_fraction: Some(0.65),
+                editor_layout: Some(super::tabs::EditorLayout::Split {
+                    node: 2,
+                    vertical: false,
+                    fraction: 0.65,
+                    first: Box::new(super::tabs::EditorLayout::Leaf { pane: 0, tab: 0 }),
+                    second: Box::new(super::tabs::EditorLayout::Leaf { pane: 1, tab: 2 }),
+                }),
+                editor_active_pane: 1,
                 ..Default::default()
             },
         );
@@ -201,7 +556,10 @@ fn editor_split_restore_remaps_missing_tabs_and_restores_the_active_pane(cx: &mu
         let w = workspace.read(cx);
         assert_eq!(tab_paths(w, cx), ["a.md", "b.md"]);
         assert_eq!(active(w), 1);
-        assert!((w.open.as_ref().unwrap().panes.unwrap().fraction - 0.65).abs() < 0.001);
+        assert!(
+            (w.open.as_ref().unwrap().panes.as_ref().unwrap().layout.root_split().unwrap().2 - 0.65).abs()
+                < 0.001
+        );
         assert_eq!(w.open.as_ref().unwrap().editors().count(), 2);
     });
     close_index(cx, &workspace);

@@ -23,6 +23,75 @@ pub fn to_markdown(html: &str) -> Result<String, Error> {
     Ok(if markdown.is_empty() { String::new() } else { format!("{markdown}\n") })
 }
 
+/// 保留离线打印结构，仅嵌入调用方解析的 PNG 数据，不保留外部资源地址。
+pub fn print_body(html: &str, mut image: impl FnMut(&str) -> Option<String>) -> Result<String, Error> {
+    if html.len() > 2 * 1024 * 1024 {
+        return Err(Error::TooLarge);
+    }
+    let dom = html5ever::parse_document(RcDom::default(), Default::default()).one(html);
+    print_node(&dom.document, 0, &mut image)
+}
+
+fn print_node(
+    node: &Handle,
+    depth: usize,
+    image: &mut impl FnMut(&str) -> Option<String>,
+) -> Result<String, Error> {
+    if depth > 256 {
+        return Err(Error::TooDeep);
+    }
+    let escaped = |text: &str| {
+        text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    };
+    if let NodeData::Text { contents } = &node.data {
+        return Ok(escaped(&contents.borrow()));
+    }
+    let tag = if let NodeData::Element { name, .. } = &node.data { name.local.as_ref() } else { "" };
+    if matches!(tag, "script" | "style" | "head" | "iframe" | "object" | "template" | "svg" | "link" | "meta")
+    {
+        return Ok(String::new());
+    }
+    if tag == "img" {
+        let NodeData::Element { attrs, .. } = &node.data else { unreachable!() };
+        let attrs = attrs.borrow();
+        let attr = |name: &str| {
+            attrs.iter().find(|a| a.name.local.as_ref() == name).map(|a| a.value.as_ref()).unwrap_or("")
+        };
+        let alt = escaped(attr("alt"));
+        return Ok(
+            match image(attr("src")).filter(|data| {
+                data.starts_with("data:image/png;base64,")
+                    && data.bytes().all(|b| b.is_ascii_alphanumeric() || b"/:;,=+".contains(&b))
+            }) {
+                Some(data) => {
+                    let width = attr("title")
+                        .strip_prefix("aero-print-width:")
+                        .and_then(|width| width.parse::<u32>().ok())
+                        .unwrap_or(480)
+                        .clamp(1, 480);
+                    format!("<img src=\"{data}\" alt=\"{alt}\" width=\"{width}\">")
+                }
+                None => format!("<span>[图片：{alt}]</span>"),
+            },
+        );
+    }
+    let body = node
+        .children
+        .borrow()
+        .iter()
+        .map(|child| print_node(child, depth + 1, image))
+        .collect::<Result<String, _>>()?;
+    Ok(match tag {
+        "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "strong" | "em" | "b" | "i" | "del" | "s"
+        | "u" | "pre" | "code" | "blockquote" | "ul" | "ol" | "li" | "table" | "thead" | "tbody" | "tr"
+        | "th" | "td" | "span" | "sup" | "sub" => format!("<{tag}>{body}</{tag}>"),
+        "br" | "hr" => format!("<{tag}>"),
+        "a" => format!("<u>{body}</u>"),
+        "input" => "☐ ".into(),
+        _ => body,
+    })
+}
+
 fn children(node: &Handle, depth: usize) -> Result<String, Error> {
     node.children.borrow().iter().map(|child| render(child, depth + 1)).collect()
 }
@@ -210,6 +279,30 @@ fn table(node: &Handle, depth: usize) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn print_html_preserves_structure_without_active_content_or_remote_resources() {
+        let html = "<style>@import 'https://invalid'</style><script>bad()</script><h1>Title</h1><p onclick='bad()'><strong>bold</strong><a href='https://invalid'>link</a></p><table><tr><th>A</th></tr><tr><td>1</td></tr></table><img src='https://invalid/img.png' alt='remote'>";
+        let printed = print_body(html, |_| None).unwrap();
+        assert!(printed.contains("<h1>Title</h1>"));
+        assert!(printed.contains("<strong>bold</strong>"));
+        assert!(printed.contains("<table>") && printed.contains("<td>1</td>"));
+        assert!(printed.contains("remote"));
+        for forbidden in ["https://", "onclick", "script", "@import", "<img"] {
+            assert!(!printed.contains(forbidden), "{printed}");
+        }
+    }
+
+    #[test]
+    fn print_html_only_embeds_resolved_png_data() {
+        let printed = print_body("<img src='local.png' alt='local'><img src='secret' alt='other'>", |path| {
+            (path == "local.png").then(|| "data:image/png;base64,AQ==".into())
+        })
+        .unwrap();
+        assert!(printed.contains("src=\"data:image/png;base64,AQ==\""));
+        assert!(!printed.contains("secret"));
+        assert!(printed.contains("other"));
+    }
 
     #[test]
     fn html_preserves_headings_paragraphs_formatting_links_and_entities() {

@@ -11,13 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::semantic_policy::{INDEX_BATCH, MODEL_IDLE_RELEASE, may_index, rest_after_batch};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct RemoteSearch {
     pub endpoint: String,
     pub model: String,
     pub key_env: String,
+    pub dimension: usize,
     pub allow_uploads: bool,
     pub workspace: String,
 }
@@ -32,6 +33,19 @@ pub struct SearchPreferences {
     pub remote: Option<RemoteSearch>,
 }
 
+impl Default for RemoteSearch {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            model: String::new(),
+            key_env: String::new(),
+            dimension: aero_embedding::DIMENSION,
+            allow_uploads: false,
+            workspace: String::new(),
+        }
+    }
+}
+
 impl RemoteSearch {
     pub(crate) fn validate(&self) -> Result<String, String> {
         if self.key_env.len() > 128
@@ -39,7 +53,7 @@ impl RemoteSearch {
         {
             return Err("凭据只能配置环境变量名称，不能填写 API 密钥".into());
         }
-        aero_embedding::RemoteEmbedder::cache_id(&self.endpoint, &self.model)
+        aero_embedding::RemoteEmbedder::cache_id_for_dimension(&self.endpoint, &self.model, self.dimension)
     }
 }
 
@@ -462,7 +476,12 @@ fn load_model(
                     .map_err(|_| "指定的 API 凭据环境变量未设置".to_owned())
             };
             key.and_then(|key| {
-                aero_embedding::RemoteEmbedder::new(&remote.endpoint, &remote.model, key.as_deref())
+                aero_embedding::RemoteEmbedder::with_dimension(
+                    &remote.endpoint,
+                    &remote.model,
+                    key.as_deref(),
+                    remote.dimension,
+                )
             })
             .map(Engine::Remote)
         } else {
@@ -641,6 +660,7 @@ fn worker_loop(workspace: Arc<Workspace>, data_dir: PathBuf, shared: Arc<Shared>
                 workspace.clone(),
                 &data_dir.join("index"),
                 &model_id,
+                preferences.remote.as_ref().map_or(aero_embedding::DIMENSION, |remote| remote.dimension),
                 false,
                 || {
                     shared.stopped.load(Ordering::Acquire)
@@ -908,6 +928,7 @@ mod tests {
                 endpoint: "https://example.com/embeddings".into(),
                 model: "tier-a".into(),
                 key_env: "AERO_EMBEDDING_API_KEY".into(),
+                dimension: 384,
                 allow_uploads: false,
                 workspace: String::new(),
             }),
@@ -925,12 +946,32 @@ mod tests {
     }
 
     #[test]
+    fn remote_dimension_defaults_persists_and_changes_cache_identity() {
+        let mut preferences: SearchPreferences = toml::from_str(
+            "[remote]\nendpoint = 'https://example.com/embeddings'\nmodel = 'tier-a'\nallow_uploads = true\n",
+        )
+        .unwrap();
+        assert_eq!(preferences.remote.as_ref().unwrap().dimension, 384);
+        let first = configured_model(&preferences).unwrap();
+        preferences.remote.as_mut().unwrap().dimension = 768;
+        assert_ne!(first, configured_model(&preferences).unwrap());
+        let data = tempfile::tempdir().unwrap();
+        save_preferences(data.path(), &preferences).unwrap();
+        assert_eq!(SearchPreferences::load(data.path()).remote.unwrap().dimension, 768);
+        for dimension in [0, 4097] {
+            preferences.remote.as_mut().unwrap().dimension = dimension;
+            assert!(configured_model(&preferences).is_err());
+        }
+    }
+
+    #[test]
     fn remote_preferences_persist_only_an_environment_variable_name() {
         let preferences = SearchPreferences {
             remote: Some(RemoteSearch {
                 endpoint: "https://example.com/embeddings".into(),
                 model: "tier-a".into(),
                 key_env: "AERO_EMBEDDING_API_KEY".into(),
+                dimension: 384,
                 allow_uploads: false,
                 workspace: String::new(),
             }),
@@ -1012,6 +1053,7 @@ mod tests {
                         endpoint,
                         model: "synthetic-tier".into(),
                         key_env: String::new(),
+                        dimension: 384,
                         allow_uploads: true,
                         workspace: service.workspace_id().to_owned(),
                     }),
@@ -1025,6 +1067,127 @@ mod tests {
         wait_for(&shared, |status| matches!(status.phase, SemanticPhase::Ready { notes: 1, chunks: 1 }));
         service.update(cx, |service, _| service.close_blocking());
         worker.join().unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn remote_dimension_worker_rebuilds_and_queries_after_dimension_change(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::io::{BufRead, Read, Write};
+        let notes = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(notes.path().join("note.md"), "synthetic dimension passage\n").unwrap();
+        let workspace = Arc::new(Workspace::open(notes.path()).unwrap());
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/embeddings", server.local_addr().unwrap());
+        let (send, receive) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let worker = std::thread::spawn(move || {
+            while !stopping.load(Ordering::Acquire) {
+                let (mut stream, _) = match server.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let dimension = body["dimensions"].as_u64().unwrap() as usize;
+                send.send(dimension).unwrap();
+                let entries: Vec<_> = body["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| serde_json::json!({"index": index, "embedding": vec![1.; dimension]}))
+                    .collect();
+                let reply = serde_json::json!({"data": entries}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+        });
+        let service = cx.new(|cx| SemanticService::new(workspace, data.path().into(), cx));
+        let shared = service.update(cx, |service, cx| {
+            service.set_preferences(
+                SearchPreferences {
+                    semantic_enabled: true,
+                    remote: Some(RemoteSearch {
+                        endpoint,
+                        model: "synthetic-tier".into(),
+                        dimension: 768,
+                        allow_uploads: true,
+                        workspace: service.workspace_id().to_owned(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                cx,
+            );
+            service.shared.activity.store(0, Ordering::Release);
+            service.shared.clone()
+        });
+        wait_for(&shared, |status| matches!(status.phase, SemanticPhase::Ready { notes: 1, chunks: 1 }));
+        let first = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let previous = service.update(cx, |service, cx| {
+            let previous = service.status();
+            let mut preferences = service.preferences().clone();
+            preferences.remote.as_mut().unwrap().dimension = 1536;
+            service.set_preferences(preferences, cx);
+            previous
+        });
+        wait_for(&shared, |status| {
+            status.scope_revision > previous.scope_revision
+                && status.revision > previous.revision
+                && matches!(status.phase, SemanticPhase::Ready { notes: 1, chunks: 1 })
+        });
+        let second = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let reply = Arc::new(Mutex::new(None));
+        {
+            let mut control = shared.control.lock().unwrap();
+            control.query = Some(Query {
+                text: "meaning".into(),
+                limit: 1,
+                reply: reply.clone(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        shared.wake.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let hits = loop {
+            if let Some(result) = reply.lock().unwrap().take() {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "semantic query timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let query_dimension = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        service.update(cx, |service, _| service.close_blocking());
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert_eq!((first, second, query_dimension), (768, 1536, 1536));
+        assert_eq!(hits[0].path.as_str(), "note.md");
     }
 
     #[gpui_kit::test]

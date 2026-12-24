@@ -39,6 +39,9 @@ pub(super) struct SplitDrag {
     side: Side,
     start_x: Pixels,
     start_width: Pixels,
+    node: u64,
+    vertical: bool,
+    extent: Pixels,
 }
 
 impl WorkspaceView {
@@ -118,8 +121,9 @@ impl WorkspaceView {
                             Side::Editor => {
                                 if let Some(open) = &mut this.open
                                     && let Some(panes) = &mut open.panes
+                                    && let Some((node, _, _)) = panes.layout.root_split()
                                 {
-                                    panes.fraction = 0.5;
+                                    panes.layout.set_fraction(node, 0.5);
                                 }
                                 this.tabs_changed(cx);
                             }
@@ -135,11 +139,19 @@ impl WorkspaceView {
                                     * this
                                         .open
                                         .as_ref()
-                                        .and_then(|open| open.panes)
-                                        .map_or(0.5, |panes| panes.fraction)
+                                        .and_then(|open| open.panes.as_ref())
+                                        .and_then(|panes| panes.layout.root_split())
+                                        .map_or(0.5, |(_, _, fraction)| fraction)
                             }
                         };
-                        this.split = Some(SplitDrag { side, start_x: event.position.x, start_width });
+                        this.split = Some(SplitDrag {
+                            side,
+                            start_x: event.position.x,
+                            start_width,
+                            node: 0,
+                            vertical: false,
+                            extent: window.viewport_size().width,
+                        });
                     }
                     cx.notify();
                 }),
@@ -148,30 +160,42 @@ impl WorkspaceView {
 
     fn editor_split_width(&self, window: &Window) -> Pixels {
         let (sidebar, panel) = if self.focus_mode { (px(0.), px(0.)) } else { self.column_widths(window) };
-        (window.viewport_size().width - sidebar - panel - px(4.)).max(px(1.))
+        if self
+            .open
+            .as_ref()
+            .and_then(|open| open.panes.as_ref())
+            .and_then(|panes| panes.layout.root_split())
+            .is_some_and(|(_, vertical, _)| vertical)
+        {
+            (window.viewport_size().height - px(112.)).max(px(1.))
+        } else {
+            (window.viewport_size().width - sidebar - panel - px(4.)).max(px(1.))
+        }
     }
 
-    pub(super) fn start_editor_split(
+    pub(super) fn start_pane_resize(
         &mut self,
+        node: u64,
+        vertical: bool,
+        fraction: f32,
+        extent: Pixels,
         event: &MouseDownEvent,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(panes) = self.open.as_ref().and_then(|open| open.panes) else { return };
         cx.stop_propagation();
-        window.prevent_default();
         if event.click_count >= 2 {
-            if let Some(open) = &mut self.open
-                && let Some(panes) = &mut open.panes
-            {
-                panes.fraction = 0.5;
+            if let Some(panes) = self.open.as_mut().and_then(|open| open.panes.as_mut()) {
+                panes.layout.set_fraction(node, 0.5);
             }
             self.tabs_changed(cx);
-        } else {
+        } else if extent > px(0.) {
             self.split = Some(SplitDrag {
                 side: Side::Editor,
-                start_x: event.position.x,
-                start_width: self.editor_split_width(window) * panes.fraction,
+                start_x: if vertical { event.position.y } else { event.position.x },
+                start_width: extent * fraction,
+                node,
+                vertical,
+                extent,
             });
         }
         cx.notify();
@@ -179,7 +203,7 @@ impl WorkspaceView {
 
     /// 拖动中盖住整个窗口的一层：光标一直是左右调整，下面的编辑区不响应悬停和选字。
     fn render_split_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        self.split.as_ref()?;
+        let vertical = self.split.as_ref()?.vertical;
         Some(
             deferred(
                 div()
@@ -187,7 +211,8 @@ impl WorkspaceView {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .cursor_col_resize()
+                    .when(vertical, |el| el.cursor_row_resize())
+                    .when(!vertical, |el| el.cursor_col_resize())
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                         this.drag_split(event, window, cx)
                     }))
@@ -205,15 +230,19 @@ impl WorkspaceView {
             self.finish_split(cx);
             return;
         }
-        let (side, start, dx) = (drag.side, drag.start_width, event.position.x - drag.start_x);
+        let vertical = drag.vertical;
+        let node = drag.node;
+        let extent = drag.extent;
+        let coordinate = if vertical { event.position.y } else { event.position.x };
+        let (side, start, dx) = (drag.side, drag.start_width, coordinate - drag.start_x);
         let total = window.viewport_size().width;
         let (sidebar, panel) = self.column_widths(window);
         let (raw, (min, max), room) = match side {
             Side::Sidebar => (start + dx, SIDEBAR_RANGE, total - panel - px(EDITOR_MIN)),
             Side::Panel => (start - dx, PANEL_RANGE, total - sidebar - px(EDITOR_MIN)),
             Side::Editor => {
-                let room = self.editor_split_width(window);
-                let min = px(180.).max(room * 0.2).min(room / 2.);
+                let room = extent;
+                let min = px(120.).max(room * 0.1).min(room / 2.);
                 (start + dx, (min.as_f32(), (room - min).as_f32()), room)
             }
         };
@@ -233,11 +262,11 @@ impl WorkspaceView {
                 }
             }
             Side::Editor => {
-                let fraction = (width / self.editor_split_width(window)).clamp(0.2, 0.8);
+                let fraction = (width / extent).clamp(0.1, 0.9);
                 if let Some(open) = &mut self.open
                     && let Some(panes) = &mut open.panes
                 {
-                    panes.fraction = fraction;
+                    panes.layout.set_fraction(node, fraction);
                 }
             }
         }

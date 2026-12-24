@@ -274,6 +274,13 @@ struct Focused {
     _cursor_subscription: Subscription,
 }
 
+pub(crate) struct ViewPosition {
+    id: Option<BlockId>,
+    part: Option<presenter::Part>,
+    offset: usize,
+    text: String,
+}
+
 pub struct Editor {
     workspace: Arc<Workspace>,
     path: WorkspacePath,
@@ -317,6 +324,8 @@ pub struct Editor {
     selected_node: Option<BlockId>,
     text_drag_anchor: Option<BlockId>,
     text_drag_start: Option<usize>,
+    text_drag_pointer: Option<Point<Pixels>>,
+    text_drag_scroll_task: Option<Task<()>>,
     text_selection: Option<selected_input::TextSelection>,
     sync_picker: Option<sync_picker::SyncPicker>,
     /// 点在图片上：`(块, 这一段里的第几张)`。只给这张图画选中框，不给整块上底色
@@ -488,6 +497,8 @@ impl Editor {
             selected_node: None,
             text_drag_anchor: None,
             text_drag_start: None,
+            text_drag_pointer: None,
+            text_drag_scroll_task: None,
             text_selection: None,
             sync_picker: None,
             selected_image: None,
@@ -650,10 +661,9 @@ impl Editor {
             self.doc.can_undo()
         } else if action.as_any().is::<DocRedo>() {
             self.doc.can_redo()
-        } else if action.as_any().is::<EditLink>()
-            || action.as_any().is::<FormatInline>()
-            || action.as_any().is::<OpenCharacterPalette>()
-        {
+        } else if action.as_any().is::<FormatInline>() {
+            self.focused.is_some() || self.text_selection.is_some()
+        } else if action.as_any().is::<EditLink>() || action.as_any().is::<OpenCharacterPalette>() {
             self.focused.is_some()
         } else if let Some(action) = action.as_any().downcast_ref::<ConvertBlock>() {
             let Some(focused) = &self.focused else { return false };
@@ -707,6 +717,113 @@ impl Editor {
     }
 
     /// 给索引用的快照：路径、源文本、磁盘指纹。
+    pub(crate) fn mirror_block(
+        &self,
+        editor: Entity<Editor>,
+        pane: u64,
+        block: BlockId,
+        source: String,
+        cx: &mut App,
+    ) -> AnyElement {
+        if self.doc.blocks().find(block).is_some_and(|block| block.kind == BlockKind::MathBlock) {
+            return self.render_math_block(&source, cx);
+        }
+        let mut states = std::collections::HashMap::new();
+        if let Some(service) = &self.images {
+            for formula in aero_core::highlight::inline_formulas(&source) {
+                let state = service.update(cx, |service, cx| {
+                    service.math(
+                        &formula.latex,
+                        false,
+                        self.appearance.body_font_size,
+                        self.scale,
+                        cx.theme().foreground,
+                        cx,
+                    )
+                });
+                states.insert(formula.latex, state);
+            }
+        }
+        preview::markdown(
+            SharedString::from(format!("mirror-rich:{pane}:{}", block.0)),
+            source.into(),
+            self.text_view_style(cx),
+            preview::PreviewContext {
+                state: self.preview.clone(),
+                editor,
+                block,
+                reveal: self.reveal_generation,
+                origin: Some(self.path.clone()),
+            },
+        )
+        .plugin(math_ui::MirrorFormula {
+            states,
+            scale: self.scale,
+            line_height: self.appearance.body_font_size * BODY_LINE_HEIGHT,
+        })
+        .into_any_element()
+    }
+
+    pub(crate) fn mirror_fragments(&self) -> Vec<(BlockId, String)> {
+        self.doc
+            .blocks()
+            .roots
+            .iter()
+            .filter(|block| !matches!(block.kind, BlockKind::Marker | BlockKind::FrontMatter))
+            .map(|block| (block.id, self.doc.slice(self.doc.content_range(block)).to_string()))
+            .collect()
+    }
+
+    pub(crate) fn swap_viewport(
+        &mut self,
+        scroll: &mut ScrollHandle,
+        cursor: &mut Option<ViewPosition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.focused.as_ref().map(|f| ViewPosition {
+            id: f.id,
+            part: self.presenter_for(f.id, &f.range).map(|key| key.part),
+            offset: f.textarea.read(cx).cursor(),
+            text: self.doc.slice(f.range.clone()).to_string(),
+        });
+        let target = cursor.take();
+        *cursor = current;
+        self.exit_edit(cx);
+        std::mem::swap(&mut self.scroll, scroll);
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.ensure_current_parse();
+                let at = target
+                    .and_then(|saved| {
+                        let unit = this.units.iter().find(|unit| Some(unit.id) == saved.id)?;
+                        let range = unit
+                            .selection_parts(&this.doc)
+                            .into_iter()
+                            .find(|(key, _)| Some(key.part) == saved.part)
+                            .map(|(_, range)| range)
+                            .unwrap_or_else(|| unit.range.clone());
+                        let text = this.doc.slice(range.clone()).to_string();
+                        let mut offset = saved.offset;
+                        if let Some(edit) = text_ops::minimal_edit(0, &saved.text, &text) {
+                            offset = if offset >= edit.range.end {
+                                offset.saturating_add_signed(edit.delta())
+                            } else if offset > edit.range.start {
+                                edit.range.start + edit.text.len()
+                            } else {
+                                offset
+                            };
+                        }
+                        Some(range.start + clamp_to_char_boundary(&text, offset))
+                    })
+                    .unwrap_or(this.doc.len());
+                this.focus_at(at, None, window, cx);
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
     pub fn index_snapshot(&self) -> (WorkspacePath, String, FileStamp) {
         let projected =
             self.pending_cut_snapshot().and_then(|(doc, tokens)| restore_pending_cuts(&doc, &tokens).ok());
@@ -826,6 +943,15 @@ impl Editor {
         // 定位到折叠着的 callout：展开它，高亮褪去后也保持展开
         if self.doc.blocks().find(id).is_some_and(|b| matches!(b.kind, BlockKind::Callout { .. })) {
             self.callout_folds.insert(id, true);
+            let parent = self.doc.range_of(self.doc.blocks().find(id).expect("revealed callout"));
+            for (_, block) in
+                self.doc.blocks().iter().filter(|(_, block)| matches!(block.kind, BlockKind::Callout { .. }))
+            {
+                let range = self.doc.range_of(block);
+                if parent.start <= range.start && range.end <= parent.end {
+                    self.callout_folds.insert(block.id, true);
+                }
+            }
         }
         self.reveal_generation += 1;
         self.reveal = Some(id);
@@ -1089,6 +1215,31 @@ impl Editor {
                     return;
                 }
                 BlockKind::Callout { .. } => {
+                    if let Some((key, body)) =
+                        self.units[ix].selection_parts(&self.doc).into_iter().find(|(key, body)| {
+                            matches!(
+                                key.part,
+                                presenter::Part::Nested(..)
+                                    | presenter::Part::NestedCell(..)
+                                    | presenter::Part::NestedTitle(..)
+                            ) && body.start <= range.start + cursor
+                                && range.start + cursor <= body.end
+                        })
+                    {
+                        let local = range.start + cursor - body.start;
+                        self.focus_range(
+                            body,
+                            Some(key.id),
+                            !matches!(
+                                key.part,
+                                presenter::Part::NestedCell(..) | presenter::Part::NestedTitle(..)
+                            ),
+                            local,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
                     if let Some(parts) = callout_edit_parts(&text) {
                         let (part, local, nl) = if cursor <= parts.title.end || parts.body.is_empty() {
                             (parts.title.clone(), cursor.clamp(parts.title.start, parts.title.end), false)
@@ -1707,9 +1858,80 @@ impl Editor {
             .map(|(id, _)| *id)
     }
 
+    fn stop_text_drag(&mut self) {
+        self.text_drag_anchor = None;
+        self.text_drag_pointer = None;
+        self.text_drag_scroll_task = None;
+    }
+
+    fn text_drag_scroll_delta(&self, position: Point<Pixels>) -> Pixels {
+        let bounds = self.scroll.bounds();
+        if bounds.size.height <= px(0.) || position.x < bounds.left() || position.x > bounds.right() {
+            return px(0.);
+        }
+        let margin = px(32.).min(bounds.size.height / 4.);
+        if position.y < bounds.top() + margin {
+            (bounds.top() + margin - position.y).min(px(24.))
+        } else if position.y > bounds.bottom() - margin {
+            -(position.y - bounds.bottom() + margin).min(px(24.))
+        } else {
+            px(0.)
+        }
+    }
+
+    fn scroll_text_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.text_drag_scroll_task.is_some() {
+            return;
+        }
+        self.text_drag_scroll_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let active = this
+                    .update_in(cx, |this, window, cx| {
+                        let Some(position) =
+                            this.text_drag_pointer.filter(|_| this.text_drag_anchor.is_some())
+                        else {
+                            return false;
+                        };
+                        if this.io.suspended || this.input_composing(window, cx) {
+                            return false;
+                        }
+                        let delta = this.text_drag_scroll_delta(position);
+                        let before = this.scroll.offset();
+                        let max = this.scroll.max_offset().y.max(px(0.));
+                        let offset = point(before.x, (before.y + delta).clamp(-max, px(0.)));
+                        if offset.y != before.y {
+                            this.scroll.set_offset(offset);
+                            cx.notify();
+                        }
+                        let bounds = this.scroll.bounds();
+                        let inside = point(
+                            position.x,
+                            position.y.clamp(bounds.top() + px(1.), bounds.bottom() - px(1.)),
+                        );
+                        this.track_text_drag(
+                            &MouseMoveEvent {
+                                position: inside,
+                                pressed_button: Some(MouseButton::Left),
+                                modifiers: Modifiers::default(),
+                            },
+                            window,
+                            cx,
+                        );
+                        this.text_drag_pointer = Some(position);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn track_text_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
-            self.text_drag_anchor = None;
+            self.stop_text_drag();
             return;
         }
         let Some(anchor) = self.text_drag_anchor else { return };
@@ -1721,6 +1943,10 @@ impl Editor {
         if selecting.is_none() && self.text_selection.is_none() && self.focused_block_id() != Some(anchor) {
             return;
         }
+        self.text_drag_pointer = Some(event.position);
+        if self.text_drag_scroll_delta(event.position) != px(0.) {
+            self.scroll_text_drag(window, cx);
+        }
         let Some(head) = self.unit_under_pointer(event.position).and_then(|id| self.unit_index(id)) else {
             return;
         };
@@ -1728,19 +1954,12 @@ impl Editor {
             && let Some(end) = self.text_position_at(event.position, cx)
             && self.units[anchor_index.min(head)..=anchor_index.max(head)]
                 .iter()
-                .all(|unit| unit.selection_range(&self.doc).is_some())
+                .all(|unit| !unit.selection_parts(&self.doc).is_empty())
         {
-            if head == anchor_index {
-                if self.text_selection.is_some() {
-                    self.clear_text_selection(cx);
-                    self.focus_unit(anchor_index, end - self.units[anchor_index].range.start, window, cx);
-                    if let Some(f) = &self.focused {
-                        let range = start.min(end) - f.range.start..start.max(end) - f.range.start;
-                        f.textarea.update(cx, |input, cx| {
-                            input.set_selected_range_with_direction(range, end < start, cx)
-                        });
-                    }
-                }
+            let same_input = self.presenters.values().any(|p| {
+                p.range.start <= start && start <= p.range.end && p.range.start <= end && end <= p.range.end
+            });
+            if same_input && self.text_selection.is_none() {
                 return;
             }
             self.select_text_range(start, end, window, cx);
@@ -1963,7 +2182,8 @@ impl Editor {
             && let Some(id) = f.id
             && !self.source_blocks.contains(&id)
         {
-            let prefix = aero_core::containers::continuation(&self.doc, id);
+            let content_id = self.presenter_for(Some(id), &f.range).map_or(id, presenter::Key::content_id);
+            let prefix = aero_core::containers::continuation(&self.doc, content_id);
             let old = self.doc.slice(f.range.clone()).to_string();
             let textarea = f.textarea.clone();
             let current = textarea.read(cx).value();
@@ -2482,6 +2702,12 @@ impl Editor {
         if let Some(key) = self.presenter_key_of(&f.textarea) {
             match key.part {
                 presenter::Part::CalloutTitle => return self.enter_callout_body(key.id, window, cx),
+                presenter::Part::Nested(..)
+                | presenter::Part::NestedCell(..)
+                | presenter::Part::NestedTitle(..) => {
+                    cx.propagate();
+                    return;
+                }
                 presenter::Part::Cell(row, col) => {
                     return self.move_table_cell(key.id, row + 1, col, window, cx);
                 }
@@ -3414,6 +3640,7 @@ impl Editor {
     fn install_document(&mut self, doc: Document, stamp: FileStamp, cx: &mut Context<Self>) {
         self.clear_text_selection(cx);
         self.text_drag_start = None;
+        self.stop_text_drag();
         self.invalidate_pending_cuts(cx);
         self.io.strict_save = false;
         self.wiki = None;
@@ -3780,7 +4007,7 @@ impl Editor {
         )
     }
 
-    fn text_view_style(&self, cx: &App) -> TextViewStyle {
+    pub(crate) fn text_view_style(&self, cx: &App) -> TextViewStyle {
         let theme = cx.theme();
         let radius = theme.semantic_tokens().radius.md;
         let base = px(self.appearance.body_font_size);
@@ -4447,6 +4674,170 @@ impl Editor {
             .into_any_element()
     }
 
+    fn render_callout_child(&self, owner: BlockId, block: &Block, cx: &mut Context<Self>) -> AnyElement {
+        let key = presenter::Key { id: owner, part: presenter::Part::Nested(block.id) };
+        match &block.kind {
+            BlockKind::List { ordered, start } => {
+                let rows: Vec<_> = block
+                    .children
+                    .iter()
+                    .filter(|item| matches!(item.kind, BlockKind::ListItem { .. }))
+                    .enumerate()
+                    .map(|(index, item)| {
+                        let marker =
+                            if *ordered { format!("{}.", start + index as u32) } else { "•".into() };
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_2()
+                            .child(div().flex_none().child(marker))
+                            .child(
+                                v_flex().flex_1().min_w_0().gap_2().children(
+                                    item.children
+                                        .iter()
+                                        .filter(|b| b.kind != BlockKind::Marker)
+                                        .map(|b| self.render_callout_child(owner, b, cx)),
+                                ),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                v_flex().w_full().gap_2().children(rows).into_any_element()
+            }
+            BlockKind::CodeFence { .. } if self.presenters.contains_key(&key) => div()
+                .w_full()
+                .p_3()
+                .bg(cx.theme().muted)
+                .font_family(cx.theme().mono_font_family.clone())
+                .children(self.render_presenter(key, cx))
+                .into_any_element(),
+            BlockKind::Table => {
+                let source = self.doc.slice(self.doc.content_range(block)).to_string();
+                let prefix = aero_core::containers::continuation(&self.doc, block.id);
+                let rows = table::parse_prefixed(&source, &prefix)
+                    .map(|grid| {
+                        grid.data_rows()
+                            .enumerate()
+                            .map(|(row, cells)| {
+                                let cols: Vec<_> = cells
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(column, _)| {
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p_2()
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .children(self.render_presenter(
+                                                presenter::Key {
+                                                    id: owner,
+                                                    part: presenter::Part::NestedCell(block.id, row, column),
+                                                },
+                                                cx,
+                                            ))
+                                            .into_any_element()
+                                    })
+                                    .collect();
+                                h_flex().w_full().items_stretch().children(cols).into_any_element()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                v_flex().w_full().children(rows).into_any_element()
+            }
+            BlockKind::Paragraph | BlockKind::Heading { .. } if self.presenters.contains_key(&key) => {
+                div().w_full().children(self.render_presenter(key, cx)).into_any_element()
+            }
+            BlockKind::Callout { kind, title: name, fold } => {
+                let (label, _, color) = preview::appearance(kind, cx);
+                let name = name.as_deref().unwrap_or(label).to_owned();
+                let title = presenter::Key { id: owner, part: presenter::Part::NestedTitle(block.id) };
+                let open = self.highlight == Some(owner) || self.callout_open(block.id, *fold);
+                let id = block.id;
+                let fold = *fold;
+                let selector = name.clone();
+                let body_name = name.clone();
+                v_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_2()
+                    .border_l_2()
+                    .border_color(color)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("callout-title-{selector}"))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        self.render_presenter(title, cx)
+                                            .unwrap_or_else(|| div().child(label).into_any_element()),
+                                    ),
+                            )
+                            .when(fold != aero_core::Fold::None, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!("nested-fold:{}", id.0)))
+                                        .ghost()
+                                        .xsmall()
+                                        .debug_selector(move || format!("callout-toggle-{name}"))
+                                        .label(if open { "−" } else { "+" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_callout(id, fold, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(open, |el| {
+                        el.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .debug_selector(move || format!("callout-body-{body_name}"))
+                                .children(
+                                    block
+                                        .children
+                                        .iter()
+                                        .filter(|b| b.kind != BlockKind::Marker)
+                                        .map(|b| self.render_callout_child(owner, b, cx)),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
+            kind if kind.is_container() => v_flex()
+                .w_full()
+                .gap_2()
+                .children(
+                    block
+                        .children
+                        .iter()
+                        .filter(|b| b.kind != BlockKind::Marker)
+                        .map(|b| self.render_callout_child(owner, b, cx)),
+                )
+                .into_any_element(),
+            _ => {
+                let source = aero_core::containers::local_source(&self.doc, block.id).unwrap_or_default();
+                preview::markdown(
+                    SharedString::from(format!("callout-rich:{}:{}", owner.0, block.id.0)),
+                    source.into(),
+                    self.text_view_style(cx),
+                    preview::PreviewContext {
+                        state: self.preview.clone(),
+                        editor: cx.entity(),
+                        block: owner,
+                        reveal: self.reveal_generation,
+                        origin: None,
+                    },
+                )
+                .into_any_element()
+            }
+        }
+    }
+
     fn render_callout_block(&self, block: &Block, cx: &mut Context<Self>) -> AnyElement {
         let range = self.doc.content_range(block);
         let src = self.doc.slice(range.clone()).to_string();
@@ -4474,6 +4865,28 @@ impl Editor {
             Some(text)
         } else if editing_body {
             Some(self.render_textarea(None, cx))
+        } else if self.presenters.keys().any(|key| {
+            key.id == id
+                && matches!(
+                    key.part,
+                    presenter::Part::Nested(..)
+                        | presenter::Part::NestedCell(..)
+                        | presenter::Part::NestedTitle(..)
+                )
+        }) {
+            Some(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .children(
+                        block
+                            .children
+                            .iter()
+                            .filter(|b| b.kind != BlockKind::Marker)
+                            .map(|child| self.render_callout_child(id, child, cx)),
+                    )
+                    .into_any_element(),
+            )
         } else {
             // 正文里有列表、代码这类结构：浏览时照常渲染，点进去编辑这一段源码
             let body_click = body_abs.clone();
@@ -4962,6 +5375,7 @@ impl Render for Editor {
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 this.clear_navigation(cx);
                 this.clear_text_selection(cx);
+                this.stop_text_drag();
                 this.text_drag_anchor = (event.button == MouseButton::Left && !event.modifiers.alt)
                     .then(|| this.unit_under_pointer(event.position))
                     .flatten();
@@ -5071,7 +5485,13 @@ impl Render for Editor {
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 this.preview_modifiers(event.modifiers, cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.show_toolbar_now(cx)))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.stop_text_drag();
+                    this.show_toolbar_now(cx);
+                }),
+            )
             .child(
                 // 左内边距多留 gutter 的宽度：块行向左伸出去画 `⠿ +`，正文仍是设置的列宽
                 v_flex()
@@ -5117,6 +5537,15 @@ impl Render for Editor {
                     |_, _, _| (),
                     move |_, _, window, _| {
                         let track = editor.clone();
+                        let release = editor.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase.capture()
+                                && event.button == MouseButton::Left
+                                && let Some(editor) = release.upgrade()
+                            {
+                                editor.update(cx, |this, _| this.stop_text_drag());
+                            }
+                        });
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase.capture()
                                 && let Some(editor) = track.upgrade()

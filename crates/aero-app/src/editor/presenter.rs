@@ -15,6 +15,9 @@ pub(super) enum Part {
     CalloutTitle,
     CalloutBody,
     Cell(usize, usize),
+    Nested(BlockId),
+    NestedCell(BlockId, usize, usize),
+    NestedTitle(BlockId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -26,6 +29,13 @@ pub(super) struct Key {
 impl Key {
     pub fn unit(id: BlockId) -> Self {
         Key { id, part: Part::Unit }
+    }
+
+    pub(super) fn content_id(self) -> BlockId {
+        match self.part {
+            Part::Nested(id) | Part::NestedCell(id, ..) | Part::NestedTitle(id) => id,
+            _ => self.id,
+        }
     }
 }
 
@@ -97,6 +107,9 @@ impl Editor {
         }
         let focused = self.focused.as_ref().map(|f| f.textarea.clone());
         self.presenters.retain(|key, p| live.contains(key) || focused.as_ref() == Some(&p.textarea));
+        if self.text_selection.is_some() {
+            self.sync_text_selection(cx);
+        }
     }
 
     fn presenter_specs(&self, cx: &App) -> Vec<Spec> {
@@ -140,6 +153,24 @@ impl Editor {
                             true,
                             Extra::default(),
                         ));
+                    } else {
+                        for (key, range) in unit
+                            .selection_parts(&self.doc)
+                            .into_iter()
+                            .filter(|(key, _)| key.part != Part::CalloutTitle)
+                        {
+                            let code = self
+                                .doc
+                                .blocks()
+                                .find(key.content_id())
+                                .is_some_and(|block| matches!(block.kind, BlockKind::CodeFence { .. }));
+                            specs.push(spec(
+                                key,
+                                range,
+                                !matches!(key.part, Part::NestedCell(..) | Part::NestedTitle(..)),
+                                Extra { code, ..Default::default() },
+                            ));
+                        }
                     }
                 }
                 BlockKind::Table => {
@@ -167,7 +198,7 @@ impl Editor {
     }
 
     /// 这一段按文字画。独占一段的图片、笔记和 PDF 嵌入单独渲染。
-    fn presents_text(text: &str) -> bool {
+    pub(super) fn presents_text(text: &str) -> bool {
         let trimmed = text.trim();
         !preview::is_image_embed(trimmed)
             && !preview::is_note_embed(trimmed)
@@ -306,7 +337,7 @@ impl Editor {
         let link_styles = |links: &[(Range<usize>, String)]| -> Vec<LinkStyle> {
             links.iter().map(|(_, url)| self.preview_link_style(url, cx)).collect()
         };
-        let block = self.doc.blocks().find(key.id);
+        let block = self.doc.blocks().find(key.content_id());
         let prose = key.part == Part::Unit
             && block.is_some_and(|b| {
                 matches!(
@@ -345,12 +376,12 @@ impl Editor {
         {
             return;
         }
-        let mut analysis = self.body_analysis(Some(key.id), &text, selection.clone());
+        let mut analysis = self.body_analysis(Some(key.content_id()), &text, selection.clone());
         if p.extra.code {
             analysis = aero_core::markup::analyze("");
             analysis.conceal = aero_core::containers::prefix_ranges(
                 &text,
-                &aero_core::containers::continuation(&self.doc, key.id),
+                &aero_core::containers::continuation(&self.doc, key.content_id()),
             );
         }
         let links = analysis.links.clone();
@@ -525,8 +556,10 @@ impl Editor {
     /// 正在编辑代码块里的代码：不配对括号、不弹链接和标签补全，控件里的文字已经没有围栏可供判断。
     pub(super) fn editing_code(&self) -> bool {
         let Some(f) = self.focused.as_ref() else { return false };
-        let unit = f.id.and_then(|id| self.units.iter().find(|u| u.id == id));
-        unit.is_some_and(|u| matches!(u.kind, BlockKind::CodeFence { .. }) && u.range != f.range)
+        let content = self.presenter_for(f.id, &f.range).map(Key::content_id).or(f.id);
+        content.and_then(|id| self.doc.blocks().find(id)).is_some_and(|block| {
+            matches!(block.kind, BlockKind::CodeFence { .. }) && self.doc.content_range(block) != f.range
+        })
     }
 
     pub(super) fn editable_fence_body(&self, id: BlockId, info: &str, text: &str) -> Option<Range<usize>> {
@@ -840,7 +873,7 @@ pub(super) fn simple_quote(text: &str) -> bool {
 }
 
 /// 按段落判断独立嵌入，避免把与文字混排的 PDF 误当成渲染块。
-fn has_rich_block(text: &str) -> bool {
+pub(super) fn has_rich_block(text: &str) -> bool {
     aero_core::parse(text).blocks.iter().any(|block| {
         let source = &text[block.range.clone()];
         aero_core::rich_content::pdf_embed(source).is_some()

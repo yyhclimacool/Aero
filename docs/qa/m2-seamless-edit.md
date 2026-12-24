@@ -145,6 +145,44 @@ cargo test --locked -p aero-app -- cross_text_
 bash scripts/check-m1.sh
 ```
 
+## 表格与简单 callout 跨控件选区（2026-12-23）
+
+表格单元格和简单 callout 标题 / 正文已加入字符选区；指针使用实际 presenter 区间，同一控件内保留原生选区，跨控件后同步高亮，`⇧↑↓` 按控件的视觉位置扩展。复制同表格的格子以 Tab / 换行分隔，同 callout 部件以换行分隔；不复制隐藏的容器前缀。
+
+替换、删除、字符剪切和纯文本输入只改可编辑正文，保留表格分隔行、格子边界和 callout 标记；输入的竖线转义，换行在单元格内规范化为空格。选空的格子 / callout 部件保留外壳，未选中属性与块身份不改；操作独立撤销。IME 预编辑仍保留原 Document，提交才替换。新增 5 项真实事件回归，覆盖双向格子拖选、callout 标题 / 正文、跨表格到段落、竖线、键盘跨行与 Unicode 预编辑；同时复跑原字符选区并修正 EOF 的 Shift 箭头退化。
+
+本机停放窗口核对浅色跨单元格替换、深色 callout 两端保留和撤销，未操作系统剪贴板。停放窗口不显示活动选区，因此完整原生高亮 / IME、复杂 callout、只读富内容、跨屏自动滚动和跨控件格式工具条仍未完成专项验收。
+
+- [浅色跨单元格替换](file:///tmp/aero-ui/shots/view/cross-control-native-light~145.png)
+- [深色 callout 替换](file:///tmp/aero-ui/shots/view/callout-control-native-dark~146.png)
+
+```sh
+cargo test --locked -p aero-app -- cross_control_
+cargo test --locked -p aero-app -- cross_character
+cargo test --locked -p aero-app -- shift_arrows_preserve_character_endpoints_at_block_edges
+```
+
+## 长文选区与复杂 callout 续作（2026-12-24）
+
+- 字符拖选增加 32 pt 边缘带，按 16 ms 周期持续滚动，单步最多 24 pt；不改文档正文，松手（含编辑区外）、重载与新拖选停止任务。视口仍按需挂载，新 presenter 恢复文档级选区，不为高亮挂载整篇。复制与替换读取完整 Document 的部件，未挂载的中间块不遗漏。
+- 跨控件工具条提供粗体 / 斜体 / 删除线 / 行内代码，保留键盘入口；各正文独立格式化，一次撤销，不包裹块间标记，围栏代码正文不套行内格式。跨控件链接、颜色及块转换仍未覆盖。
+- 复杂 callout 按真实子块区间挂载列表文字、围栏代码、表格单元格和嵌套标题，替换保留列表 / 围栏 / 表格外壳及原块身份；代码按字面复制。嵌套折叠独立，搜索展开在高亮褪去后保留。点击嵌套标题改为仅编辑该标题，不再编辑父 callout 的整段源码；旧回归保留折叠、撤销、磁盘和单位数量断言，按新控件契约核对焦点。
+- 新增 5 项回归覆盖滚入视口的高亮、未挂载中间块复制、持续滚动及释放、复杂容器替换、跨控件格式和已有格式保护；原 callout 21 项定向回归通过。首轮发现嵌套折叠 / 搜索展开的退化，已修正并复跑。
+
+本机停放窗口核对跨屏持续滚动与释放后停止，前后隔离笔记 SHA-256 相同；复杂 callout 的代码到表格替换及撤销、跨段落格式与工具条核对双主题。停放窗口不画活动高亮，不计为原生高亮 / 系统 IME 矩阵。只读富内容、超大单块、任意复杂结构组合、跨控件链接 / 颜色 / 转换仍需专项收尾。
+
+- [复杂 callout 替换](file:///tmp/aero-ui/shots/view/complex-callout-replace-light~158.png)
+- [跨段落工具条与加粗](file:///tmp/aero-ui/shots/view/cross-format-two-blocks-dark~162.png)
+- [跨屏持续滚动](file:///tmp/aero-ui/shots/view/long-drag-scrolled~165.png)
+- [释放后停止](file:///tmp/aero-ui/shots/view/long-drag-released~166.png)
+
+```sh
+cargo test --locked -p aero-app -- long_character_
+cargo test --locked -p aero-app -- complex_callout_selection
+cargo test --locked -p aero-app -- cross_character_toolbar
+cargo test --locked -p aero-app -- callout
+```
+
 ## 已知限制
 
 - 行内代码与正文同字号（等宽字体），不再像旧预览那样缩小到 0.875。

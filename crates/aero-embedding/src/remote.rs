@@ -14,6 +14,7 @@ pub struct RemoteEmbedder {
     endpoint: String,
     model: String,
     key: Option<String>,
+    dimension: usize,
 }
 
 fn endpoint(endpoint: &str, model: &str) -> Result<Url, String> {
@@ -41,6 +42,18 @@ fn endpoint(endpoint: &str, model: &str) -> Result<Url, String> {
 
 impl RemoteEmbedder {
     pub fn new(address: &str, model: &str, key: Option<&str>) -> Result<Self, String> {
+        Self::with_dimension(address, model, key, DIMENSION)
+    }
+
+    pub fn with_dimension(
+        address: &str,
+        model: &str,
+        key: Option<&str>,
+        dimension: usize,
+    ) -> Result<Self, String> {
+        if !(1..=4096).contains(&dimension) {
+            return Err("远程向量维度须为 1–4096 的整数".into());
+        }
         let endpoint = endpoint(address, model)?.to_string();
         if key.is_some_and(|key| {
             key.is_empty()
@@ -55,7 +68,21 @@ impl RemoteEmbedder {
             .timeout_global(Some(Duration::from_secs(20)))
             .build()
             .into();
-        Ok(Self { agent, endpoint, model: model.to_owned(), key: key.map(str::to_owned) })
+        Ok(Self { agent, endpoint, model: model.to_owned(), key: key.map(str::to_owned), dimension })
+    }
+
+    pub fn cache_id_for_dimension(address: &str, model: &str, dimension: usize) -> Result<String, String> {
+        if !(1..=4096).contains(&dimension) {
+            return Err("远程向量维度须为 1–4096 的整数".into());
+        }
+        let endpoint = endpoint(address, model)?;
+        let mut hash = Sha256::new();
+        hash.update(endpoint.as_str());
+        hash.update([0]);
+        hash.update(model);
+        hash.update([0]);
+        hash.update(dimension.to_string());
+        Ok(format!("remote-openai-{:x}", hash.finalize()))
     }
 
     pub fn embed(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
@@ -66,7 +93,7 @@ impl RemoteEmbedder {
             return Ok(Vec::new());
         }
         let body =
-            json!({"model": self.model, "input": texts, "dimensions": DIMENSION, "encoding_format": "float"})
+            json!({"model": self.model, "input": texts, "dimensions": self.dimension, "encoding_format": "float"})
                 .to_string();
         let mut request = self.agent.post(&self.endpoint).header("Content-Type", "application/json");
         if let Some(key) = &self.key {
@@ -90,20 +117,15 @@ impl RemoteEmbedder {
             return Err("远程推理响应超过 2 MiB".into());
         }
         let value = serde_json::from_slice(&bytes).map_err(|_| "远程推理响应不是有效 JSON")?;
-        parse_vectors(value, texts.len())
+        parse_vectors(value, texts.len(), self.dimension)
     }
 
     pub fn cache_id(address: &str, model: &str) -> Result<String, String> {
-        let endpoint = endpoint(address, model)?;
-        let mut hash = Sha256::new();
-        hash.update(endpoint.as_str());
-        hash.update([0]);
-        hash.update(model);
-        Ok(format!("remote-openai-{:x}", hash.finalize()))
+        Self::cache_id_for_dimension(address, model, DIMENSION)
     }
 }
 
-fn parse_vectors(response: Value, count: usize) -> Result<Vec<Vec<f32>>, String> {
+fn parse_vectors(response: Value, count: usize, dimension: usize) -> Result<Vec<Vec<f32>>, String> {
     let entries = response["data"].as_array().ok_or("远程响应缺少向量列表")?;
     if entries.len() != count {
         return Err("远程向量数量与请求不符".into());
@@ -120,8 +142,8 @@ fn parse_vectors(response: Value, count: usize) -> Result<Vec<Vec<f32>>, String>
         }
         let values = entry["embedding"]
             .as_array()
-            .filter(|values| values.len() == DIMENSION)
-            .ok_or("远程向量必须为 384 维")?;
+            .filter(|values| values.len() == dimension)
+            .ok_or_else(|| format!("远程向量必须为 {dimension} 维"))?;
         let mut vector: Vec<f32> = values
             .iter()
             .map(|value| {
@@ -168,6 +190,73 @@ mod tests {
     }
 
     #[test]
+    fn remote_dimension_is_explicit_bounded_and_separates_cache() {
+        let url = "https://example.com/embeddings";
+        assert!(RemoteEmbedder::with_dimension(url, "model", None, 768).is_ok());
+        for invalid in [0, 4097] {
+            assert!(RemoteEmbedder::with_dimension(url, "model", None, invalid).is_err());
+        }
+        assert_ne!(
+            RemoteEmbedder::cache_id_for_dimension(url, "model", 384).unwrap(),
+            RemoteEmbedder::cache_id_for_dimension(url, "model", 768).unwrap()
+        );
+    }
+
+    #[test]
+    fn remote_requests_and_validates_the_configured_dimension() {
+        use std::io::{BufRead, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/embeddings", server.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes).unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["dimensions"], 768);
+            let body = json!({"data": [{"index": 0, "embedding": vec![1.; 768]}]}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let vectors = RemoteEmbedder::with_dimension(&endpoint, "model", None, 768)
+            .unwrap()
+            .embed(&["synthetic".into()])
+            .unwrap();
+        assert_eq!(vectors[0].len(), 768);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn remote_dimension_rejects_mismatched_invalid_vectors() {
+        for values in [vec![1.; 384], vec![0.; 768], vec![f64::MAX; 768]] {
+            assert!(parse_vectors(json!({"data": [{"index": 0, "embedding": values}]}), 1, 768).is_err());
+        }
+        let vectors =
+            parse_vectors(json!({"data": [{"index": 0, "embedding": vec![2.; 4096]}]}), 1, 4096).unwrap();
+        assert_eq!(vectors[0].len(), 4096);
+        assert!((vectors[0].iter().map(|value| value * value).sum::<f32>() - 1.).abs() < 0.0001);
+        assert!(
+            RemoteEmbedder::cache_id_for_dimension("https://example.com/embeddings", "model", 0).is_err()
+        );
+    }
+
+    #[test]
     fn remote_cache_identity_separates_endpoints_and_model_tiers() {
         let first = RemoteEmbedder::cache_id("https://example.com/embeddings", "tier-a").unwrap();
         assert_eq!(first, RemoteEmbedder::cache_id("https://example.com/embeddings", "tier-a").unwrap());
@@ -188,6 +277,7 @@ mod tests {
         let vectors = parse_vectors(
             json!({"data": [{"index": 1, "embedding": second}, {"index": 0, "embedding": first}]}),
             2,
+            DIMENSION,
         )
         .unwrap();
         assert_eq!(vectors.len(), 2);
@@ -198,9 +288,9 @@ mod tests {
             json!({"data": [{"index": 0, "embedding": vec![0.; DIMENSION]}]}),
             json!({"data": [{"index": 0, "embedding": vec![1.; DIMENSION - 1]}]}),
         ] {
-            assert!(parse_vectors(response, 1).is_err());
+            assert!(parse_vectors(response, 1, DIMENSION).is_err());
         }
-        assert!(parse_vectors(json!({"data": [{"index": 0, "embedding": vec![1.; DIMENSION]}, {"index": 0, "embedding": vec![1.; DIMENSION]}]}), 2).is_err());
+        assert!(parse_vectors(json!({"data": [{"index": 0, "embedding": vec![1.; DIMENSION]}, {"index": 0, "embedding": vec![1.; DIMENSION]}]}), 2, DIMENSION).is_err());
     }
 
     #[test]

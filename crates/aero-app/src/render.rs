@@ -140,6 +140,38 @@ trait Renderer {
 
 struct Images;
 
+pub(crate) fn print_media(
+    source: Source,
+    bytes: &[u8],
+    text_system: Arc<TextSystem>,
+) -> Result<Vec<u8>, String> {
+    let image = match &source {
+        Source::Formula { latex, .. } => Math.rasterize(
+            &Request { kind: Kind::Math, source: source.clone(), size: 16, scale: 200 },
+            latex.as_bytes(),
+            32,
+        )?,
+        Source::Diagram { source, dark, font } => rich::diagram(source, *dark, font, text_system, 480)?,
+        Source::Pdf { page, .. } => rich::PdfPage::new(bytes.to_vec(), *page, 480)?.rasterize()?,
+        Source::File(path) => return print_image(path.clone(), bytes),
+    };
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?;
+    Ok(encoded.into_inner())
+}
+
+pub(crate) fn print_image(path: WorkspacePath, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let request = Request { kind: Kind::Image, source: Source::File(path), size: 480, scale: 100 };
+    let image = Images.rasterize(&request, bytes, 480)?;
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?;
+    Ok(encoded.into_inner())
+}
+
 impl Renderer for Images {
     /// 只等比缩小、不放大：原图比目标窄时保持原尺寸，由元素按自然宽度显示。
     fn rasterize(&self, request: &Request, bytes: &[u8], target: u32) -> Result<RgbaImage, String> {

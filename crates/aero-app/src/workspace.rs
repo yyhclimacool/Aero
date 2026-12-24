@@ -113,6 +113,8 @@ pub struct WorkspaceView {
     references_again: bool,
     next_tab_id: u64,
     tab_scroll: ScrollHandle,
+    pane_views: std::collections::HashMap<u64, tabs::PaneView>,
+    pane_owners: std::collections::HashMap<u64, u64>,
     /// 标签页上的重命名 / 修改标题输入框
     tab_name_edit: Option<tabs::TabNameEdit>,
     /// 上次交给系统的窗口标题（窗口菜单、调度中心里显示）
@@ -241,6 +243,8 @@ impl WorkspaceView {
             references_again: false,
             next_tab_id: 0,
             tab_scroll: ScrollHandle::new(),
+            pane_views: std::collections::HashMap::new(),
+            pane_owners: std::collections::HashMap::new(),
             tab_name_edit: None,
             window_title: String::new(),
             state,
@@ -1816,6 +1820,7 @@ impl WorkspaceView {
                 || (!is_history && e.is_deleted())
                 || (!protected && matches!(e.save_state(), SaveState::Failed(_)))
         }) {
+            crate::updates::cancel_pending(cx);
             if let Some(op) = self.pending_operation.take()
                 && let PendingOperation::File(op) = op.operation
             {
@@ -1899,6 +1904,8 @@ impl WorkspaceView {
             log::debug!("workspace close: services stopped after {:?}", started.elapsed());
             let _ = this.update_in(cx, |this, window, cx| {
                 this.open = None;
+                this.pane_views.clear();
+                this.pane_owners.clear();
                 log::debug!("workspace close: session released after {:?}", started.elapsed());
                 this.session_closing = false;
                 this.io_task = None;
@@ -1919,7 +1926,12 @@ impl WorkspaceView {
                     }
                     PendingOperation::CloseWorkspace => {}
                     PendingOperation::CloseWindow => window.remove_window(),
-                    PendingOperation::Quit => cx.quit(),
+                    PendingOperation::Quit => {
+                        if let Err(error) = crate::updates::confirm_saved_quit(cx) {
+                            window.push_notification(Notification::error(error).title("更新取消"), cx);
+                        }
+                        cx.quit();
+                    }
                     PendingOperation::Rename { .. } | PendingOperation::File(_) => unreachable!(),
                 }
                 cx.notify();
@@ -2278,73 +2290,188 @@ impl WorkspaceView {
             .when(self.mcp_review.visible, |panel| panel.child(self.render_mcp_review(cx)))
     }
 
-    fn render_editor_area(&self, open: &WorkspaceSession, cx: &mut Context<Self>) -> impl IntoElement {
-        let background = cx.theme().background;
-        if let Some(panes) = open.panes {
-            let pane = |side: tabs::EditorPane, cx: &mut Context<Self>| {
-                let id = panes.tab(side);
-                let tab = open.tabs.iter().find(|tab| tab.id == id);
+    fn render_editor_layout(
+        &self,
+        layout: &tabs::EditorLayout,
+        panes: &tabs::EditorPanes,
+        open: &WorkspaceSession,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match layout {
+            tabs::EditorLayout::Leaf { pane, tab: id } => {
+                let side = *pane;
+                let tab = open.tabs.iter().find(|tab| tab.id == *id);
+                let owner = self.pane_owners.get(id).copied().unwrap_or(side);
                 let body = match tab.and_then(|tab| tab.editor.as_ref()) {
+                    Some(editor) if owner != side => {
+                        let rows: Vec<_> = editor
+                            .read(cx)
+                            .mirror_fragments()
+                            .into_iter()
+                            .map(|(block, source)| {
+                                let editor = editor.clone();
+                                div()
+                                    .id(("mirror-block", block.0))
+                                    .debug_selector(move || format!("mirror-block:{}", block.0))
+                                    .w_full()
+                                    .child(editor.update(cx, |e, cx| {
+                                        e.mirror_block(editor.clone(), side, block, source, cx)
+                                    }))
+                                    .capture_any_mouse_down(cx.listener(
+                                        move |_, event: &MouseDownEvent, window, cx| {
+                                            if event.button != MouseButton::Left {
+                                                return;
+                                            }
+                                            cx.stop_propagation();
+                                            let editor = editor.clone();
+                                            cx.on_next_frame(window, move |_, window, cx| {
+                                                cx.on_next_frame(window, move |_, window, cx| {
+                                                    editor
+                                                        .update(cx, |e, cx| e.focus_block(block, window, cx))
+                                                })
+                                            });
+                                        },
+                                    ))
+                                    .into_any_element()
+                            })
+                            .collect();
+                        let scroll =
+                            self.pane_views.get(&side).map(|view| view.scroll.clone()).unwrap_or_default();
+                        div()
+                            .id(("editor-mirror", side))
+                            .debug_selector(|| "editor-mirror".into())
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .child(v_flex().w_full().p_6().gap_3().children(rows))
+                            .into_any_element()
+                    }
                     Some(editor) => editor.clone().into_any_element(),
-                    None if tab.and_then(|tab| tab.path(cx)).is_some() => div()
-                        .p_6()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("正在读取笔记…")
-                        .into_any_element(),
+                    None if tab.and_then(|tab| tab.path(cx)).is_some() => {
+                        div().p_6().child("正在读取笔记…").into_any_element()
+                    }
                     None => self.render_empty_tab(open, cx).into_any_element(),
                 };
-                let name =
-                    if side == tabs::EditorPane::Left { "editor-pane-left" } else { "editor-pane-right" };
-                let fraction =
-                    if side == tabs::EditorPane::Left { panes.fraction } else { 1. - panes.fraction };
+                let label = if side == 0 {
+                    "editor-pane-left"
+                } else if side == 1 {
+                    "editor-pane-right"
+                } else {
+                    "editor-pane-extra"
+                };
                 v_flex()
-                    .id(name)
-                    .debug_selector(move || name.into())
-                    .flex_basis(relative(fraction))
-                    .flex_grow(0.)
-                    .flex_shrink(1.)
+                    .id(("editor-pane", side))
+                    .debug_selector(move || format!("editor-pane:{side}"))
+                    .size_full()
                     .min_w_0()
-                    .h_full()
+                    .min_h_0()
                     .border_t_2()
                     .border_color(if panes.active == side { cx.theme().ring } else { cx.theme().border })
+                    .can_drop(|value, _, _| value.is::<tabs::TabDrag>())
+                    .on_drop(cx.listener(move |this, drag: &tabs::TabDrag, window, cx| {
+                        cx.stop_propagation();
+                        this.assign_editor_pane(side, drag.id, window, cx);
+                    }))
                     .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         if event.button == MouseButton::Left
-                            && let Some(open) = &this.open
-                            && let Some(index) = open.tabs.iter().position(|tab| tab.id == id)
-                            && open.active != index
+                            && this
+                                .open
+                                .as_ref()
+                                .and_then(|open| open.panes.as_ref())
+                                .is_some_and(|panes| panes.active != side)
                         {
-                            this.activate_tab(index, window, cx);
+                            this.activate_editor_pane(side, window, cx);
                         }
                     }))
-                    .children(self.render_note_breadcrumb(
-                        open,
-                        tab.and_then(|tab| tab.path(cx)).cloned(),
-                        cx,
-                    ))
-                    .child(div().flex_1().min_h(px(0.)).child(body))
-            };
-            return h_flex()
-                .size_full()
-                .bg(background)
-                .child(pane(tabs::EditorPane::Left, cx))
-                .child(
-                    div()
-                        .id("editor-divider")
-                        .debug_selector(|| "editor-divider".into())
-                        .flex_none()
-                        .w(px(4.))
-                        .h_full()
-                        .cursor_col_resize()
-                        .bg(cx.theme().border)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                this.start_editor_split(event, window, cx)
-                            }),
-                        ),
-                )
-                .child(pane(tabs::EditorPane::Right, cx))
-                .into_any_element();
+                    .child(
+                        v_flex()
+                            .debug_selector(move || label.into())
+                            .size_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .children(self.render_note_breadcrumb(
+                                open,
+                                tab.and_then(|tab| tab.path(cx)).cloned(),
+                                cx,
+                            ))
+                            .child(div().flex_1().min_h_0().child(body)),
+                    )
+                    .into_any_element()
+            }
+            tabs::EditorLayout::Split { node, vertical, fraction, first, second } => {
+                let node = *node;
+                let vertical = *vertical;
+                let fraction = *fraction;
+                let extent = std::rc::Rc::new(std::cell::Cell::new(px(0.)));
+                let measured = extent.clone();
+                div()
+                    .flex()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .when(vertical, |el| el.flex_col())
+                    .when(!vertical, |el| el.flex_row())
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let (Some(first), Some(last)) = (bounds.first(), bounds.last()) {
+                            measured.set(if vertical {
+                                last.bottom() - first.top()
+                            } else {
+                                last.right() - first.left()
+                            });
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex_basis(relative(fraction))
+                            .flex_grow(0.)
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .min_h_0()
+                            .when(vertical, |el| el.w_full())
+                            .when(!vertical, |el| el.h_full())
+                            .child(self.render_editor_layout(first, panes, open, cx)),
+                    )
+                    .child(
+                        div()
+                            .id(("editor-divider", node))
+                            .debug_selector(move || {
+                                if node == 2 {
+                                    "editor-divider".into()
+                                } else {
+                                    format!("editor-divider:{node}")
+                                }
+                            })
+                            .flex_none()
+                            .bg(cx.theme().border)
+                            .when(vertical, |el| el.h(px(4.)).w_full().cursor_row_resize())
+                            .when(!vertical, |el| el.w(px(4.)).h_full().cursor_col_resize())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    this.start_pane_resize(node, vertical, fraction, extent.get(), event, cx);
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_basis(relative(1. - fraction))
+                            .flex_grow(0.)
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .min_h_0()
+                            .when(vertical, |el| el.w_full())
+                            .when(!vertical, |el| el.h_full())
+                            .child(self.render_editor_layout(second, panes, open, cx)),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_editor_area(&self, open: &WorkspaceSession, cx: &mut Context<Self>) -> impl IntoElement {
+        let background = cx.theme().background;
+        if let Some(panes) = open.panes.as_ref() {
+            return self.render_editor_layout(&panes.layout, panes, open, cx);
         }
         let body = match open.editor() {
             Some(editor) => editor.clone().into_any_element(),
@@ -2546,6 +2673,11 @@ impl Render for WorkspaceView {
                     .on_action(cx.listener(Self::on_toggle_sidebar))
                     .on_action(cx.listener(Self::on_toggle_panel))
                     .on_action(cx.listener(Self::on_split_editor))
+                    .on_action(cx.listener(Self::on_split_same_editor))
+                    .on_action(cx.listener(Self::on_split_editor_vertical))
+                    .on_action(cx.listener(Self::on_split_active_horizontal))
+                    .on_action(cx.listener(Self::on_split_active_vertical))
+                    .on_action(cx.listener(Self::on_close_editor_pane))
                     .on_action(cx.listener(Self::on_close_editor_split))
                     .on_action(cx.listener(Self::on_focus_other_editor))
                     .on_action(cx.listener(Self::on_new_tab))
@@ -3148,6 +3280,8 @@ mod tests {
                 references_again: false,
                 next_tab_id: 1,
                 tab_scroll: gpui_kit::ScrollHandle::new(),
+                pane_views: std::collections::HashMap::new(),
+                pane_owners: std::collections::HashMap::new(),
                 tab_name_edit: None,
                 window_title: String::new(),
                 focus_handle,
@@ -3863,6 +3997,96 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn print_markup_uses_rendered_content_and_only_workspace_images(cx: &mut TestAppContext) {
+        let (dir, _data, workspace) = open(cx, Some("# Title\n\n**bold**\n"));
+        std::fs::create_dir(dir.path().join("a.assets")).unwrap();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .save(dir.path().join("a.assets/image.png"))
+            .unwrap();
+        let source = "# Title\n\n**bold**\n\n| A | B |\n| --- | --- |\n| one | two |\n\n![local](a.assets/image.png)\n\n![remote](https://example.com/a.png)\n";
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            let html = super::export::print_markup(
+                &open.workspace,
+                &WorkspacePath::new("a.md").unwrap(),
+                source,
+                cx.text_system().clone(),
+            )
+            .unwrap();
+            assert!(html.contains("<h1>Title</h1>") && html.contains("<strong>bold</strong>"));
+            assert!(html.contains("<table>") && html.contains("<td>two</td>"));
+            assert!(html.contains("data:image/png;base64,"));
+            assert!(!html.contains("https://example.com"));
+            assert!(html.contains("remote"));
+            open.search.read(cx).close_blocking();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn print_markup_resolves_unicode_encoded_attachment_paths(cx: &mut TestAppContext) {
+        let (dir, _data, workspace) = open(cx, Some("body\n"));
+        std::fs::create_dir(dir.path().join("a.assets")).unwrap();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .save(dir.path().join("a.assets/图片.png"))
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            let html = super::export::print_markup(
+                &open.workspace,
+                &WorkspacePath::new("a.md").unwrap(),
+                "![本地](a.assets/图片.png)\n",
+                cx.text_system().clone(),
+            )
+            .unwrap();
+            assert!(html.contains("data:image/png;base64,"), "{html}");
+            open.search.read(cx).close_blocking();
+        });
+    }
+
+    #[gpui_kit::test]
+    fn print_markup_renders_math_mermaid_and_local_pdf_pages_without_changing_notes(cx: &mut TestAppContext) {
+        let (dir, _data, workspace) = open(cx, Some("body\n"));
+        std::fs::write(dir.path().join("page.pdf"), crate::render::two_page_pdf()).unwrap();
+        let source = "# Title\n\ninline $x^2$ formula\n\n$$\\frac{a}{b}$$\n\n```mermaid\nflowchart LR\nA --> B\n```\n\n![[page.pdf#page=2]]\n";
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            let html = super::export::print_markup(
+                &open.workspace,
+                &WorkspacePath::new("a.md").unwrap(),
+                source,
+                cx.text_system().clone(),
+            )
+            .unwrap();
+            assert_eq!(html.matches("data:image/png;base64,").count(), 4, "公式、图表和 PDF 页面应离线渲染");
+            use base64::Engine as _;
+            for encoded in html.split("data:image/png;base64,").skip(1) {
+                let encoded = encoded.split('"').next().unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+                let image = image::load_from_memory(&bytes).unwrap();
+                assert!(image.width() <= 480, "实际 PNG 也必须限定纸张宽度：{}", image.width());
+            }
+            assert!(html.contains("inline") && html.contains("formula"));
+            assert!(!html.contains("flowchart LR") && !html.contains("![[page.pdf"));
+            assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), "body\n");
+            open.search.read(cx).close_blocking();
+        });
+    }
+
+    #[test]
+    fn print_parts_preserve_table_rows_and_cell_markup_for_native_layout() {
+        let html = "<h1>T</h1><table><thead><tr><th>A</th><th><strong>B</strong></th></tr></thead><tbody><tr><td>one</td><td>two</td></tr></tbody></table><p>end</p>";
+        let parts = super::export::print_parts(html);
+        assert_eq!(parts.len(), 3);
+        let super::export::PrintPart::Table(rows) = &parts[1] else {
+            panic!("表格必须交给原生行列排版");
+        };
+        assert_eq!(rows, &[vec!["A", "<strong>B</strong>"], vec!["one", "two"]]);
+    }
+
     #[gpui_kit::test]
     fn print_command_is_available_for_an_open_note(cx: &mut TestAppContext) {
         let (_dir, _data, workspace) = open(cx, Some("print source\n"));

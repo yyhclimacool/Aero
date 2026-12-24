@@ -58,6 +58,7 @@ pub struct SemanticPlan {
 pub struct SemanticIndex {
     workspace: Arc<Workspace>,
     col: Option<Collection>,
+    dimension: usize,
     db: Connection,
     committed: (usize, usize),
     live_paths: Option<HashSet<WorkspacePath>>,
@@ -78,6 +79,13 @@ fn config(db: &Connection) -> rusqlite::Result<Option<(i64, String)>> {
         Ok((r.get(0)?, r.get(1)?))
     })
     .optional()
+}
+
+fn cache_model(model_id: &str, dimension: usize) -> Result<String, String> {
+    if !(1..=4096).contains(&dimension) {
+        return Err("semantic vector dimension must be between 1 and 4096".into());
+    }
+    Ok(format!("{model_id}:{dimension}"))
 }
 
 fn committed_stats(db: &Connection) -> rusqlite::Result<(usize, usize)> {
@@ -134,8 +142,10 @@ impl SemanticSnapshot {
         workspace: Arc<Workspace>,
         data_dir: &Path,
         model_id: &str,
+        dimension: usize,
         scratch: &Path,
     ) -> Result<Self, String> {
+        let model_id = cache_model(model_id, dimension)?;
         let dir = data_dir.join(workspace.id()).join("semantic");
         let metadata = dir.join("metadata.sqlite");
         if !metadata.is_file() {
@@ -178,7 +188,15 @@ impl SemanticSnapshot {
             Collection::open(&scratch.join("vectors").to_string_lossy(), Some(&options)).map_err(error)?;
         let committed = committed_stats(&db).map_err(error)?;
         let live_paths = Some(workspace.notes().map_err(error)?.into_iter().collect());
-        Ok(Self(SemanticIndex { workspace, col: Some(col), db, committed, live_paths, writer: None }))
+        Ok(Self(SemanticIndex {
+            workspace,
+            col: Some(col),
+            dimension,
+            db,
+            committed,
+            live_paths,
+            writer: None,
+        }))
     }
 
     /// Counts notes and chunks published by the index writer.
@@ -211,8 +229,13 @@ fn copy_vector_files(source: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 impl SemanticIndex {
-    pub fn open(workspace: Arc<Workspace>, data_dir: &Path, model_id: &str) -> Result<Self, String> {
-        Self::open_interruptible(workspace, data_dir, model_id, true, || false)?
+    pub fn open(
+        workspace: Arc<Workspace>,
+        data_dir: &Path,
+        model_id: &str,
+        dimension: usize,
+    ) -> Result<Self, String> {
+        Self::open_interruptible(workspace, data_dir, model_id, dimension, true, || false)?
             .ok_or_else(|| "semantic open unexpectedly cancelled".into())
     }
 
@@ -221,9 +244,11 @@ impl SemanticIndex {
         workspace: Arc<Workspace>,
         data_dir: &Path,
         model_id: &str,
+        dimension: usize,
         recover: bool,
         cancel: impl Fn() -> bool,
     ) -> Result<Option<Self>, String> {
+        let model_id = cache_model(model_id, dimension)?;
         if cancel() {
             return Ok(None);
         }
@@ -267,7 +292,7 @@ impl SemanticIndex {
                 col.close().map_err(error)?;
                 fs::remove_dir_all(&vector_dir).map_err(error)?;
             }
-            create_collection(&vector_dir, &options)?
+            create_collection(&vector_dir, &options, dimension)?
         } else {
             existing.ok_or_else(|| {
                 "semantic vector cache is missing; refusing to trust existing metadata".to_owned()
@@ -293,7 +318,8 @@ impl SemanticIndex {
             tx.commit().map_err(error)?;
         }
         let committed = committed_stats(&db).map_err(error)?;
-        let mut index = Self { workspace, col: Some(col), db, committed, live_paths: None, writer: None };
+        let mut index =
+            Self { workspace, col: Some(col), dimension, db, committed, live_paths: None, writer: None };
         if cancel() || (recover && !index.clean_obsolete_interruptible(None, &cancel)?) {
             return Ok(None);
         }
@@ -436,7 +462,7 @@ impl SemanticIndex {
                 return Ok(false);
             }
             for vector in batch {
-                validate_vector(vector)?;
+                validate_vector(vector, self.dimension)?;
             }
         }
         let Some(bytes) = self.read_note(&plan.path)? else {
@@ -617,7 +643,7 @@ impl SemanticIndex {
         query: &FtsQuery,
         cancel: impl Fn() -> bool,
     ) -> Result<Vec<SearchHit>, String> {
-        validate_vector(vector)?;
+        validate_vector(vector, self.dimension)?;
         if cancel() || query.limit == 0 || self.committed.1 == 0 {
             return Ok(Vec::new());
         }
@@ -887,7 +913,11 @@ impl Drop for SemanticIndex {
     }
 }
 
-fn create_collection(dir: &Path, options: &CollectionOptions) -> Result<Collection, String> {
+fn create_collection(
+    dir: &Path,
+    options: &CollectionOptions,
+    dimension: usize,
+) -> Result<Collection, String> {
     let mut schema = CollectionSchema::builder("aero_semantic");
     for name in ["version", "title", "body"] {
         schema = schema.add_field(FieldSchema::new(name, DataType::String, false, 0).map_err(error)?);
@@ -899,7 +929,7 @@ fn create_collection(dir: &Path, options: &CollectionOptions) -> Result<Collecti
         .add_vector_field(
             "embedding",
             DataType::VectorFp32,
-            SEMANTIC_DIMENSION as u32,
+            dimension as u32,
             IndexParams::hnsw(MetricType::Cosine, 16, 100).map_err(error)?,
         )
         .build()
@@ -911,9 +941,9 @@ fn version(fingerprint: u64) -> String {
     format!("{fingerprint:016x}")
 }
 
-fn validate_vector(vector: &[f32]) -> Result<(), String> {
-    if vector.len() != SEMANTIC_DIMENSION || vector.iter().any(|v| !v.is_finite()) {
-        return Err(format!("expected {SEMANTIC_DIMENSION} finite semantic vector values"));
+fn validate_vector(vector: &[f32], dimension: usize) -> Result<(), String> {
+    if vector.len() != dimension || vector.iter().any(|v| !v.is_finite()) {
+        return Err(format!("expected {dimension} finite semantic vector values"));
     }
     if vector.iter().all(|v| *v == 0.0) {
         return Err("cosine vector must be nonzero".into());
@@ -1077,7 +1107,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("workspace")).unwrap();
         let workspace = Arc::new(Workspace::open(dir.path().join("workspace")).unwrap());
-        let index = SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "test-model").unwrap();
+        let index = SemanticIndex::open(
+            workspace.clone(),
+            &dir.path().join("data"),
+            "test-model",
+            SEMANTIC_DIMENSION,
+        )
+        .unwrap();
         (dir, workspace, index)
     }
 
@@ -1104,7 +1140,9 @@ mod tests {
         assert!(hits.iter().all(|h| h.score > 0.99));
         index.flush().unwrap();
         drop(index);
-        let mut index = SemanticIndex::open(workspace, &dir.path().join("data"), "test-model").unwrap();
+        let mut index =
+            SemanticIndex::open(workspace, &dir.path().join("data"), "test-model", SEMANTIC_DIMENSION)
+                .unwrap();
         assert_eq!(index.stats(), (1, 2));
         assert!(index.prepare_note(&plan.path).unwrap().is_none());
         put(&mut index, "a.md", "replacement\n", 1);
@@ -1117,6 +1155,67 @@ mod tests {
         index.remove_note(&plan.path).unwrap();
         assert_eq!(index.stats(), (0, 0));
         assert_eq!(index.collection().stats().unwrap().doc_count, 0);
+    }
+
+    #[test]
+    fn configured_dimension_indexes_queries_reopens_and_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("notes")).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path().join("notes")).unwrap());
+        let data = dir.path().join("data");
+        let mut index = SemanticIndex::open(workspace.clone(), &data, "test-model", 768).unwrap();
+        let path = WorkspacePath::new("note.md").unwrap();
+        fs::write(path.to_fs(workspace.root()), "synthetic passage #topic").unwrap();
+        let plan = index.prepare_note(&path).unwrap().unwrap();
+        let mut vector = vec![0.; 768];
+        vector[767] = 1.;
+        assert!(index.commit_note(&plan, &[vector.clone()]).unwrap());
+        let query = FtsQuery::parse("meaning #topic");
+        assert_eq!(index.search(&vector, &query).unwrap()[0].path, path);
+        for invalid in [vec![1.; 384], vec![0.; 768], vec![f32::NAN; 768]] {
+            assert!(index.search(&invalid, &query).is_err());
+            assert!(index.commit_note(&plan, &[invalid]).is_err());
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let snapshot =
+            SemanticSnapshot::open(workspace.clone(), &data, "test-model", 768, scratch.path()).unwrap();
+        assert_eq!(snapshot.search(&vector, &query).unwrap()[0].path, path);
+        assert!(snapshot.search(&vec![1.; 384], &query).is_err());
+        drop(snapshot);
+        drop(index);
+        let index = SemanticIndex::open(workspace, &data, "test-model", 768).unwrap();
+        assert_eq!(index.stats(), (1, 1));
+        assert_eq!(index.search(&vector, &query).unwrap()[0].path, path);
+    }
+
+    #[test]
+    fn configured_dimension_change_resets_only_semantic_cache() {
+        let (dir, workspace, mut index) = setup();
+        put(&mut index, "note.md", "keep source", 0);
+        let data = dir.path().join("data");
+        let sentinel = data.join(workspace.id()).join("fts-sentinel");
+        fs::write(&sentinel, "untouched").unwrap();
+        assert!(SemanticIndex::open(workspace.clone(), &data, "test-model", 768).is_err());
+        let scratch = tempfile::tempdir().unwrap();
+        assert!(SemanticSnapshot::open(workspace.clone(), &data, "test-model", 768, scratch.path()).is_err());
+        assert_eq!(index.stats(), (1, 1));
+        drop(index);
+        let index = SemanticIndex::open(workspace.clone(), &data, "test-model", 768).unwrap();
+        assert_eq!(index.stats(), (0, 0));
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "untouched");
+        assert_eq!(fs::read_to_string(workspace.root().join("note.md")).unwrap(), "keep source");
+    }
+
+    #[test]
+    fn configured_dimension_rejects_invalid_sizes_before_creating_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("notes")).unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path().join("notes")).unwrap());
+        let data = dir.path().join("data");
+        for dimension in [0, 4097] {
+            assert!(SemanticIndex::open(workspace.clone(), &data, "test-model", dimension).is_err());
+            assert!(!data.exists());
+        }
     }
 
     #[test]
@@ -1339,11 +1438,16 @@ mod tests {
         put(&mut index, "a.md", "keep source", 0);
         let sentinel = dir.path().join("data").join(workspace.id()).join("fts-sentinel");
         fs::write(&sentinel, "untouched").unwrap();
-        assert!(SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "different").is_err());
+        assert!(
+            SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "different", SEMANTIC_DIMENSION)
+                .is_err()
+        );
         assert_eq!(index.stats(), (1, 1));
         assert_eq!(index.search(&unit(0), &FtsQuery::new("x")).unwrap().len(), 1);
         drop(index);
-        let index = SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "different").unwrap();
+        let index =
+            SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "different", SEMANTIC_DIMENSION)
+                .unwrap();
         assert_eq!(index.stats(), (0, 0));
         assert_eq!(fs::read_to_string(sentinel).unwrap(), "untouched");
         assert_eq!(fs::read_to_string(workspace.root().join("a.md")).unwrap(), "keep source");
@@ -1355,7 +1459,14 @@ mod tests {
         let data = dir.path().join("data");
         let note = put(&mut writer, "note.md", "Saved passage #topic/child", 0);
         let scratch = tempfile::tempdir().unwrap();
-        let reader = SemanticSnapshot::open(workspace.clone(), &data, "test-model", scratch.path()).unwrap();
+        let reader = SemanticSnapshot::open(
+            workspace.clone(),
+            &data,
+            "test-model",
+            SEMANTIC_DIMENSION,
+            scratch.path(),
+        )
+        .unwrap();
         assert_eq!(reader.stats(), (1, 1));
         let mut query = FtsQuery::parse("meaning #topic");
         query.note_id = Some(note.path.to_string());
@@ -1373,18 +1484,33 @@ mod tests {
         let legacy_writer = Connection::open(cache.join("metadata.sqlite")).unwrap();
         legacy_writer.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
         let busy_scratch = tempfile::tempdir().unwrap();
-        let busy = SemanticSnapshot::open(workspace.clone(), &data, "test-model", busy_scratch.path());
+        let busy = SemanticSnapshot::open(
+            workspace.clone(),
+            &data,
+            "test-model",
+            SEMANTIC_DIMENSION,
+            busy_scratch.path(),
+        );
         assert!(busy.is_err(), "the leftover gate does not authorize copying an older live writer");
         drop(legacy_writer);
 
         // Older caches have no snapshot lock and can still be opened when quiescent.
         fs::remove_file(cache.join(SNAPSHOT_LOCK)).unwrap();
         let legacy_scratch = tempfile::tempdir().unwrap();
-        let latest =
-            SemanticSnapshot::open(workspace.clone(), &data, "test-model", legacy_scratch.path()).unwrap();
+        let latest = SemanticSnapshot::open(
+            workspace.clone(),
+            &data,
+            "test-model",
+            SEMANTIC_DIMENSION,
+            legacy_scratch.path(),
+        )
+        .unwrap();
         assert_eq!(latest.search(&unit(0), &query).unwrap()[0].path, updated.path);
         let bad_scratch = tempfile::tempdir().unwrap();
-        assert!(SemanticSnapshot::open(workspace, &data, "wrong-model", bad_scratch.path()).is_err());
+        assert!(
+            SemanticSnapshot::open(workspace, &data, "wrong-model", SEMANTIC_DIMENSION, bad_scratch.path())
+                .is_err()
+        );
     }
 
     fn paragraphs(prefix: &str) -> String {
@@ -1495,8 +1621,13 @@ mod tests {
         assert!(!index.commit_note_interruptible(&plan, &vectors, cancel_on(&calls, 11)).unwrap());
         assert_eq!(index.collection().stats().unwrap().doc_count, 65);
         drop(index);
-        let mut index =
-            SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "test-model").unwrap();
+        let mut index = SemanticIndex::open(
+            workspace.clone(),
+            &dir.path().join("data"),
+            "test-model",
+            SEMANTIC_DIMENSION,
+        )
+        .unwrap();
         assert_eq!(index.collection().stats().unwrap().doc_count, 1);
         assert_eq!(journal_count(&index), 1);
         assert!(index.prepare_note(&plan.path).unwrap().is_some());
@@ -1584,6 +1715,7 @@ mod tests {
             workspace.clone(),
             &dir.path().join("data"),
             "test-model",
+            SEMANTIC_DIMENSION,
             false,
             || false,
         )
@@ -1596,6 +1728,7 @@ mod tests {
             workspace.clone(),
             &dir.path().join("data"),
             "test-model",
+            SEMANTIC_DIMENSION,
             true,
             || {
                 calls.set(calls.get() + 1);
@@ -1612,6 +1745,7 @@ mod tests {
             workspace,
             &dir.path().join("data"),
             "test-model",
+            SEMANTIC_DIMENSION,
             true,
             || false,
         )
@@ -1655,7 +1789,9 @@ mod tests {
             assert_eq!(journal_count(&index), if at <= 4 { 200 } else { 136 });
             assert_eq!(index.stats(), (0, 0));
             drop(index);
-            let index = SemanticIndex::open(workspace, &dir.path().join("data"), "test-model").unwrap();
+            let index =
+                SemanticIndex::open(workspace, &dir.path().join("data"), "test-model", SEMANTIC_DIMENSION)
+                    .unwrap();
             assert_eq!(journal_count(&index), 0);
             assert_eq!(index.collection().stats().unwrap().doc_count, 0);
         }
@@ -1704,7 +1840,9 @@ mod tests {
         assert!(index.prepare_note(&old.path).unwrap().is_some());
         index.db.execute_batch("DROP TRIGGER fail_publish;").unwrap();
         drop(index);
-        let mut index = SemanticIndex::open(workspace, &dir.path().join("data"), "test-model").unwrap();
+        let mut index =
+            SemanticIndex::open(workspace, &dir.path().join("data"), "test-model", SEMANTIC_DIMENSION)
+                .unwrap();
         assert_eq!(index.collection().stats().unwrap().doc_count, 1);
         assert!(index.commit_note(&plan, &[unit(1)]).unwrap());
         assert_eq!(index.collection().stats().unwrap().doc_count, 1);
@@ -1759,10 +1897,15 @@ mod tests {
         drop(index);
         let vectors = dir.path().join("data").join(workspace.id()).join("semantic/vectors");
         let col = Collection::open(&vectors.to_string_lossy(), None).unwrap();
-        assert!(SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "changed").is_err());
+        assert!(
+            SemanticIndex::open(workspace.clone(), &dir.path().join("data"), "changed", SEMANTIC_DIMENSION)
+                .is_err()
+        );
         assert!(vectors.exists());
         col.close().unwrap();
-        let index = SemanticIndex::open(workspace, &dir.path().join("data"), "test-model").unwrap();
+        let index =
+            SemanticIndex::open(workspace, &dir.path().join("data"), "test-model", SEMANTIC_DIMENSION)
+                .unwrap();
         assert_eq!(index.stats(), (1, 0));
     }
 

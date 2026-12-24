@@ -41,11 +41,21 @@ fn character_point(
     offset: usize,
     cx: &mut VisualTestContext,
 ) -> gpui_kit::Point<gpui_kit::Pixels> {
+    part_point(editor, unit, super::presenter::Part::Unit, offset, cx)
+}
+
+fn part_point(
+    editor: &Entity<Editor>,
+    unit: usize,
+    part: super::presenter::Part,
+    offset: usize,
+    cx: &mut VisualTestContext,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
     use gpui_kit::{EntityInputHandler, point, px};
     cx.update(|window, cx| {
         let e = editor.read(cx);
         let input =
-            e.presenters.get(&super::presenter::Key::unit(e.units[unit].id)).unwrap().textarea.clone();
+            e.presenters.get(&super::presenter::Key { id: e.units[unit].id, part }).unwrap().textarea.clone();
         let bounds = input.read(cx).input_bounds();
         let source = input.read(cx).value();
         let utf16 = source[..offset].encode_utf16().count();
@@ -67,6 +77,264 @@ fn drag_characters(
     cx.simulate_mouse_move(to, Some(gpui_kit::MouseButton::Left), Default::default());
     cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, Default::default());
     settle(cx);
+}
+
+fn drag_points(
+    from: gpui_kit::Point<gpui_kit::Pixels>,
+    to: gpui_kit::Point<gpui_kit::Pixels>,
+    cx: &mut VisualTestContext,
+) {
+    cx.simulate_mouse_down(from, gpui_kit::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(to, Some(gpui_kit::MouseButton::Left), Default::default());
+    cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, Default::default());
+    settle(cx);
+}
+
+#[gpui_kit::test]
+fn cross_control_table_cells_keep_structure_and_undo(cx: &mut TestAppContext) {
+    use super::presenter::Part;
+    let source = "| abcde | uvwxyz |\n| :--- | ---: |\n| one | two |\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    for reverse in [false, true] {
+        let from = part_point(&editor, 0, Part::Cell(0, 0), 2, cx);
+        let to = part_point(&editor, 0, Part::Cell(0, 1), 3, cx);
+        drag_points(if reverse { to } else { from }, if reverse { from } else { to }, cx);
+        cx.simulate_keystrokes("cmd-c");
+        cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("cde\tuvw")));
+        cx.simulate_input("新");
+        settle(cx);
+        assert_eq!(text(&editor, cx), "| ab新 | xyz |\n| :--- | ---: |\n| one | two |\n");
+        cx.simulate_keystrokes("cmd-z");
+        settle(cx);
+        assert_eq!(text(&editor, cx), source);
+    }
+}
+
+#[gpui_kit::test]
+fn cross_control_callout_title_body_preserve_markers(cx: &mut TestAppContext) {
+    use super::presenter::Part;
+    let source = "> [!note] abcde\n> uvwxyz\n\nlast\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let from = part_point(&editor, 0, Part::CalloutTitle, 2, cx);
+    let to = part_point(&editor, 0, Part::CalloutBody, "> uvw".len(), cx);
+    drag_points(from, to, cx);
+    cx.simulate_keystrokes("cmd-c");
+    cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("cde\nuvw")));
+    cx.simulate_input("新");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "> [!note] ab新\n> xyz\n\nlast\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn cross_control_table_to_paragraph_escapes_input_and_keeps_empty_cells(cx: &mut TestAppContext) {
+    use super::presenter::Part;
+    let source = "| abcde | second |\n| --- | --- |\n| third | fourth |\n\nuvwxyz\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let from = part_point(&editor, 0, Part::Cell(0, 0), 2, cx);
+    let to = character_point(&editor, 1, 3, cx);
+    drag_points(from, to, cx);
+    cx.simulate_input("|");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "| ab\\| |  |\n| --- | --- |\n|  |  |\n\nxyz\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn cross_control_shift_extends_between_table_rows(cx: &mut TestAppContext) {
+    use super::presenter::Part;
+    let source = "| abcde | second |\n| --- | --- |\n| uvwxyz | fourth |\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let at = part_point(&editor, 0, Part::Cell(0, 0), 2, cx);
+    cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(at, gpui_kit::MouseButton::Left, Default::default());
+    cx.simulate_keystrokes("shift-down");
+    cx.update(|_, cx| assert!(editor.read(cx).text_selection.is_some(), "跨行应保持字符端点"));
+    cx.simulate_keystrokes("backspace");
+    settle(cx);
+    assert!(text(&editor, cx).contains("| --- | --- |\n"));
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn cross_control_ime_commit_and_cancel_use_cell_offsets(cx: &mut TestAppContext) {
+    use super::presenter::Part;
+    use gpui_kit::EntityInputHandler;
+    let source = "| ab中😀cd | uvwxyz |\n| --- | --- |\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let from = part_point(&editor, 0, Part::Cell(0, 0), "ab中😀".len(), cx);
+    let to = part_point(&editor, 0, Part::Cell(0, 1), 3, cx);
+    drag_points(from, to, cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| e.replace_and_mark_text_in_range(None, "xin", None, window, cx))
+    });
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+    let input = cx.update(|_, cx| editor.read(cx).focused.as_ref().unwrap().textarea.clone());
+    cx.update(|window, cx| input.update(cx, |input, cx| input.replace_text_in_range(None, "新", window, cx)));
+    settle(cx);
+    assert_eq!(text(&editor, cx), "| ab中😀新 | xyz |\n| --- | --- |\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn cross_character_toolbar_formats_each_selected_body_without_changing_structure(cx: &mut TestAppContext) {
+    let source = "abcde\n\nuvwxyz\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    drag_characters(&editor, (0, 2), (1, 3), cx);
+    assert!(cx.debug_bounds("selection-toolbar").is_some(), "跨控件选区也应有可发现的格式入口");
+    cx.simulate_keystrokes("cmd-b");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "ab**cde**\n\n**uvw**xyz\n");
+    cx.update(|_, cx| assert!(editor.read(cx).text_selection.is_some()));
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn cross_character_formatting_preserves_already_formatted_fragments(cx: &mut TestAppContext) {
+    let source = "**abcde**\n\nuvwxyz\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    drag_characters(&editor, (0, 4), (1, 3), cx);
+    cx.simulate_keystrokes("cmd-b");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "**abcde**\n\n**uvw**xyz\n", "混合选区加粗时不能反向取消已有格式");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn complex_callout_selection_preserves_list_code_and_table_shells(cx: &mut TestAppContext) {
+    let source = "> [!note] Title\n> - abcde\n>\n> ```rust\n> uvw**xyz**\n> ```\n>\n> | A | B |\n> | --- | --- |\n> | one | two |\n\nlast\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let (first, code) = cx.update(|_, cx| {
+        let e = editor.read(cx);
+        let root = e.doc.blocks().find(e.units[0].id).unwrap();
+        let first = root
+            .children
+            .iter()
+            .find(|b| matches!(b.kind, aero_core::BlockKind::List { .. }))
+            .unwrap()
+            .children[0]
+            .children[0]
+            .id;
+        let code = root
+            .children
+            .iter()
+            .find(|b| matches!(b.kind, aero_core::BlockKind::CodeFence { .. }))
+            .unwrap()
+            .id;
+        (first, code)
+    });
+    let from = part_point(&editor, 0, super::presenter::Part::Nested(first), 2, cx);
+    let to = part_point(&editor, 0, super::presenter::Part::Nested(code), "> uvw".len(), cx);
+    drag_points(from, to, cx);
+    cx.simulate_keystrokes("cmd-c");
+    cx.update(|_, cx| assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("cde\nuvw")));
+    cx.simulate_input("新");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source.replace("abcde", "ab新").replace("uvw**xyz**", "**xyz**"));
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn long_character_selection_highlights_newly_mounted_presenters(cx: &mut TestAppContext) {
+    let source = (0..160).map(|index| format!("paragraph {index}\n\n")).collect::<String>();
+    let (_dir, _, _, editor) = open(cx, &source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            let end = e.units[140].range.end;
+            e.select_text_range(3, end, window, cx);
+            e.scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-3000.)));
+            cx.notify();
+        })
+    });
+    settle(cx);
+    cx.update(|_, cx| {
+        let e = editor.read(cx);
+        assert!(e.presenters.len() < e.units.len(), "选区不能取消虚拟化");
+        let selected: Vec<_> = e
+            .presenters
+            .values()
+            .filter(|p| p.range.start > 100 && p.range.end < e.units[140].range.end)
+            .collect();
+        assert!(!selected.is_empty());
+        for p in selected {
+            assert_eq!(
+                p.textarea.read(cx).selected_range(),
+                0..p.range.len(),
+                "滚入视口的选中正文应恢复高亮"
+            );
+        }
+    });
+    cx.simulate_keystrokes("cmd-c");
+    cx.update(|_, cx| {
+        let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert!(copied.starts_with("agraph 0\n\nparagraph 1"));
+        assert!(copied.contains("paragraph 90\n\nparagraph 91"));
+        assert!(copied.ends_with("paragraph 140"));
+    });
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn long_character_drag_scrolls_at_the_edge_and_stops_on_release(cx: &mut TestAppContext) {
+    let source = "abcde\n\n".repeat(160);
+    let (_dir, _, _, editor) = open(cx, &source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let from = character_point(&editor, 0, 2, cx);
+    let bounds = cx.update(|_, cx| editor.read(cx).scroll.bounds());
+    let to = gpui_kit::point(from.x, bounds.bottom() - gpui_kit::px(2.));
+    cx.simulate_mouse_down(from, gpui_kit::MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(to, Some(gpui_kit::MouseButton::Left), Default::default());
+    for _ in 0..12 {
+        cx.executor().advance_clock(Duration::from_millis(32));
+        settle(cx);
+    }
+    let scrolled = cx.update(|_, cx| editor.read(cx).scroll.offset().y);
+    assert!(scrolled < gpui_kit::px(-100.), "保持指针在边缘应继续滚动：{scrolled:?}");
+    cx.update(|_, cx| {
+        let e = editor.read(cx);
+        assert!(e.text_selection.unwrap().range().end > 100);
+    });
+    cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, Default::default());
+    settle(cx);
+    let stopped = cx.update(|_, cx| editor.read(cx).scroll.offset().y);
+    cx.executor().advance_clock(Duration::from_millis(200));
+    settle(cx);
+    assert_eq!(cx.update(|_, cx| editor.read(cx).scroll.offset().y), stopped, "松手必须停止滚动");
+    assert_eq!(text(&editor, cx), source);
 }
 
 #[gpui_kit::test]
@@ -4613,7 +4881,7 @@ fn callout_fold_button_is_keyboard_accessible(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn nested_callouts_keep_independent_folds_and_atomic_source_editing(cx: &mut TestAppContext) {
+fn nested_callouts_keep_independent_folds_and_edit_the_clicked_title(cx: &mut TestAppContext) {
     let source = "> [!note]+ Outer\n> intro\n>\n> > [!tip]- Inner\n> > hidden\n>\n> | A | B |\n> | --- | ---: |\n> | **x** | 2 |\n";
     let (dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -4642,10 +4910,9 @@ fn nested_callouts_keep_independent_folds_and_atomic_source_editing(cx: &mut Tes
     cx.update(|_, cx| {
         let e = editor.read(cx);
         assert_eq!(e.units.len(), 1);
-        let f = e.focused.as_ref().expect("clicking nested content edits the callout body source");
-        assert!(f.enter_newline);
-        let body = &source[source.find('\n').unwrap() + 1..];
-        assert_eq!(f.textarea.read(cx).value(), body.trim_end(), "the title stays a title");
+        let f = e.focused.as_ref().expect("clicking the nested title edits only that title");
+        assert!(!f.enter_newline);
+        assert_eq!(f.textarea.read(cx).value(), "Inner", "the title stays a title");
     });
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();

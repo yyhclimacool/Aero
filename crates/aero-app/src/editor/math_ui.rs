@@ -9,10 +9,64 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::render::State;
+use gpui_kit::base::text::{
+    InlineElement, InlineRenderContext, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast,
+};
+
+pub(super) struct MirrorFormula {
+    pub states: std::collections::HashMap<String, State>,
+    pub scale: f32,
+    pub line_height: f32,
+}
+
+impl MarkdownPlugin for MirrorFormula {
+    fn name(&self) -> &str {
+        "mirror-formula"
+    }
+    fn parse(&self, node: &markdown_ast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        let markdown_ast::Node::InlineMath(math) = node else { return None };
+        Some(
+            MarkdownNode::new("mirror-formula", math.value.clone())
+                .text(math.value.clone())
+                .markdown(cx.node_source(node)?.to_owned()),
+        )
+    }
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        _: &InlineRenderContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<InlineElement> {
+        let latex = node.data::<String>()?;
+        match self.states.get(latex)? {
+            State::Ready { image, pixels, .. } => {
+                let height = (pixels.height as f32 / self.scale).min(self.line_height);
+                let width = pixels.width as f32 / pixels.height.max(1) as f32 * height;
+                Some(
+                    InlineElement::new(
+                        div()
+                            .debug_selector(|| "mirror-inline-formula".into())
+                            .child(img(ImageSource::Render(image.clone())).w(px(width)).h(px(height))),
+                    )
+                    .with_baseline(px(height * 0.8)),
+                )
+            }
+            State::Pending { .. } => Some(InlineElement::new(
+                div()
+                    .debug_selector(|| "mirror-inline-formula".into())
+                    .w(px(self.line_height))
+                    .h(px(self.line_height))
+                    .bg(cx.theme().muted),
+            )),
+            State::Failed(_) => None,
+        }
+    }
+}
 
 impl super::Editor {
     /// `$$…$$` 块。`source` 是块的源码（含定界符）。
-    pub(super) fn render_math_block(&self, source: &str, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_math_block(&self, source: &str, cx: &mut App) -> AnyElement {
         let latex = formula(source);
         let Some(service) = self.images.clone() else { return math_source(source, cx) };
         if latex.is_empty() {

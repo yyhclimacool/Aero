@@ -22,39 +22,188 @@ pub(super) struct TabNameEdit {
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EditorPane {
-    Left,
-    Right,
-}
+pub(super) type EditorPane = u64;
+pub(super) use crate::paths::EditorLayout;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct EditorPanes {
-    pub left: u64,
-    pub right: u64,
+    pub layout: EditorLayout,
     pub active: EditorPane,
-    pub fraction: f32,
 }
 
-impl EditorPanes {
-    pub fn tab(self, pane: EditorPane) -> u64 {
-        match pane {
-            EditorPane::Left => self.left,
-            EditorPane::Right => self.right,
+impl EditorLayout {
+    fn valid(&self) -> bool {
+        fn walk(layout: &EditorLayout, depth: usize, seen: &mut std::collections::HashSet<u64>) -> bool {
+            if depth > 32 || seen.len() >= 63 {
+                return false;
+            }
+            let id = match layout {
+                EditorLayout::Leaf { pane, .. } => *pane,
+                EditorLayout::Split { node, .. } => *node,
+            };
+            if id > u64::MAX - 2 || !seen.insert(id) {
+                return false;
+            }
+            match layout {
+                EditorLayout::Leaf { .. } => true,
+                EditorLayout::Split { first, second, .. } => {
+                    walk(first, depth + 1, seen) && walk(second, depth + 1, seen)
+                }
+            }
+        }
+        walk(self, 0, &mut std::collections::HashSet::new())
+    }
+
+    pub(super) fn leaves(&self) -> Vec<(u64, u64)> {
+        match self {
+            Self::Leaf { pane, tab } => vec![(*pane, *tab)],
+            Self::Split { first, second, .. } => first.leaves().into_iter().chain(second.leaves()).collect(),
         }
     }
 
-    pub fn activate(&mut self, tab: u64) {
-        if tab == self.left {
-            self.active = EditorPane::Left;
-        } else if tab == self.right {
-            self.active = EditorPane::Right;
-        } else {
-            match self.active {
-                EditorPane::Left => self.left = tab,
-                EditorPane::Right => self.right = tab,
+    pub(super) fn tab(&self, pane: u64) -> Option<u64> {
+        match self {
+            Self::Leaf { pane: id, tab } => (*id == pane).then_some(*tab),
+            Self::Split { first, second, .. } => first.tab(pane).or_else(|| second.tab(pane)),
+        }
+    }
+
+    pub(super) fn set_tab(&mut self, pane: u64, tab: u64) -> bool {
+        match self {
+            Self::Leaf { pane: id, tab: target } if *id == pane => {
+                *target = tab;
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => first.set_tab(pane, tab) || second.set_tab(pane, tab),
+        }
+    }
+
+    fn max_id(&self) -> u64 {
+        match self {
+            Self::Leaf { pane, .. } => *pane,
+            Self::Split { node, first, second, .. } => (*node).max(first.max_id()).max(second.max_id()),
+        }
+    }
+
+    pub(super) fn split(&mut self, pane: u64, vertical: bool) -> bool {
+        let next = self.max_id() + 1;
+        self.split_at(pane, vertical, next)
+    }
+
+    fn split_at(&mut self, pane: u64, vertical: bool, next: u64) -> bool {
+        match self {
+            Self::Leaf { pane: id, tab } if *id == pane => {
+                *self = Self::Split {
+                    node: next,
+                    vertical,
+                    fraction: 0.5,
+                    first: Box::new(Self::Leaf { pane, tab: *tab }),
+                    second: Box::new(Self::Leaf { pane: next + 1, tab: *tab }),
+                };
+                true
+            }
+            Self::Leaf { .. } => false,
+            Self::Split { first, second, .. } => {
+                first.split_at(pane, vertical, next) || second.split_at(pane, vertical, next)
             }
         }
+    }
+
+    pub(super) fn set_fraction(&mut self, id: u64, value: f32) -> bool {
+        match self {
+            Self::Split { node, fraction, .. } if *node == id => {
+                *fraction = value.clamp(0.1, 0.9);
+                true
+            }
+            Self::Split { first, second, .. } => {
+                first.set_fraction(id, value) || second.set_fraction(id, value)
+            }
+            Self::Leaf { .. } => false,
+        }
+    }
+
+    pub(super) fn root_split(&self) -> Option<(u64, bool, f32)> {
+        match self {
+            Self::Split { node, vertical, fraction, .. } => Some((*node, *vertical, *fraction)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn map_tabs(&self, map: &impl Fn(u64) -> Option<u64>) -> Option<Self> {
+        match self {
+            Self::Leaf { pane, tab } => Some(Self::Leaf { pane: *pane, tab: map(*tab)? }),
+            Self::Split { node, vertical, fraction, first, second } => {
+                match (first.map_tabs(map), second.map_tabs(map)) {
+                    (Some(first), Some(second)) => Some(Self::Split {
+                        node: *node,
+                        vertical: *vertical,
+                        fraction: if fraction.is_finite() { fraction.clamp(0.1, 0.9) } else { 0.5 },
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    }),
+                    (Some(leaf), None) | (None, Some(leaf)) => Some(leaf),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    pub(super) fn without_pane(self, pane: u64) -> Option<Self> {
+        match self {
+            Self::Leaf { pane: id, .. } if pane == id => None,
+            leaf @ Self::Leaf { .. } => Some(leaf),
+            Self::Split { node, vertical, fraction, first, second } => {
+                match (first.without_pane(pane), second.without_pane(pane)) {
+                    (Some(first), Some(second)) => Some(Self::Split {
+                        node,
+                        vertical,
+                        fraction,
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    }),
+                    (Some(leaf), None) | (None, Some(leaf)) => Some(leaf),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+impl EditorPanes {
+    pub(super) fn new(left: u64, right: u64) -> Self {
+        Self {
+            layout: EditorLayout::Split {
+                node: 2,
+                vertical: false,
+                fraction: 0.5,
+                first: Box::new(EditorLayout::Leaf { pane: 0, tab: left }),
+                second: Box::new(EditorLayout::Leaf { pane: 1, tab: right }),
+            },
+            active: 0,
+        }
+    }
+
+    pub(super) fn activate(&mut self, tab: u64) {
+        if self.layout.tab(self.active) == Some(tab) {
+            return;
+        }
+        if let Some((pane, _)) = self.layout.leaves().into_iter().find(|(_, current)| *current == tab) {
+            self.active = pane;
+        } else {
+            self.layout.set_tab(self.active, tab);
+        }
+    }
+}
+
+pub(super) struct PaneView {
+    pub scroll: ScrollHandle,
+    pub cursor: Option<crate::editor::ViewPosition>,
+}
+
+impl Default for PaneView {
+    fn default() -> Self {
+        Self { scroll: ScrollHandle::new(), cursor: None }
     }
 }
 
@@ -151,8 +300,8 @@ pub(crate) enum OpenIn {
 
 /// 标签条里拖动的标签页
 #[derive(Clone)]
-struct TabDrag {
-    id: u64,
+pub(super) struct TabDrag {
+    pub(super) id: u64,
     title: String,
 }
 
@@ -207,19 +356,12 @@ impl WorkspaceView {
         }
         let left = open.tabs[open.active].id;
         let other = open.tabs.iter().position(|tab| tab.id != left);
-        let right = if let Some(index) = other {
-            index
-        } else {
-            let id = self.next_tab_id();
-            let open = self.open.as_mut().unwrap();
-            open.tabs.push(Tab::empty(id));
-            open.tabs.len() - 1
-        };
+        let right = other.unwrap_or(open.active);
         let open = self.open.as_mut().unwrap();
         open.tabs[open.active].preview = false;
         open.tabs[right].preview = false;
-        open.panes =
-            Some(EditorPanes { left, right: open.tabs[right].id, active: EditorPane::Left, fraction: 0.5 });
+        open.panes = Some(EditorPanes::new(left, open.tabs[right].id));
+        self.sync_pane_views();
         let current = self.open.as_ref().unwrap().active;
         let presentation = self.open.as_ref().unwrap().backlinks.read(cx).presentation();
         self.isolate_references(current, presentation, window, cx);
@@ -228,6 +370,182 @@ impl WorkspaceView {
         self.refresh_active_tab(false, window, cx);
         self.tabs_changed(cx);
         cx.notify();
+    }
+
+    pub(super) fn on_split_same_editor(
+        &mut self,
+        _: &SplitSameEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_busy() {
+            return;
+        }
+        if let Some(open) = &mut self.open {
+            let id = open.tabs[open.active].id;
+            open.panes = Some(EditorPanes::new(id, id));
+        }
+        self.sync_pane_views();
+        self.refresh_active_tab(false, window, cx);
+        self.tabs_changed(cx);
+        cx.notify();
+    }
+
+    pub(super) fn on_split_editor_vertical(
+        &mut self,
+        _: &SplitEditorVertical,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_busy() {
+            return;
+        }
+        if self.open.as_ref().is_some_and(|open| open.panes.is_none()) {
+            self.on_split_editor(&SplitEditor, window, cx);
+        }
+        if let Some(panes) = self.open.as_mut().and_then(|open| open.panes.as_mut())
+            && let EditorLayout::Split { vertical, .. } = &mut panes.layout
+        {
+            *vertical = !*vertical;
+        }
+        self.tabs_changed(cx);
+        cx.notify();
+    }
+
+    pub(super) fn on_split_active_horizontal(
+        &mut self,
+        _: &SplitActiveHorizontal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_active_pane(false, window, cx);
+    }
+    pub(super) fn on_split_active_vertical(
+        &mut self,
+        _: &SplitActiveVertical,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_active_pane(true, window, cx);
+    }
+
+    fn split_active_pane(&mut self, vertical: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_busy() {
+            return;
+        }
+        let Some(open) = &mut self.open else { return };
+        let tab = open.tabs[open.active].id;
+        let panes =
+            open.panes.get_or_insert(EditorPanes { layout: EditorLayout::Leaf { pane: 0, tab }, active: 0 });
+        if panes.layout.leaves().len() >= 32 {
+            return;
+        }
+        panes.layout.split(panes.active, vertical);
+        self.sync_pane_views();
+        self.refresh_active_tab(false, window, cx);
+        self.tabs_changed(cx);
+        cx.notify();
+    }
+
+    pub(super) fn on_close_editor_pane(
+        &mut self,
+        _: &CloseEditorPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_busy() {
+            return;
+        }
+        let Some(panes) = self.open.as_ref().and_then(|open| open.panes.as_ref()) else { return };
+        let leaves = panes.layout.leaves();
+        if leaves.len() <= 2 {
+            self.on_close_editor_split(&CloseEditorSplit, window, cx);
+            return;
+        }
+        let removed = panes.active;
+        let index = leaves.iter().position(|(pane, _)| *pane == removed).unwrap_or(0);
+        let next = leaves[(index + 1) % leaves.len()].0;
+        self.activate_editor_pane(next, window, cx);
+        let Some(open) = &mut self.open else { return };
+        let Some(panes) = open.panes.take() else { return };
+        open.panes = panes.layout.without_pane(removed).map(|layout| EditorPanes { layout, active: next });
+        self.sync_pane_views();
+        self.tabs_changed(cx);
+        cx.notify();
+    }
+
+    pub(super) fn assign_editor_pane(
+        &mut self,
+        side: EditorPane,
+        tab: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_busy() {
+            return;
+        }
+        let Some(open) = &mut self.open else { return };
+        let Some(index) = open.tabs.iter().position(|candidate| candidate.id == tab) else { return };
+        let Some(panes) = &mut open.panes else { return };
+        if !panes.layout.set_tab(side, tab) {
+            return;
+        }
+        panes.active = side;
+        open.tabs[index].preview = false;
+        self.activate_tab(index, window, cx);
+        self.tabs_changed(cx);
+    }
+
+    pub(super) fn activate_editor_pane(
+        &mut self,
+        side: EditorPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &self.open else { return };
+        let Some(tab) = open.panes.as_ref().and_then(|panes| panes.layout.tab(side)) else { return };
+        let Some(index) = open.tabs.iter().position(|candidate| candidate.id == tab) else { return };
+        self.open.as_mut().unwrap().panes.as_mut().unwrap().active = side;
+        self.activate_tab(index, window, cx);
+        self.tabs_changed(cx);
+        cx.notify();
+    }
+
+    pub(super) fn sync_pane_views(&mut self) {
+        let leaves = self
+            .open
+            .as_ref()
+            .and_then(|open| open.panes.as_ref())
+            .map(|panes| panes.layout.leaves())
+            .unwrap_or_default();
+        self.pane_views.retain(|pane, _| leaves.iter().any(|(id, _)| id == pane));
+        self.pane_owners.retain(|tab, pane| leaves.iter().any(|(id, current)| id == pane && current == tab));
+        for (pane, tab) in leaves {
+            self.pane_views.entry(pane).or_default();
+            self.pane_owners.entry(tab).or_insert(pane);
+        }
+    }
+
+    fn handoff_pane_editor(&mut self, pane: u64, tab: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_pane_views();
+        let Some(owner) = self.pane_owners.get(&tab).copied() else { return };
+        if owner == pane {
+            return;
+        }
+        if let Some(editor) = self
+            .open
+            .as_ref()
+            .and_then(|open| open.tabs.iter().find(|candidate| candidate.id == tab))
+            .and_then(|tab| tab.editor.clone())
+        {
+            let mut view = self.pane_views.remove(&pane).unwrap_or_default();
+            editor.update(cx, |editor, cx| {
+                editor.swap_viewport(&mut view.scroll, &mut view.cursor, window, cx)
+            });
+            self.pane_views.insert(owner, view);
+            self.pane_views.insert(pane, PaneView::default());
+        }
+        self.pane_owners.insert(tab, pane);
     }
 
     fn isolate_references(
@@ -278,6 +596,8 @@ impl WorkspaceView {
                 editor.update(cx, |editor, cx| editor.connect_backlinks(view, cx));
             }
         }
+        self.pane_views.clear();
+        self.pane_owners.clear();
         self.tabs_changed(cx);
         cx.notify();
     }
@@ -289,10 +609,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let Some(open) = &self.open else { return };
-        let Some(panes) = open.panes else { return };
+        let Some(panes) = open.panes.as_ref() else { return };
         let Some(index) = open.tab_of_editor(editor) else { return };
         let id = open.tabs[index].id;
-        if (id == panes.left || id == panes.right) && open.active != index {
+        if panes.layout.leaves().iter().any(|(_, tab)| *tab == id) && open.active != index {
             self.activate_tab(index, window, cx);
         }
     }
@@ -304,12 +624,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let Some(open) = &self.open else { return };
-        let Some(panes) = open.panes else { return };
-        let other =
-            panes.tab(if panes.active == EditorPane::Left { EditorPane::Right } else { EditorPane::Left });
-        if let Some(index) = open.tabs.iter().position(|tab| tab.id == other) {
-            self.activate_tab(index, window, cx);
-        }
+        let Some(panes) = open.panes.as_ref() else { return };
+        let leaves = panes.layout.leaves();
+        let index = leaves.iter().position(|(pane, _)| *pane == panes.active).unwrap_or(0);
+        let side = leaves[(index + 1) % leaves.len()].0;
+        self.activate_editor_pane(side, window, cx);
     }
 
     fn next_tab_id(&mut self) -> u64 {
@@ -575,6 +894,13 @@ impl WorkspaceView {
         if let Some(editor) = self.open.as_ref().and_then(|o| o.editor().cloned()) {
             editor.update(cx, |e, cx| e.check_external(cx));
         }
+        if let Some((pane, tab)) = self
+            .open
+            .as_ref()
+            .and_then(|open| open.panes.as_ref().map(|panes| (panes.active, open.tabs[ix].id)))
+        {
+            self.handoff_pane_editor(pane, tab, window, cx);
+        }
         self.load_editor(ix, window, cx);
         self.refresh_active_tab(true, window, cx);
         self.apply_navigation(ix, window, cx);
@@ -628,23 +954,22 @@ impl WorkspaceView {
             .map(|tab| tab.path(cx).map(|p| p.as_str().to_owned()).unwrap_or_default())
             .collect();
         let active = open.active;
-        let editor_split = open.panes.and_then(|panes| {
-            Some([
-                open.tabs.iter().position(|tab| tab.id == panes.left)?,
-                open.tabs.iter().position(|tab| tab.id == panes.right)?,
-            ])
+        let layout = open.panes.as_ref().and_then(|panes| {
+            panes
+                .layout
+                .map_tabs(&|id| open.tabs.iter().position(|tab| tab.id == id).map(|index| index as u64))
         });
-        let fraction = open.panes.map(|panes| panes.fraction);
+        let active_pane = open.panes.as_ref().map_or(0, |panes| panes.active);
         let ui = self.state.workspaces.entry(open.workspace.id().to_owned()).or_default();
         if ui.tabs != tabs
             || ui.active_tab != active
-            || ui.editor_split != editor_split
-            || ui.editor_split_fraction != fraction
+            || ui.editor_layout != layout
+            || ui.editor_active_pane != active_pane
         {
             ui.tabs = tabs;
             ui.active_tab = active;
-            ui.editor_split = editor_split;
-            ui.editor_split_fraction = fraction;
+            ui.editor_layout = layout;
+            ui.editor_active_pane = active_pane;
             self.state.save(&self.data_dir);
         }
     }
@@ -654,7 +979,7 @@ impl WorkspaceView {
         let Some(open) = self.open.as_ref() else { return };
         let saved = self.state.workspaces.get(open.workspace.id()).cloned().unwrap_or_default();
         let workspace = open.workspace.clone();
-        let mut tabs = Vec::new();
+        let mut tabs: Vec<Tab> = Vec::new();
         let mut restored = std::collections::HashMap::new();
         let mut active = 0;
         for (ix, rel) in saved.tabs.iter().enumerate() {
@@ -665,6 +990,15 @@ impl WorkspaceView {
                     _ => continue,
                 },
             };
+            if path.is_some()
+                && let Some(existing) = tabs.iter().position(|tab| tab.path == path)
+            {
+                restored.insert(ix, tabs[existing].id);
+                if ix == saved.active_tab {
+                    active = existing;
+                }
+                continue;
+            }
             if ix <= saved.active_tab {
                 active = tabs.len();
             }
@@ -700,34 +1034,34 @@ impl WorkspaceView {
             .detach();
             return;
         }
-        let panes = saved.editor_split.and_then(|[left, right]| {
-            let (&left, &right) = restored.get(&left).zip(restored.get(&right))?;
-            if left == right {
+        let panes = saved.editor_layout.and_then(|layout| {
+            if !layout.valid() {
                 return None;
             }
-            let fraction =
-                saved.editor_split_fraction.filter(|value| value.is_finite()).unwrap_or(0.5).clamp(0.2, 0.8);
-            Some(EditorPanes {
-                left,
-                right,
-                active: if tabs.get(active).is_some_and(|tab| tab.id == right) {
-                    EditorPane::Right
-                } else {
-                    EditorPane::Left
-                },
-                fraction,
-            })
+            let layout = layout.map_tabs(&|index| restored.get(&(index as usize)).copied())?;
+            if layout.leaves().len() < 2 || layout.leaves().len() > 32 {
+                return None;
+            }
+            let current = if layout.tab(saved.editor_active_pane).is_some() {
+                saved.editor_active_pane
+            } else {
+                layout.leaves()[0].0
+            };
+            Some(EditorPanes { layout, active: current })
         });
         let Some(open) = self.open.as_mut() else { return };
         open.tabs = tabs;
         open.panes = panes;
+        self.sync_pane_views();
         self.activate_tab(active, window, cx);
         if let Some(open) = &self.open
-            && let Some(panes) = open.panes
+            && let Some(panes) = open.panes.as_ref()
         {
-            let indices: Vec<_> = [panes.left, panes.right]
+            let indices: Vec<_> = panes
+                .layout
+                .leaves()
                 .iter()
-                .filter_map(|id| open.tabs.iter().position(|tab| tab.id == *id))
+                .filter_map(|(_, id)| open.tabs.iter().position(|tab| tab.id == *id))
                 .collect();
             for index in indices {
                 self.load_editor(index, window, cx);
@@ -803,12 +1137,21 @@ impl WorkspaceView {
         }
         let keep_focus = (ix != open.active).then(|| window.focused(cx)).flatten();
         let removed = open.tabs[ix].id;
-        let remaining = open
-            .panes
-            .filter(|panes| panes.left == removed || panes.right == removed)
-            .map(|panes| if panes.left == removed { panes.right } else { panes.left });
-        if remaining.is_some() {
-            open.panes = None;
+        let mut remaining = None;
+        if let Some(panes) = open.panes.take()
+            && let Some(layout) = panes.layout.map_tabs(&|tab| (tab != removed).then_some(tab))
+        {
+            remaining = layout.leaves().first().map(|(_, tab)| *tab);
+            if layout.leaves().len() >= 2 {
+                open.panes = Some(EditorPanes {
+                    active: if layout.tab(panes.active).is_some() {
+                        panes.active
+                    } else {
+                        layout.leaves()[0].0
+                    },
+                    layout,
+                });
+            }
         }
         open.tabs.remove(ix);
         if open.tabs.is_empty() {
@@ -1104,6 +1447,22 @@ impl WorkspaceView {
                 )
                 .debug_selector(|| "editor-split-button".into()),
             )
+            .child(stop_title_drag(
+                Button::new("split-same-editor")
+                    .ghost()
+                    .xsmall()
+                    .label("同篇")
+                    .tooltip_with_action("同篇分栏，共享编辑与撤销", &SplitSameEditor, None)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(SplitSameEditor), cx)),
+            ))
+            .child(stop_title_drag(
+                Button::new("split-editor-direction")
+                    .ghost()
+                    .xsmall()
+                    .label("上下")
+                    .tooltip_with_action("切换左右 / 上下分栏", &SplitEditorVertical, None)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(SplitEditorVertical), cx)),
+            ))
             .when(open.panes.is_some(), |element| {
                 element.child(
                     stop_title_drag(

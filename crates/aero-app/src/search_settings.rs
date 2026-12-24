@@ -39,6 +39,7 @@ pub(crate) struct SearchSettings {
     service: Entity<SemanticService>,
     endpoint: Entity<InputState>,
     model: Entity<InputState>,
+    dimension: Entity<InputState>,
     key_env: Entity<InputState>,
     error: Option<String>,
     _subscription: Subscription,
@@ -54,14 +55,22 @@ impl SearchSettings {
         model.update(cx, |input, cx| input.set_value(remote.model, window, cx));
         let key_env = cx.new(|cx| InputState::new(window, cx).placeholder("API 凭据环境变量名称，可留空"));
         key_env.update(cx, |input, cx| input.set_value(remote.key_env, window, cx));
-        Self { service, endpoint, model, key_env, error: None, _subscription: subscription }
+        let dimension = cx.new(|cx| InputState::new(window, cx).placeholder("模型输出维度，1–4096"));
+        dimension.update(cx, |input, cx| input.set_value(remote.dimension.to_string(), window, cx));
+        Self { service, endpoint, model, dimension, key_env, error: None, _subscription: subscription }
     }
 
     fn apply_remote(&mut self, cx: &mut Context<Self>) {
+        let Ok(dimension) = self.dimension.read(cx).value().trim().parse::<usize>() else {
+            self.error = Some("向量维度须为 1–4096 的整数".into());
+            cx.notify();
+            return;
+        };
         let remote = RemoteSearch {
             endpoint: self.endpoint.read(cx).value().trim().to_owned(),
             model: self.model.read(cx).value().trim().to_owned(),
             key_env: self.key_env.read(cx).value().trim().to_owned(),
+            dimension,
             allow_uploads: false,
             workspace: String::new(),
         };
@@ -86,6 +95,7 @@ impl SearchSettings {
         v_flex().w_full().gap_2()
             .child(input("remote-endpoint-input", "完整 API 端点", &self.endpoint))
             .child(input("remote-model-input", "模型名称 / 档位", &self.model))
+            .child(input("remote-dimension-input", "向量维度", &self.dimension))
             .child(input("remote-key-env-input", "凭据环境变量名称（不是密钥，可留空）", &self.key_env))
             .child(div().debug_selector(|| "remote-apply-button".into()).child(
                 Button::new("remote-apply").small().label("应用配置")
@@ -104,7 +114,7 @@ impl SearchSettings {
                         }, cx);
                     }))))
             .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                .child("默认关闭。配置变更会撤回上传许可，须再次明确授权。开启后服务方可见正文与查询，可能保留数据并产生费用；Aero 不附加文件路径。仅支持 OpenAI 兼容的 384 维浮点向量，不跟随重定向。"))
+                .child("默认关闭。配置变更会撤回上传许可，须再次明确授权。开启后服务方可见正文与查询，可能保留数据并产生费用；Aero 不附加文件路径。支持 OpenAI 兼容的 1–4096 维浮点向量，须与模型输出一致；维度变更会重建语义索引，不跟随重定向。"))
             .into_any_element()
     }
 
@@ -283,6 +293,10 @@ mod tests {
             cx.simulate_click(at, Default::default());
             cx.simulate_input(text);
         }
+        let at = cx.debug_bounds("remote-dimension-input").unwrap().center();
+        cx.simulate_click(at, Default::default());
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("768");
         let at = cx.debug_bounds("remote-apply-button").unwrap().center();
         cx.simulate_click(at, Default::default());
         cx.run_until_parked();
@@ -290,12 +304,52 @@ mod tests {
             let remote = view.read(cx).service.read(cx).preferences().remote.clone().unwrap();
             assert_eq!(remote.endpoint, "https://example.com/embeddings");
             assert_eq!(remote.model, "tier-a");
+            assert_eq!(remote.dimension, 768);
             assert!(!remote.allow_uploads, "填写端点不能自动授权上传");
             assert!(!view.read(cx).service.read(cx).preferences().semantic_enabled);
         });
+        let at = cx.debug_bounds("allow-remote-uploads").unwrap().center();
+        cx.simulate_click(at, Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(view.read(cx).service.read(cx).preferences().remote.as_ref().unwrap().allow_uploads)
+        });
+        for invalid in ["0", "4097", "768.5", ""] {
+            let at = cx.debug_bounds("remote-dimension-input").unwrap().center();
+            cx.simulate_click(at, Default::default());
+            cx.simulate_keystrokes("cmd-a");
+            cx.simulate_input(invalid);
+            let at = cx.debug_bounds("remote-apply-button").unwrap().center();
+            cx.simulate_click(at, Default::default());
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let remote = view.read(cx).service.read(cx).preferences().remote.as_ref().unwrap();
+                assert_eq!(
+                    remote.dimension, 768,
+                    "invalid input {invalid:?} must not overwrite configuration"
+                );
+                assert!(remote.allow_uploads);
+                assert!(view.read(cx).error.is_some());
+            });
+        }
+        let at = cx.debug_bounds("remote-dimension-input").unwrap().center();
+        cx.simulate_click(at, Default::default());
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("1536");
+        let at = cx.debug_bounds("remote-apply-button").unwrap().center();
+        cx.simulate_click(at, Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let remote = view.read(cx).service.read(cx).preferences().remote.as_ref().unwrap();
+            assert_eq!(remote.dimension, 1536);
+            assert!(!remote.allow_uploads, "dimension change requires fresh consent");
+            assert!(view.read(cx).error.is_none());
+        });
         cx.update(|_, cx| view.read(cx).service.clone().update(cx, |service, _| service.close_blocking()));
         let saved = crate::semantic::SearchPreferences::load(data.path());
-        assert!(!saved.remote.unwrap().allow_uploads);
+        let remote = saved.remote.unwrap();
+        assert_eq!(remote.dimension, 1536);
+        assert!(!remote.allow_uploads);
     }
     use crate::semantic::{ModelStatus, SearchPreferences, SemanticPhase};
 

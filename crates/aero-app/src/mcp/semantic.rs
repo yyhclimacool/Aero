@@ -53,6 +53,7 @@ pub(super) fn search(backend: &Backend, args: Search) -> Result<Value, String> {
         backend.workspace.clone(),
         &backend.data.join("index"),
         MODEL_ID,
+        aero_embedding::DIMENSION,
         scratch.path(),
     )?;
     let (indexed_notes, indexed_chunks) = index.stats();

@@ -223,7 +223,13 @@ fn semantic_search_with_installed_model_and_live_index() {
     .unwrap();
     std::fs::write(notes.path().join("space.md"), "Saturn's rings are mostly water ice. #science\n").unwrap();
     let workspace = Arc::new(Workspace::open(notes.path()).unwrap());
-    let mut writer = SemanticIndex::open(workspace.clone(), &data.path().join("index"), MODEL_ID).unwrap();
+    let mut writer = SemanticIndex::open(
+        workspace.clone(),
+        &data.path().join("index"),
+        MODEL_ID,
+        aero_embedding::DIMENSION,
+    )
+    .unwrap();
     let mut model = LocalEmbedder::load(&models).unwrap();
     for path in workspace.notes().unwrap() {
         let plan = writer.prepare_note(&path).unwrap().unwrap();

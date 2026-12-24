@@ -18,11 +18,18 @@ impl Editor {
     pub(super) fn text_position_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
         let id = self.unit_under_pointer(position)?;
         let unit = &self.units[self.unit_index(id)?];
-        let range = unit.selection_range(&self.doc)?;
-        let presenter = self.presenters.get(&presenter::Key::unit(id))?;
-        if presenter.range != range {
-            return None;
-        }
+        let parts = unit.selection_parts(&self.doc);
+        let presenter = parts
+            .iter()
+            .filter_map(|(key, range)| self.presenters.get(key).filter(|p| p.range == *range))
+            .min_by(|a, b| {
+                let distance = |p: &presenter::Presenter| {
+                    let bounds = p.textarea.read(cx).input_bounds();
+                    f32::from((position.x - position.x.clamp(bounds.left(), bounds.right())).abs())
+                        + f32::from((position.y - position.y.clamp(bounds.top(), bounds.bottom())).abs())
+                };
+                distance(a).total_cmp(&distance(b))
+            })?;
         let input = presenter.textarea.read(cx);
         let bounds = input.input_bounds();
         let point = point(
@@ -66,7 +73,6 @@ impl Editor {
                 }
             });
         }
-        cx.notify();
     }
 
     pub(super) fn extend_text_selection(
@@ -79,10 +85,7 @@ impl Editor {
             (selection.anchor, selection.head)
         } else {
             let Some(focused) = &self.focused else { return false };
-            if self
-                .presenter_for(focused.id, &focused.range)
-                .is_none_or(|key| key.part != presenter::Part::Unit)
-            {
+            if self.presenter_for(focused.id, &focused.range).is_none() {
                 return false;
             }
             let input = focused.textarea.read(cx);
@@ -95,11 +98,15 @@ impl Editor {
         else {
             return false;
         };
-        let Some(range) = self.units[index].selection_range(&self.doc) else { return false };
-        let Some(presenter) = self.presenters.get(&presenter::Key::unit(self.units[index].id)) else {
+        let Some((key, range)) = self.units[index]
+            .selection_parts(&self.doc)
+            .into_iter()
+            .find(|(_, range)| range.start <= head && head <= range.end)
+        else {
             return false;
         };
-        if presenter.range != range || head < range.start || head > range.end {
+        let Some(presenter) = self.presenters.get(&key) else { return false };
+        if presenter.range != range {
             return false;
         }
         let input = presenter.textarea.clone();
@@ -116,29 +123,41 @@ impl Editor {
         } else {
             caret.bottom() + caret.size.height / 2.
         };
-        let target_index = if y >= bounds.top() && y < bounds.bottom() {
-            if self.text_selection.is_none() {
-                cx.propagate();
-                return true;
-            }
-            index
-        } else {
-            let Some(next) = index.checked_add_signed(delta).filter(|index| *index < self.units.len()) else {
-                return true;
-            };
-            next
-        };
-        let Some(range) = self.units[target_index].selection_range(&self.doc) else {
-            return self.text_selection.is_some();
-        };
-        let Some(target) = self.presenters.get(&presenter::Key::unit(self.units[target_index].id)) else {
-            return false;
-        };
-        if target.range != range {
-            return self.text_selection.is_some();
+        let within = y >= bounds.top() && y < bounds.bottom();
+        if within && self.text_selection.is_none() {
+            cx.propagate();
+            return true;
         }
+        let target = if within {
+            Some(presenter)
+        } else {
+            let adjacent = index.checked_add_signed(delta).filter(|index| *index < self.units.len());
+            self.units[index]
+                .selection_parts(&self.doc)
+                .into_iter()
+                .chain(adjacent.into_iter().flat_map(|index| self.units[index].selection_parts(&self.doc)))
+                .filter_map(|(candidate, range)| {
+                    self.presenters.get(&candidate).filter(|p| candidate != key && p.range == range)
+                })
+                .filter(|p| {
+                    let b = p.textarea.read(cx).input_bounds();
+                    if delta < 0 { b.top() < bounds.top() - px(1.) } else { b.top() > bounds.top() + px(1.) }
+                })
+                .min_by(|a, b| {
+                    let distance = |p: &presenter::Presenter| {
+                        let b = p.textarea.read(cx).input_bounds();
+                        f32::from((b.top() - bounds.top()).abs()) * 10000.
+                            + f32::from((caret.left() - caret.left().clamp(b.left(), b.right())).abs())
+                    };
+                    distance(a).total_cmp(&distance(b))
+                })
+        };
+        let Some(target) = target else {
+            return self.text_selection.is_some()
+                || index.checked_add_signed(delta).is_none_or(|index| index >= self.units.len());
+        };
         let target_bounds = target.textarea.read(cx).input_bounds();
-        let y = if target_index == index {
+        let y = if within {
             y
         } else if delta < 0 {
             target_bounds.bottom() - caret.size.height / 2.
@@ -162,13 +181,21 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let owner = self.units.iter().position(|unit| unit.range.start <= anchor && anchor <= unit.range.end);
-        if let Some(index) = owner
-            .filter(|index| self.units[*index].range.start <= head && head <= self.units[*index].range.end)
-        {
+        let owner = self
+            .presenters
+            .iter()
+            .find(|(_, p)| {
+                p.range.start <= anchor
+                    && anchor <= p.range.end
+                    && p.range.start <= head
+                    && head <= p.range.end
+            })
+            .map(|(key, p)| (*key, p.range.start));
+        if let Some((key, start)) = owner {
             self.clear_text_selection(cx);
-            let start = self.units[index].range.start;
-            self.focus_unit(index, head - start, window, cx);
+            let p = self.presenters.get(&key).expect("selection presenter");
+            let (range, newline) = (p.range.clone(), p.enter_newline);
+            self.focus_range(range, Some(key.id), newline, head - start, window, cx);
             if let Some(focused) = &self.focused {
                 let start = focused.range.start;
                 focused.textarea.update(cx, |input, cx| {
@@ -193,20 +220,30 @@ impl Editor {
     pub(super) fn copy_selected_text(&self, cx: &mut Context<Self>) -> bool {
         let Some(selection) = self.text_selection else { return false };
         let range = selection.range();
-        let parts: Vec<String> = self
-            .units
-            .iter()
-            .filter_map(|unit| {
-                let body = unit.selection_range(&self.doc)?;
+        let mut previous = None;
+        let mut copied = String::new();
+        for (key, body) in self.units.iter().flat_map(|unit| unit.selection_parts(&self.doc)) {
+            let selected = (|| {
                 let start = range.start.max(body.start);
                 let end = range.end.min(body.end);
                 if start >= end {
                     return None;
                 }
-                if !unit.is_text() {
+                let prose = self
+                    .doc
+                    .blocks()
+                    .find(key.content_id())
+                    .is_none_or(|block| !matches!(block.kind, BlockKind::CodeFence { .. }));
+                if !prose
+                    || key.part == presenter::Part::CalloutBody
+                    || matches!(key.part, presenter::Part::Nested(..))
+                {
                     let mut selected = self.doc.slice(start..end).to_string();
                     let source = self.doc.slice(body.clone()).to_string();
-                    let prefix = aero_core::containers::continuation(&self.doc, unit.id);
+                    let mut prefix = aero_core::containers::continuation(&self.doc, key.content_id());
+                    if key.part == presenter::Part::CalloutBody {
+                        prefix.push_str("> ");
+                    }
                     for hidden in aero_core::containers::prefix_ranges(&source, &prefix).into_iter().rev() {
                         let from = (body.start + hidden.start).max(start);
                         let to = (body.start + hidden.end).min(end);
@@ -224,9 +261,29 @@ impl Editor {
                     (start - body.start).min(left.len()),
                 );
                 Some(selected)
-            })
-            .collect();
-        cx.write_to_clipboard(ClipboardItem::new_string(parts.join("\n\n")));
+            })();
+            let Some(selected) = selected else { continue };
+            if let Some(prev) = previous {
+                let separator = match (prev, key) {
+                    (
+                        presenter::Key { id, part: presenter::Part::Cell(row, _) },
+                        presenter::Key { id: next, part: presenter::Part::Cell(next_row, _) },
+                    ) if id == next => {
+                        if row == next_row {
+                            "\t"
+                        } else {
+                            "\n"
+                        }
+                    }
+                    (presenter::Key { id, .. }, presenter::Key { id: next, .. }) if id == next => "\n",
+                    _ => "\n\n",
+                };
+                copied.push_str(separator);
+            }
+            copied.push_str(&selected);
+            previous = Some(key);
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(copied));
         true
     }
 
@@ -475,8 +532,7 @@ impl EntityInputHandler for Editor {
         }
         if let Some(selection) = self.text_selection {
             let at = selection.range().start;
-            let unit = self.units.iter().find(|unit| unit.range.start <= at && at <= unit.range.end)?;
-            let presenter = self.presenters.get(&presenter::Key::unit(unit.id))?;
+            let presenter = self.presenters.values().find(|p| p.range.start <= at && at <= p.range.end)?;
             let input = presenter.textarea.clone();
             let local = self.doc.slice(presenter.range.start..at).to_string().encode_utf16().count();
             let bounds = input.read(cx).input_bounds();

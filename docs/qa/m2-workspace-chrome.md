@@ -173,3 +173,15 @@ bash scripts/check-m1.sh
 - [重启恢复宽度](file:///tmp/aero-ui/shots/view/split-restored-light~111.png)
 - [合并视图](file:///tmp/aero-ui/shots/view/split-merged-light~114.png)
 - [重新分栏](file:///tmp/aero-ui/shots/view/split-final-light~117.png)
+
+## 同篇与上下分栏（2026-12-23）
+
+标题条与命令面板增加「同篇」和「上下」。没有另一篇笔记时，普通分栏也使用当前笔记；方向可切换，方向、比例及活动栏随 Workspace 会话恢复。
+
+同篇只有一个可写 Editor / Document 和撤销历史，不把同一实体渲染两次，也不创建第二个可写缓冲。非活动栏为实时只读 Markdown 镜像，点击目标块后接管编辑；每栏保留自己的滚动句柄和光标，光标按块身份、控件部件与局部文本修改重映射，避免前面的编辑导致错位。镜像暂不等同全部富内容的编辑态渲染，例如 callout 保留通用引用预览。这里只支持两栏的左右 / 上下布局，不是任意数量的布局树。2026-12-24 已接入把标签拖放到目标编辑栏：按稳定标签 id 分配、不创建第二缓冲、不关闭其他文档，非法 / 过期拖动无副作用；真实鼠标拖放回归已先失败后通过。任意多栏布局仍未实现。
+
+新增 4 项回归，覆盖单缓冲共享修改 / 撤销、上下几何及恢复、镜像点击输入、编辑前文后的光标恢复；原 8 项不同笔记分栏回归保留。镜像点击用真实帧回调交接输入客户端，不把无头 `draw` 当成 `on_next_frame` 已执行。本机双主题、同篇输入同步 / 共享撤销、上下布局与重启恢复已核对；完整 IME、复杂控件、多窗口和长文性能仍开放。
+
+- [同篇输入同步](file:///tmp/aero-ui/shots/view/same-note-edit-latest~154.png)
+- [共享撤销与浅色](file:///tmp/aero-ui/shots/view/same-note-undo-light~155.png)
+- [上下布局恢复](file:///tmp/aero-ui/shots/view/same-new~152.png)

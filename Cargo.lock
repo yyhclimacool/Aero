@@ -121,6 +121,7 @@ dependencies = [
  "aero-embedding",
  "aero-index",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "gpui-kit",
@@ -139,9 +140,12 @@ dependencies = [
  "ratex-render",
  "ratex-types",
  "resvg 0.45.1",
+ "ring",
  "rmcp",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "tempfile",
  "tokio",
@@ -150,6 +154,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "ureq",
+ "url",
  "uuid",
 ]
 

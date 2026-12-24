@@ -53,21 +53,7 @@ pub fn open_about(window: &mut Window, cx: &mut App) {
 }
 
 pub fn open_updates(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, _| {
-        dialog
-            .title("检查更新")
-            .width(px(420.))
-            .child(info_panel(
-                "update-panel",
-                vec![
-                    format!("当前版本 {}", env!("CARGO_PKG_VERSION")),
-                    "这个构建没有配置更新源，不会联网检查。换版本时替换应用程序即可。".into(),
-                ],
-            ))
-            .footer(
-                Button::new("close-updates").label("好").on_click(|_, window, cx| window.close_dialog(cx)),
-            )
-    });
+    crate::updates::open(window, cx);
 }
 
 fn info_panel(id: &'static str, lines: Vec<String>) -> impl IntoElement {

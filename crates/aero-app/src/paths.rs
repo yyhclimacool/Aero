@@ -95,10 +95,16 @@ pub struct WorkspaceUi {
     /// 打开的标签页，从左到右；空串是空白的「新标签页」
     pub tabs: Vec<String>,
     pub active_tab: usize,
-    pub editor_split: Option<[usize; 2]>,
-    pub editor_split_fraction: Option<f32>,
+    pub editor_layout: Option<EditorLayout>,
+    pub editor_active_pane: u64,
     /// 收藏的笔记，按收藏的先后
     pub favorites: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EditorLayout {
+    Leaf { pane: u64, tab: u64 },
+    Split { node: u64, vertical: bool, fraction: f32, first: Box<EditorLayout>, second: Box<EditorLayout> },
 }
 
 impl PersistedState {

@@ -22,6 +22,13 @@ pub(super) fn replace_text_range(
     selection: Range<usize>,
     replacement: &str,
 ) -> Option<Plan> {
+    if units.iter().any(|unit| {
+        matches!(unit.kind, BlockKind::Table | BlockKind::Callout { .. })
+            && unit.range.start < selection.end
+            && selection.start < unit.range.end
+    }) {
+        return replace_control_range(doc, units, selection, replacement);
+    }
     let first_index = units
         .iter()
         .position(|unit| unit.range.start <= selection.start && selection.start <= unit.range.end)?;
@@ -140,6 +147,112 @@ pub(super) fn replace_text_range(
         next.edit(Edit::replace(range, joined)).ok()?;
     }
     let edit = super::text_ops::minimal_edit(0, &source, &next.to_string())?;
+    Some(Plan { edit, focus_offset })
+}
+
+fn replace_control_range(
+    doc: &Document,
+    units: &[Unit],
+    selection: Range<usize>,
+    replacement: &str,
+) -> Option<Plan> {
+    use super::presenter::Part;
+    let parts: Vec<_> = units.iter().flat_map(|unit| unit.selection_parts(doc)).collect();
+    let first =
+        parts.iter().position(|(_, range)| range.start <= selection.start && selection.start <= range.end)?;
+    let last =
+        parts.iter().rposition(|(_, range)| range.start <= selection.end && selection.end <= range.end)?;
+    if first >= last {
+        return None;
+    }
+    let mut edits = Vec::new();
+    let mut focus_offset = selection.start;
+    for (index, (key, range)) in parts.iter().enumerate().take(last + 1).skip(first) {
+        let source = doc.slice(range.clone()).to_string();
+        let kind = &doc.blocks().find(key.content_id())?.kind;
+        let code = matches!(kind, BlockKind::CodeFence { .. });
+        let left = if index == first {
+            let at = selection.start - range.start;
+            if code {
+                source[..at].to_owned()
+            } else {
+                aero_core::inline_format::split_preserving_whitespace(&source, at).0
+            }
+        } else {
+            String::new()
+        };
+        let mut right = if index == last {
+            let at = selection.end - range.start;
+            if code {
+                source[at..].to_owned()
+            } else {
+                aero_core::inline_format::split_preserving_whitespace(&source, at).1
+            }
+        } else {
+            String::new()
+        };
+        if index == last && matches!(kind, BlockKind::Heading { .. }) && !right.is_empty() {
+            right.insert_str(0, &source[..heading_prefix_len(&source)]);
+        }
+        let mut next = left;
+        let insertion = if code {
+            next.len()
+        } else {
+            let markup = aero_core::markup::analyze(&next);
+            next.char_indices()
+                .filter(|(at, _)| !markup.conceals(*at))
+                .map(|(at, ch)| at + ch.len_utf8())
+                .next_back()
+                .unwrap_or(next.len())
+        };
+        let mut inserted = if index == first { replacement.to_owned() } else { String::new() };
+        if matches!(key.part, Part::Cell(..) | Part::NestedCell(..)) {
+            let mut escaped = false;
+            inserted = inserted
+                .chars()
+                .flat_map(|ch| {
+                    let out = if ch == '|' && !escaped {
+                        "\\|".to_owned()
+                    } else if matches!(ch, '\n' | '\r' | '\t') {
+                        " ".to_owned()
+                    } else {
+                        ch.to_string()
+                    };
+                    escaped = ch == '\\' && !escaped;
+                    out.chars().collect::<Vec<_>>()
+                })
+                .collect();
+        }
+        next.insert_str(insertion, &inserted);
+        next.push_str(&right);
+        let mut caret = insertion + inserted.len();
+        let prefix = if key.part == Part::CalloutBody {
+            format!("{}> ", aero_core::containers::continuation(doc, key.id))
+        } else if code || matches!(key.part, Part::Nested(..)) {
+            aero_core::containers::continuation(doc, key.content_id())
+        } else {
+            String::new()
+        };
+        if code || key.part == Part::CalloutBody || matches!(key.part, Part::Nested(..)) {
+            let first_prefix = code || key.part == Part::CalloutBody;
+            let (fixed, cursor) =
+                aero_core::containers::repair_prefixes(&next, &prefix, first_prefix, caret..caret);
+            next = fixed;
+            caret = cursor.end;
+            if next.is_empty() || next.ends_with('\n') {
+                next.push_str(&prefix);
+                caret += prefix.len();
+            }
+        }
+        if index == first {
+            focus_offset = range.start + caret;
+        }
+        edits.push(Edit::replace(range.clone(), next));
+    }
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+    let mut next = doc.clone();
+    next.edit_group(edits).ok()?;
+    let edit = super::text_ops::minimal_edit(0, &doc.to_string(), &next.to_string())?;
     Some(Plan { edit, focus_offset })
 }
 
