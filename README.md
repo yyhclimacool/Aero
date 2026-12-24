@@ -71,6 +71,8 @@ open target/release/bundle/Aero.app
 
 Release 打包同时将匹配 UUID 的 dSYM、签名后二进制、原生动态库和构建清单归档到 release 目录下的 `symbols/`，供后续崩溃符号化使用；它们不装入 `.app` 或 DMG。当前 zvec 预编译库没有独立 dSYM，清单明确记录这一限制。
 
+安装包体积构成、临时去符号实验及正确性验证边界见 [技术方案 16.2](docs/project_plan.md#162-安装包体积分析2026-12-24暂不优化)。目前仅记录分析，尚未修改打包流程或实施瘦身。
+
 ### 发布（签名、公证、.dmg）
 
 ```sh
