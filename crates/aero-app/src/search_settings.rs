@@ -4,6 +4,7 @@ use aero_embedding::{DOWNLOAD_BYTES, MODEL_ID, MODEL_NAME};
 use gpui_kit::base::input::InputState;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -135,15 +136,27 @@ fn model_is_local(model: &ModelStatus) -> bool {
     matches!(model, ModelStatus::Ready | ModelStatus::Loading)
 }
 
+fn format_download_bytes(bytes: u64) -> String {
+    let (scale, unit) = match bytes {
+        0..=999 => return format!("{bytes} B"),
+        1_000..=999_999 => (1_000., "KB"),
+        1_000_000..=999_999_999 => (1_000_000., "MB"),
+        _ => (1_000_000_000., "GB"),
+    };
+    format!("{:.1} {unit}", bytes as f64 / scale)
+}
+
 fn model_progress(model: &ModelStatus) -> String {
     match model {
         ModelStatus::Missing => "尚未下载本地模型".into(),
         ModelStatus::Downloading { downloaded, total } => {
+            let size = format_download_bytes(*downloaded);
             if *total == 0 {
-                format!("下载中：{downloaded} 字节 · 总大小待确认")
+                format!("下载中：{size} · 总大小待确认")
             } else {
                 let percent = ((*downloaded as f64 / *total as f64) * 100.).min(100.);
-                format!("下载中：{downloaded} / {total} 字节（{percent:.0}%）")
+                let total = format_download_bytes(*total);
+                format!("下载中：{size} / {total}（{percent:.0}%）")
             }
         }
         ModelStatus::Loading => "正在本地加载模型，全文搜索不受影响".into(),
@@ -207,6 +220,16 @@ impl Render for SearchSettings {
             .when(prefs.remote.is_none(), |element| element.child(v_flex().w_full().min_w_0().gap_1()
                 .child(div().debug_selector(|| "model-progress".into()).w_full().min_w_0()
                     .text_xs().text_color(muted).child(model_progress(&status.model)))
+                .when_some(match &status.model {
+                    ModelStatus::Downloading { downloaded, total } => Some((*downloaded, *total)),
+                    _ => None,
+                }, |element, (downloaded, total)| element.child(
+                    div().debug_selector(|| "model-download-progress".into()).w_full().py_1()
+                        .child(Progress::new("model-download-progress-bar").small()
+                            .value(if total == 0 { 0. } else { (downloaded as f64 / total as f64 * 100.).min(100.) as f32 })
+                            .loading(total == 0)
+                            .accessibility_label("模型下载进度")),
+                ))
                 .child(h_flex().gap_2().flex_wrap()
                     .when(!downloading && !model_local, |el| el.child(
                         div().debug_selector(|| "model-download".into()).child(
@@ -393,9 +416,40 @@ mod tests {
     }
 
     #[test]
-    fn progress_reports_bytes_and_completed_notes() {
-        let progress = model_progress(&ModelStatus::Downloading { downloaded: 123, total: 456 });
-        assert!(progress.contains("123 / 456 字节"), "{progress}");
+    fn download_progress_uses_readable_decimal_units() {
+        for (downloaded, total, expected) in [
+            (123, 456, "下载中：123 B / 456 B（27%）"),
+            (123_000, 456_000, "下载中：123.0 KB / 456.0 KB（27%）"),
+            (85_762_243, 135_137_323, "下载中：85.8 MB / 135.1 MB（63%）"),
+            (1_500_000_000, 2_000_000_000, "下载中：1.5 GB / 2.0 GB（75%）"),
+        ] {
+            assert_eq!(
+                model_progress(&ModelStatus::Downloading { downloaded, total }),
+                expected,
+                "downloaded {downloaded}, total {total}"
+            );
+        }
+    }
+
+    #[test]
+    fn download_progress_handles_unknown_totals_and_caps_the_percentage() {
+        for (downloaded, total, expected) in [
+            (0, 0, "下载中：0 B · 总大小待确认"),
+            (2_500_000, 0, "下载中：2.5 MB · 总大小待确认"),
+            (0, 1_000_000, "下载中：0 B / 1.0 MB（0%）"),
+            (1_000_000, 1_000_000, "下载中：1.0 MB / 1.0 MB（100%）"),
+            (1_100_000, 1_000_000, "下载中：1.1 MB / 1.0 MB（100%）"),
+        ] {
+            assert_eq!(
+                model_progress(&ModelStatus::Downloading { downloaded, total }),
+                expected,
+                "downloaded {downloaded}, total {total}"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_reports_completed_notes_and_model_states() {
         assert!(model_progress(&ModelStatus::Ready).contains("离线"));
         assert!(model_progress(&ModelStatus::Failed("disk full".into())).contains("disk full"));
         assert!(index_progress(&SemanticPhase::Indexing { done: 4, total: 9 }).contains("4 / 9"));

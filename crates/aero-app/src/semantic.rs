@@ -920,6 +920,56 @@ fn worker_loop(workspace: Arc<Workspace>, data_dir: PathBuf, shared: Arc<Shared>
 mod tests {
     use super::*;
 
+    #[gpui_kit::test]
+    fn model_download_progress_bar_follows_the_service_state(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext as _, Context, Entity, IntoElement, Render, Window};
+
+        struct Preview {
+            service: Entity<SemanticService>,
+            settings: Entity<crate::search_settings::SearchSettings>,
+        }
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.settings.clone()
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let notes = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let workspace = Arc::new(Workspace::open(notes.path()).unwrap());
+        let (preview, _) = cx.add_window_view(|window, cx| {
+            let service = cx.new(|cx| SemanticService::new(workspace, data.path().into(), cx));
+            service.update(cx, |service, _| service.close_blocking());
+            let settings = crate::search_settings::view(service.clone(), window, cx);
+            Preview { service, settings }
+        });
+        let cx = &mut gpui_kit::VisualTestContext::from_window(cx.windows()[0], cx);
+        for (model, visible) in [
+            (ModelStatus::Missing, false),
+            (ModelStatus::Downloading { downloaded: 85_762_243, total: 135_137_323 }, true),
+            (ModelStatus::Downloading { downloaded: 2_500_000, total: 0 }, true),
+            (ModelStatus::Loading, false),
+            (ModelStatus::Ready, false),
+            (ModelStatus::Failed("cancelled".into()), false),
+            (ModelStatus::Missing, false),
+        ] {
+            preview.update(cx, |preview, cx: &mut Context<Preview>| {
+                preview.service.update(cx, |service, cx| {
+                    service.shared.model(model.clone());
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                cx.debug_bounds("model-download-progress").is_some(),
+                visible,
+                "model state {model:?}"
+            );
+        }
+    }
+
     #[test]
     fn remote_model_requires_separate_upload_consent_and_a_valid_endpoint() {
         let mut preferences = SearchPreferences {
@@ -1094,6 +1144,8 @@ mod tests {
                     }
                     Err(error) => panic!("{error}"),
                 };
+                // Accepted sockets inherit nonblocking mode on macOS.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut reader = std::io::BufReader::new(&mut stream);
                 let mut length = 0;
