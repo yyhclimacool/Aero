@@ -32,6 +32,96 @@ pub(super) struct Grid {
     rows: Vec<Row>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TableAction {
+    RowBefore,
+    RowAfter,
+    DeleteRow,
+    ColumnBefore,
+    ColumnAfter,
+    DeleteColumn,
+}
+
+pub(super) struct TableContext {
+    pub cell: Option<(usize, usize)>,
+    pub rows: usize,
+    pub columns: usize,
+}
+
+struct TablePlan {
+    source: String,
+    row: usize,
+    column: usize,
+}
+
+fn table_plan(source: &str, row: usize, column: usize, action: TableAction) -> Option<TablePlan> {
+    let grid = parse(source)?;
+    let separator = grid.separator()?;
+    let rows: Vec<&Row> = grid.rows.iter().filter(|row| !row.separator).collect();
+    let columns = grid.columns();
+    let current = rows.get(row)?;
+    if column >= columns {
+        return None;
+    }
+    let mut next = source.to_owned();
+    let (target_row, target_column) = match action {
+        TableAction::RowBefore | TableAction::RowAfter => {
+            if action == TableAction::RowBefore && row == 0 {
+                return None;
+            }
+            let anchor = if row == 0 { separator } else { current };
+            let prefix = row_indent(source, anchor);
+            let empty = format!("{prefix}| {} |", vec![""; columns].join(" | "));
+            if action == TableAction::RowBefore {
+                next.insert_str(anchor.line.start, &format!("{empty}\n"));
+                (row, column)
+            } else {
+                next.insert_str(anchor.line.end, &format!("\n{empty}"));
+                (row + 1, column)
+            }
+        }
+        TableAction::DeleteRow => {
+            if row == 0 {
+                return None;
+            }
+            let range = if source.as_bytes().get(current.line.end) == Some(&b'\n') {
+                current.line.start..current.line.end + 1
+            } else {
+                current.line.start.saturating_sub(1)..current.line.end
+            };
+            next.replace_range(range, "");
+            (row.min(rows.len() - 2), column)
+        }
+        TableAction::ColumnBefore | TableAction::ColumnAfter | TableAction::DeleteColumn => {
+            if action == TableAction::DeleteColumn && columns == 1 {
+                return None;
+            }
+            let at = column + usize::from(action == TableAction::ColumnAfter);
+            for line in grid.rows.iter().rev() {
+                let ranges = split_cells(&source[line.line.clone()], line.line.start);
+                let mut cells: Vec<&str> = ranges.iter().map(|range| &source[range.clone()]).collect();
+                let empty = if line.separator { "---" } else { "" };
+                cells.resize(columns, empty);
+                if action == TableAction::DeleteColumn {
+                    cells.remove(at);
+                } else {
+                    cells.insert(at, empty);
+                }
+                let prefix = row_indent(source, line);
+                next.replace_range(line.line.clone(), &format!("{prefix}| {} |", cells.join(" | ")));
+            }
+            let last_column = if action == TableAction::DeleteColumn { columns - 2 } else { columns };
+            (row, at.min(last_column))
+        }
+    };
+    Some(TablePlan { source: next, row: target_row, column: target_column })
+}
+
+fn row_indent<'a>(source: &'a str, row: &Row) -> &'a str {
+    let line = &source[row.line.clone()];
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
 impl Grid {
     /// 数据行（含表头）的单元格区间，相对表格源码。
     pub fn data_rows(&self) -> impl Iterator<Item = &Vec<Range<usize>>> {
@@ -42,7 +132,7 @@ impl Grid {
         self.rows.iter().find(|row| row.separator)
     }
 
-    fn columns(&self) -> usize {
+    pub(super) fn columns(&self) -> usize {
         self.data_rows()
             .map(Vec::len)
             .max()
@@ -67,22 +157,29 @@ impl Grid {
 
 /// 把一张表拆成单元格在源码里的区间（不含两侧空格和 `|`）。分隔行没有可编辑的格子。
 pub(super) fn parse(src: &str) -> Option<Grid> {
+    parse_prefixed(src, "")
+}
+
+pub(super) fn parse_prefixed(src: &str, prefix: &str) -> Option<Grid> {
     if !src.contains('|') {
         return None;
     }
     let mut rows = Vec::new();
     let mut offset = 0;
-    for line in src.split_inclusive('\n') {
+    for (index, line) in src.split_inclusive('\n').enumerate() {
         let body = line.trim_end_matches(['\n', '\r']);
+        let local = if index == 0 { body } else { body.strip_prefix(prefix).unwrap_or(body) };
+        let start = offset + body.len() - local.len();
+        let body = local;
         if body.contains('|') {
-            let separator = is_separator(body);
-            let cells = if separator { Vec::new() } else { split_cells(body, offset) };
+            let separator = rows.len() == 1 && is_separator(body);
+            let cells = if separator { Vec::new() } else { split_cells(body, start) };
             let raw = if separator { split_raw(body) } else { Vec::new() };
             let align = raw.iter().map(|cell| align_of(cell.trim())).collect();
             let dashes = raw.iter().map(|cell| cell.bytes().filter(|b| *b == b'-').count()).collect();
             let colons =
                 raw.iter().map(|cell| (cell.trim().starts_with(':'), cell.trim().ends_with(':'))).collect();
-            rows.push(Row { separator, line: offset..offset + body.len(), cells, align, dashes, colons });
+            rows.push(Row { separator, line: start..start + body.len(), cells, align, dashes, colons });
         }
         offset += line.len();
     }
@@ -258,8 +355,8 @@ impl Editor {
                 .into_iter()
                 .map(|em| {
                     let em = em + 2.0;
-                    let basis = em.min(11.) * BODY_FONT_SIZE;
-                    (basis.max(MIN_COLUMN), (em * BODY_FONT_SIZE - basis).max(0.) + 1.)
+                    let basis = em.min(11.) * self.appearance.body_font_size;
+                    (basis.max(MIN_COLUMN), (em * self.appearance.body_font_size - basis).max(0.) + 1.)
                 })
                 .collect(),
         )
@@ -268,7 +365,8 @@ impl Editor {
     pub(super) fn render_table_block(&self, block: &Block, cx: &mut Context<Self>) -> AnyElement {
         let range = self.doc.content_range(block);
         let src = self.doc.slice(range.clone()).to_string();
-        let Some(grid) = parse(&src) else {
+        let Some(grid) = parse_prefixed(&src, &aero_core::containers::continuation(&self.doc, block.id))
+        else {
             return self.render_textarea(Some(&block.kind), cx);
         };
         let theme = cx.theme().clone();
@@ -335,6 +433,14 @@ impl Editor {
                                 this.focus_presenter_near(key, event.position, window, cx);
                             }),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.open_table_menu(key, event.position, window, cx);
+                            }),
+                        )
                         .children(text);
                     let handle = (col + 1 < columns).then(|| {
                         let editor = editor.clone();
@@ -394,6 +500,63 @@ impl Editor {
             .into_any_element()
     }
 
+    pub(super) fn change_table(
+        &mut self,
+        key: presenter::Key,
+        action: TableAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let presenter::Part::Cell(row, column) = key.part else { return };
+        let id = key.id;
+        if self.input_composing(window, cx) {
+            return;
+        }
+        let Some(block) = self.doc.blocks().find(id).filter(|block| block.kind == BlockKind::Table) else {
+            return;
+        };
+        let range = self.doc.content_range(block);
+        let prefix = aero_core::containers::continuation(&self.doc, id);
+        let Some(source) = aero_core::containers::local_source(&self.doc, id) else { return };
+        let Some(plan) = table_plan(&source, row, column, action) else { return };
+        let Some(grid) = parse(&plan.source) else { return };
+        let Some(cell) = grid.data_rows().nth(plan.row).and_then(|cells| cells.get(plan.column)) else {
+            return;
+        };
+        let offset =
+            cell.start + prefix.len() * plan.source[..cell.start].bytes().filter(|b| *b == b'\n').count();
+        let widths = grid.explicit_widths().or_else(|| {
+            let (mut widths, _, _) = self.table_fractions(id)?;
+            match action {
+                TableAction::ColumnBefore | TableAction::ColumnAfter => {
+                    let share = 1. / grid.columns() as f32;
+                    for width in &mut widths {
+                        *width *= 1. - share;
+                    }
+                    widths.insert(plan.column, share);
+                }
+                TableAction::DeleteColumn => {
+                    widths.remove(column);
+                    let total: f32 = widths.iter().sum();
+                    for width in &mut widths {
+                        *width /= total;
+                    }
+                }
+                _ => {}
+            }
+            Some(widths)
+        });
+        self.table_frozen = widths.map(|widths| (id, widths));
+        self.table_layout.borrow_mut().remove(&id);
+        self.table_resize = None;
+        self.selection = None;
+        self.selected_node = None;
+        self.last_edit_at = None;
+        let next = plan.source.replace('\n', &format!("\n{prefix}"));
+        let at = range.start + offset;
+        self.structural_edit(Edit::replace(range, next), at, window, cx);
+    }
+
     /// 上一帧各列的宽度占比。
     fn table_fractions(&self, id: BlockId) -> Option<(Vec<f32>, Pixels, Vec<Bounds<Pixels>>)> {
         let layout = self.table_layout.borrow();
@@ -440,7 +603,10 @@ impl Editor {
         let Some(block) = self.doc.blocks().find(drag.id) else { return };
         let range = self.doc.content_range(block);
         let src = self.doc.slice(range.clone()).to_string();
-        let Some(grid) = parse(&src) else { return };
+        let Some(grid) = parse_prefixed(&src, &aero_core::containers::continuation(&self.doc, block.id))
+        else {
+            return;
+        };
         let Some(separator) = grid.separator() else { return };
         let line = separator_line(&drag.current, &separator.colons);
         let at = range.start + separator.line.start..range.start + separator.line.end;
@@ -505,7 +671,10 @@ impl Editor {
         let Some(block) = self.doc.blocks().find(id) else { return false };
         let range = self.doc.content_range(block);
         let src = self.doc.slice(range.clone()).to_string();
-        let Some(grid) = parse(&src) else { return false };
+        let Some(grid) = parse_prefixed(&src, &aero_core::containers::continuation(&self.doc, block.id))
+        else {
+            return false;
+        };
         let cells: Vec<Range<usize>> = grid.data_rows().flat_map(|row| row.iter().cloned()).collect();
         let Some(cell) = cells.iter().min_by_key(|cell| {
             if cell.contains(&cursor) || cell.end == cursor { 0 } else { cell.start.abs_diff(cursor) + 1 }
@@ -563,7 +732,58 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, separator_line};
+    use super::{TableAction, parse, separator_line, table_plan};
+
+    #[test]
+    fn table_rows_insert_after_the_separator_and_delete_without_changing_cells() {
+        let source = "| A | B |\n| :------ | ---: |\n| **一** | \\| |\n| 二 | b |";
+        let added = table_plan(source, 0, 1, TableAction::RowAfter).expect("表头后应能插入正文行");
+        assert_eq!(added.source, "| A | B |\n| :------ | ---: |\n|  |  |\n| **一** | \\| |\n| 二 | b |");
+        assert_eq!((added.row, added.column), (1, 1));
+        let removed = table_plan(source, 2, 0, TableAction::DeleteRow).expect("应能删除末行");
+        assert_eq!(removed.source, "| A | B |\n| :------ | ---: |\n| **一** | \\| |");
+        assert_eq!((removed.row, removed.column), (1, 0));
+        assert!(table_plan(source, 0, 0, TableAction::DeleteRow).is_none());
+        assert!(table_plan(source, 0, 0, TableAction::RowBefore).is_none());
+    }
+
+    #[test]
+    fn table_columns_preserve_markup_escaped_pipes_and_alignment() {
+        let source = "A | B\n:------ | ---:\n`a\\|b` | 中\n";
+        let added = table_plan(source, 1, 1, TableAction::ColumnBefore).expect("应能插入列");
+        assert_eq!(added.source, "| A |  | B |\n| :------ | --- | ---: |\n| `a\\|b` |  | 中 |\n");
+        assert_eq!((added.row, added.column), (1, 1));
+        let removed = table_plan(source, 1, 0, TableAction::DeleteColumn).expect("应能删除列");
+        assert_eq!(removed.source, "| B |\n| ---: |\n| 中 |\n");
+        assert!(table_plan(&removed.source, 1, 0, TableAction::DeleteColumn).is_none());
+        let appended = table_plan(source, 1, 1, TableAction::ColumnAfter).expect("应能追加列");
+        assert_eq!(appended.source, "| A | B |  |\n| :------ | ---: | --- |\n| `a\\|b` | 中 |  |\n");
+    }
+
+    #[test]
+    fn table_deleting_last_column_focuses_the_remaining_column() {
+        let source = "| A | B |\n| --- | --- |\n| 一 | 二 |";
+        let removed = table_plan(source, 1, 1, TableAction::DeleteColumn).expect("应能删除末列");
+        assert_eq!(removed.source, "| A |\n| --- |\n| 一 |");
+        assert_eq!((removed.row, removed.column), (1, 0));
+    }
+
+    #[test]
+    fn table_dash_only_body_rows_are_not_separator_rows() {
+        let source = "| A | B |\n| --- | --- |\n| --- | --- |\n| 一 | 二 |";
+        assert_eq!(parse(source).unwrap().data_rows().count(), 3);
+        let removed = table_plan(source, 1, 0, TableAction::DeleteRow).expect("应能删除横线正文行");
+        assert_eq!(removed.source, "| A | B |\n| --- | --- |\n| 一 | 二 |");
+    }
+
+    #[test]
+    fn table_structure_keeps_indentation_and_fills_implicit_empty_cells() {
+        let source = "| A | B |\n  | --- | --- |\n  | 一 |";
+        let added = table_plan(source, 1, 1, TableAction::RowBefore).expect("应能在缩进的正文行前插入");
+        assert_eq!(added.source, "| A | B |\n  | --- | --- |\n  |  |  |\n  | 一 |");
+        let added = table_plan(source, 1, 1, TableAction::ColumnAfter).expect("应能为缺少尾格的行添加列");
+        assert_eq!(added.source, "| A | B |  |\n  | --- | --- | --- |\n  | 一 |  |  |");
+    }
 
     #[test]
     fn cells_keep_their_source_ranges() {

@@ -129,7 +129,7 @@ impl Editor {
             .id(("empty-paragraph", offset))
             .debug_selector(|| format!("empty-paragraph-{offset}"))
             .w_full()
-            .h(px(BODY_FONT_SIZE * BODY_LINE_HEIGHT))
+            .h(px(self.appearance.body_font_size * BODY_LINE_HEIGHT))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,

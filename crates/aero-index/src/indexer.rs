@@ -254,10 +254,22 @@ impl Indexer {
         fragment: Option<&str>,
         limit: usize,
     ) -> Result<BacklinkPage, IndexerError> {
+        self.backlinks_page(path, fragment, limit, 0)
+    }
+
+    /// [`Self::backlinks`] 的一页：`total` / `matched` 始终是整份计数，`offset` 之后最多 `limit` 条。
+    /// 顺序按来源路径与引用位置固定，翻页不会重复或漏掉同一条引用。
+    pub fn backlinks_page(
+        &self,
+        path: &WorkspacePath,
+        fragment: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<BacklinkPage, IndexerError> {
         let total = self.meta.backlink_count(path.as_str(), None)?;
         let matched =
             if fragment.is_some() { self.meta.backlink_count(path.as_str(), fragment)? } else { total };
-        let rows = self.meta.backlinks(path.as_str(), fragment, limit)?;
+        let rows = self.meta.backlinks(path.as_str(), fragment, limit, offset)?;
         let mut source = None;
         let mut doc = None;
         let mut hits = Vec::new();
@@ -625,7 +637,7 @@ impl Indexer {
                 (s, id)
             })
             .collect();
-        let targets = aero_core::attachments::referenced_targets(&doc.to_string());
+        let targets = aero_core::attachments::referenced_targets(doc);
         self.meta.replace_attachment_targets(&note_id, &targets)?;
         if self.bulk {
             self.link_batch.push((note_id, rows));
@@ -1013,6 +1025,23 @@ mod tests {
 
     fn paths(hits: &[SearchHit]) -> Vec<(String, u32)> {
         hits.iter().map(|h| (h.path.as_str().to_owned(), h.block_ord)).collect()
+    }
+
+    #[test]
+    fn indexed_attachment_targets_follow_parsed_embeds_and_saved_replacements() {
+        let (dir, mut ix) =
+            setup(&[("a.md", "![[photo.png]] ![[photo.png|200]]\n\n![图](other.png)\n\n`![[code.png]]`\n")]);
+        assert!(ix.sync_all(|_, _| {}).errors.is_empty());
+        let mut targets: Vec<_> =
+            ix.attachment_targets().unwrap().into_iter().map(|(_, target)| target).collect();
+        targets.sort();
+        assert_eq!(targets, ["other.png", "photo.png", "photo.png"]);
+        std::fs::write(dir.path().join("a.md"), "![[new.png]]\n").unwrap();
+        ix.refresh_note(&WorkspacePath::new("a.md").unwrap()).unwrap();
+        assert_eq!(
+            ix.attachment_targets().unwrap().into_iter().map(|(_, target)| target).collect::<Vec<_>>(),
+            ["new.png"]
+        );
     }
 
     #[test]

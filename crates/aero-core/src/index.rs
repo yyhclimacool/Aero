@@ -8,6 +8,7 @@
 //! 供 headless 测试与没有引擎时的 CLI 使用；它们不追求性能。
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::block::{Block, BlockKind};
@@ -129,7 +130,7 @@ pub(crate) fn tag_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '-' | '_' | '/')
 }
 
-fn normalize_tag(tag: &str) -> Option<String> {
+pub fn normalize_tag(tag: &str) -> Option<String> {
     let first = tag.chars().next()?;
     (!first.is_numeric() && tag.chars().all(tag_char)).then(|| tag.to_lowercase())
 }
@@ -411,35 +412,64 @@ fn note_tags(doc: &Document, tag_sources: &[&str]) -> Vec<String> {
         }
     }
     for source in tag_sources {
-        let mut chars = source.char_indices().peekable();
-        let mut previous = None;
-        while let Some((i, c)) = chars.next() {
-            if c == '\\' {
-                previous = chars.next().map(|(_, c)| c);
-                continue;
-            }
-            if c == '#' && previous.is_none_or(|p| !tag_char(p) && p != '#') {
-                // comrak 的自动链接不会识别单标签主机名等 URL。
-                let prefix = source[..i].rsplit(char::is_whitespace).next().unwrap_or("");
-                if prefix.contains("://") {
-                    previous = Some(c);
-                    continue;
-                }
-                let start = i + 1;
-                let mut end = start;
-                while let Some(&(pos, next)) = chars.peek() {
-                    if !tag_char(next) {
-                        break;
-                    }
-                    end = pos + next.len_utf8();
-                    chars.next();
-                }
-                add(&source[start..end]);
-            }
-            previous = Some(c);
-        }
+        walk_inline_tags(source, |start, end| add(&source[start..end]));
     }
     tags
+}
+
+/// 一段正文里的行内 `#tag`：回调拿到不含 `#` 的标签字节区间。规则与索引一致：
+/// 前面必须是行首或空白（转义的 `\#` 与 `##` 不算），URL 里的 `#` 不算，标签字符是字母数字与 `-` `_` `/`。
+fn walk_inline_tags(source: &str, mut on_tag: impl FnMut(usize, usize)) {
+    let mut chars = source.char_indices().peekable();
+    let mut previous = None;
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            previous = chars.next().map(|(_, c)| c);
+            continue;
+        }
+        if c == '#' && previous.is_none_or(|p| !tag_char(p) && p != '#') {
+            // comrak 的自动链接不会识别单标签主机名等 URL。
+            let prefix = source[..i].rsplit(char::is_whitespace).next().unwrap_or("");
+            if prefix.contains("://") {
+                previous = Some(c);
+                continue;
+            }
+            let start = i + 1;
+            let mut end = start;
+            while let Some(&(pos, next)) = chars.peek() {
+                if !tag_char(next) {
+                    break;
+                }
+                end = pos + next.len_utf8();
+                chars.next();
+            }
+            on_tag(start, end);
+        }
+        previous = Some(c);
+    }
+}
+
+/// 行内 `#tag` 在源码里的位置：区间含 `#`，`tag` 是规范化后的小写标签（不含 `#`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagSpan {
+    pub range: Range<usize>,
+    pub tag: String,
+}
+
+/// `text` 里可点击的行内标签，规则与索引收录的标签完全一致（标题、代码、链接地址、属性、
+/// 数字开头、URL 里的 `#` 都不算）。不解析 front matter。
+pub fn tag_spans(text: &str) -> Vec<TagSpan> {
+    let (ranges, _) = crate::parse::inline_scan_ranges(text);
+    let mut spans = Vec::new();
+    for range in ranges {
+        let Some(source) = text.get(range.clone()) else { continue };
+        walk_inline_tags(source, |start, end| {
+            let Some(tag) = normalize_tag(&source[start..end]) else { return };
+            spans.push(TagSpan { range: range.start + start - 1..range.start + end, tag });
+        });
+    }
+    spans.sort_by_key(|span| span.range.start);
+    spans
 }
 
 /// 笔记级标签（小写、去重），包含仅有 front matter、没有可索引正文块的笔记。
@@ -447,6 +477,19 @@ pub fn tags_for_note(doc: &Document) -> Vec<String> {
     let text = doc.to_string();
     let (sources, _) = crate::parse::inline_scan(&text);
     note_tags(doc, &sources)
+}
+
+/// 属性值里的标签（front matter 的 `tags` / `tag`）：规则与索引收录的一致——按 `,` 与空白切分、
+/// 去掉前导 `#`、规范化后去重，数字开头的丢掉。
+pub fn tags_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in split_tag_text(text) {
+        let Some(tag) = normalize_tag(item.strip_prefix('#').unwrap_or(&item)) else { continue };
+        if !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    out
 }
 
 #[path = "index_text.rs"]
@@ -1212,6 +1255,35 @@ mod tests {
         let leaves = indexable_leaves(&doc);
         assert_eq!(leaves.len(), 5);
         assert_eq!(doc.slice(doc.content_range(leaves[4])).to_string(), "```\ncode\n```");
+    }
+
+    /// 行内标签的源码区间：与索引同一套规则（排除标题、代码、链接地址、属性、数字开头、URL、转义）。
+    #[test]
+    fn tag_spans_report_inline_tag_ranges_with_normalized_names() {
+        let text = "第一段 #rust/cli #RUST, 结尾\n\n# 标题 #not-a-tag\n\n`#code` [[笔记#^id]] \
+[链接](https://x/#frag) {#id .cls #attr}\n\nhttps://host/#anchor 与 \\#escaped\n";
+        let found: Vec<_> = tag_spans(text)
+            .iter()
+            .map(|span| (text[span.range.clone()].to_string(), span.tag.clone()))
+            .collect();
+        assert_eq!(
+            found,
+            [("#rust/cli".to_string(), "rust/cli".to_string()), ("#RUST".to_string(), "rust".to_string()),]
+        );
+        assert!(tag_spans("没有标签 2024 #1st #2").is_empty(), "数字开头的不是标签");
+        assert_eq!(tag_spans("#only")[0].range, 0..5);
+        assert!(tag_spans("").is_empty());
+    }
+
+    /// 属性值里的标签与索引收录 front matter `tags` / `tag` 的规则一致：逗号与空白切分、
+    /// 去掉前导 `#`、规范化后去重、数字开头的丢掉。
+    #[test]
+    fn tags_from_text_matches_the_front_matter_tag_rules() {
+        assert_eq!(tags_from_text("rust, cli"), ["rust", "cli"]);
+        assert_eq!(tags_from_text("#Rust\tcli  #rust"), ["rust", "cli"]);
+        assert_eq!(tags_from_text("2024 v2 #1st 中文标签"), ["v2", "中文标签"]);
+        assert!(tags_from_text("").is_empty());
+        assert!(tags_from_text("  , ,").is_empty());
     }
 
     #[test]

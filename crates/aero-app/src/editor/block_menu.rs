@@ -13,6 +13,7 @@ use super::*;
 enum Submenu {
     Convert,
     Layout,
+    Table,
 }
 
 pub(super) struct BlockMenu {
@@ -20,6 +21,7 @@ pub(super) struct BlockMenu {
     revision: u64,
     origin: Point<Pixels>,
     submenu: Option<Submenu>,
+    table: Option<table::TableContext>,
 }
 
 /// 正在拖的块。松手时按落点重排。
@@ -120,9 +122,55 @@ impl Editor {
         let _ = self.close_color_menu(window, cx);
         self.slash = None;
         self.ensure_current_parse();
-        self.block_menu = Some(BlockMenu { block, revision: self.doc.version(), origin, submenu: None });
+        let table = self.doc.blocks().find(block).filter(|b| b.kind == BlockKind::Table).and_then(|b| {
+            let source = self.doc.slice(self.doc.content_range(b)).to_string();
+            let prefix = aero_core::containers::continuation(&self.doc, block);
+            let grid = table::parse_prefixed(&source, &prefix)?;
+            let cell =
+                self.focused.as_ref().and_then(|f| self.presenter_for(f.id, &f.range)).and_then(|key| {
+                    if key.id == block
+                        && let presenter::Part::Cell(row, column) = key.part
+                    {
+                        Some((row, column))
+                    } else {
+                        None
+                    }
+                });
+            Some(table::TableContext { cell, rows: grid.data_rows().count(), columns: grid.columns() })
+        });
+        self.block_menu =
+            Some(BlockMenu { block, revision: self.doc.version(), origin, submenu: None, table });
         self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn open_table_menu(
+        &mut self,
+        key: presenter::Key,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_block_menu(key.id, origin, window, cx);
+        if let Some(menu) = &mut self.block_menu
+            && let Some(table) = &mut menu.table
+            && let presenter::Part::Cell(row, column) = key.part
+        {
+            table.cell = Some((row, column));
+            menu.submenu = Some(Submenu::Table);
+        }
+    }
+
+    fn block_menu_table(&mut self, action: table::TableAction, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.block_menu.take() else { return };
+        cx.notify();
+        if menu.revision != self.doc.version() {
+            return;
+        }
+        let Some(table) = menu.table else { return };
+        let (row, column) = table.cell.unwrap_or((table.rows - 1, table.columns - 1));
+        let key = presenter::Key { id: menu.block, part: presenter::Part::Cell(row, column) };
+        self.change_table(key, action, window, cx);
     }
 
     pub(super) fn close_block_menu(&mut self, cx: &mut Context<Self>) -> bool {
@@ -518,6 +566,12 @@ impl Editor {
                                 }
                                 cx.notify();
                             }
+                            "table" => {
+                                if let Some(menu) = &mut this.block_menu {
+                                    menu.submenu = Some(Submenu::Table);
+                                }
+                                cx.notify();
+                            }
                             "color" => this.block_menu_color(window, cx),
                             "cut" => this.block_menu_cut(window, cx),
                             "layout" => {
@@ -569,6 +623,9 @@ impl Editor {
             row("block-menu-convert", "转换为 ▸".into(), "convert"),
             row("block-menu-color", "颜色 ▸".into(), "color"),
         ];
+        if menu.table.is_some() {
+            rows.push(row("block-menu-table", "表格行列 ▸".into(), "table"));
+        }
         if prose {
             let label = if self.block_shows_source(block) { "完成源码" } else { "编辑源码" };
             rows.push(row("block-menu-source", label.into(), "source"));
@@ -647,11 +704,83 @@ impl Editor {
                                 .children(rows),
                         )
                         .when(convert, |el| el.child(self.render_block_convert_menu(cx)))
-                        .when(layout, |el| el.child(self.render_block_layout_menu(cx))),
+                        .when(layout, |el| el.child(self.render_block_layout_menu(cx)))
+                        .when(menu.submenu == Some(Submenu::Table), |el| {
+                            el.child(self.render_table_menu(cx))
+                        }),
                 ),
             )
             .into_any_element(),
         )
+    }
+
+    fn render_table_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        use table::TableAction::*;
+        let table = self.block_menu.as_ref().and_then(|menu| menu.table.as_ref());
+        let cell = table.and_then(|table| table.cell);
+        let body = cell.is_some_and(|(row, _)| row > 0);
+        let can_delete_column = cell.is_some() && table.is_some_and(|table| table.columns > 1);
+        let rows = [
+            ("table-row-before", "上方插入行", RowBefore, body, "表头必须保持在第一行"),
+            (
+                "table-row-after",
+                if cell.is_some() { "下方插入行" } else { "末尾添加行" },
+                RowAfter,
+                table.is_some(),
+                "",
+            ),
+            ("table-delete-row", "删除当前行", DeleteRow, body, "不能删除表头"),
+            ("table-column-before", "左侧插入列", ColumnBefore, cell.is_some(), "先选择单元格"),
+            (
+                "table-column-after",
+                if cell.is_some() { "右侧插入列" } else { "末尾添加列" },
+                ColumnAfter,
+                table.is_some(),
+                "",
+            ),
+            ("table-delete-column", "删除当前列", DeleteColumn, can_delete_column, "至少保留一列"),
+        ]
+        .into_iter()
+        .map(|(id, label, action, enabled, reason)| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .px_2()
+                .py_1()
+                .text_sm()
+                .rounded(px(4.))
+                .opacity(if enabled { 1. } else { 0.4 })
+                .child(label)
+                .when(!enabled, |el| {
+                    el.child(div().text_xs().child(if cell.is_none() {
+                        "先选择单元格"
+                    } else {
+                        reason
+                    }))
+                })
+                .when(enabled, |el| {
+                    el.cursor_default().hover(|s| s.bg(cx.theme().list_hover)).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.block_menu_table(action, window, cx);
+                        }),
+                    )
+                })
+        });
+        v_flex()
+            .debug_selector(|| "block-menu-table-list".into())
+            .occlude()
+            .w(px(200.))
+            .p_1()
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().popover_foreground)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(px(8.))
+            .shadow_lg()
+            .children(rows)
+            .into_any_element()
     }
 
     pub(super) fn can_increase_visual_indent(current: u8, width: Pixels) -> bool {
@@ -672,7 +801,7 @@ impl Editor {
         let current = block.map_or(0, |b| aero_core::properties::indent(&b.attrs));
         let width = block
             .and_then(|b| self.unit_bounds.iter().find(|(id, _)| *id == b.id))
-            .map_or(px(COLUMN_WIDTH), |(_, bounds)| bounds.size.width);
+            .map_or(px(self.appearance.column_width), |(_, bounds)| bounds.size.width);
         let can_visual_increase = supported && Self::can_increase_visual_indent(current, width);
         let can_visual_decrease = supported && current > 0;
         let (increase_label, decrease_label, key, can_increase, can_decrease) = if list_item {

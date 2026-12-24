@@ -296,6 +296,7 @@ impl Meta {
         path: &str,
         fragment: Option<&str>,
         limit: usize,
+        offset: usize,
     ) -> rusqlite::Result<Vec<BacklinkRow>> {
         let mut st = self.conn.prepare(
             "SELECT n.note_id, n.path, n.title, n.mtime_ns, n.size, n.hash, n.block_count, n.aliases,
@@ -303,11 +304,17 @@ impl Meta {
              FROM notes dst JOIN links l ON l.resolved_note_id = dst.note_id
              JOIN notes n ON n.note_id = l.source_note_id
              WHERE dst.path = ?1 AND n.note_id != dst.note_id AND (?2 IS NULL OR l.fragment = ?2)
-             ORDER BY n.path, l.byte_start LIMIT ?3",
+             ORDER BY n.path, l.byte_start LIMIT ?3 OFFSET ?4",
         )?;
-        st.query_map(params![path, fragment, limit.min(i64::MAX as usize) as i64], |r| {
-            Ok(BacklinkRow { source: row_to_note(r)?, range: r.get(8)?..r.get(9)? })
-        })?
+        st.query_map(
+            params![
+                path,
+                fragment,
+                limit.min(i64::MAX as usize) as i64,
+                offset.min(i64::MAX as usize) as i64
+            ],
+            |r| Ok(BacklinkRow { source: row_to_note(r)?, range: r.get(8)?..r.get(9)? }),
+        )?
         .collect()
     }
 

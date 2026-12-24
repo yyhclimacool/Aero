@@ -33,6 +33,8 @@ struct Row {
 /// item's entire subtree stay intact so inherited paint and nested layout are unchanged.
 pub(super) struct Viewport {
     dirty: bool,
+    /// 正文一行的估算高度（字号 × 行高），行还没量过高度时用
+    pub(super) font_size: f32,
     pending: Vec<usize>,
     rows: Vec<Row>,
     prefix: Vec<Pixels>,
@@ -47,6 +49,7 @@ impl Default for Viewport {
     fn default() -> Self {
         Self {
             dirty: true,
+            font_size: crate::appearance::DEFAULT_BODY_FONT_SIZE,
             pending: Vec::new(),
             rows: Vec::new(),
             prefix: vec![px(0.)],
@@ -60,6 +63,12 @@ impl Default for Viewport {
 }
 
 impl Viewport {
+    /// 排版前提变了（字号、列宽）：丢掉量过的行高，下一帧重新量。
+    pub(super) fn invalidate(&mut self) {
+        self.rows.clear();
+        self.dirty = true;
+    }
+
     fn rebuild(&mut self, doc: &Document, units: &[Unit], pending: &[usize]) {
         let heights: HashMap<_, _> = self.rows.iter().map(|r| (r.key, r.height)).collect();
         self.rows.clear();
@@ -131,7 +140,7 @@ impl Viewport {
         let height = heights
             .get(&key)
             .copied()
-            .unwrap_or_else(|| px(BODY_FONT_SIZE * BODY_LINE_HEIGHT * (*unit - first).max(1) as f32));
+            .unwrap_or_else(|| px(self.font_size * BODY_LINE_HEIGHT * (*unit - first).max(1) as f32));
         self.rows.push(Row { key, content, units: first..*unit, height, gap: px(gap) });
     }
 
@@ -143,7 +152,7 @@ impl Viewport {
             height: heights
                 .get(&RowKey::Pending(offset))
                 .copied()
-                .unwrap_or(px(BODY_FONT_SIZE * BODY_LINE_HEIGHT)),
+                .unwrap_or(px(self.font_size * BODY_LINE_HEIGHT)),
             gap: px(GAP),
         });
     }
@@ -276,6 +285,7 @@ impl Editor {
         });
         pending.sort_unstable();
         pending.dedup();
+        self.viewport.font_size = self.appearance.body_font_size;
         if self.viewport.dirty || self.viewport.pending != pending {
             let offset = self.scroll.offset();
             let top = -offset.y - self.viewport.origin;

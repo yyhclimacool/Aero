@@ -963,7 +963,7 @@ fn every_visible_glyph_is_drawn_inside_the_text_area(cx: &mut TestAppContext) {
                 let start = ta.range_to_bounds(&(i..i)).expect("laid out");
                 let advance = cx.text_system().layout_width(
                     cx.text_system().resolve_font(&gpui_kit::font(".SystemUIFont")),
-                    px(super::BODY_FONT_SIZE),
+                    px(crate::appearance::DEFAULT_BODY_FONT_SIZE),
                     c,
                 );
                 assert!(

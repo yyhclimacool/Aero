@@ -87,9 +87,22 @@ fn markdown_nested(
     let image_style = style.clone();
     let image_id = id.clone();
     let file_chip_editor = editor.clone();
+    let card_editor = editor.clone();
     with_links(TextView::markdown(id.clone(), text), &editor)
         .style(style.clone())
         .selectable(false)
+        .markdown_block_parser(|node, cx| {
+            if !matches!(node, markdown_ast::Node::Paragraph(_)) {
+                return None;
+            }
+            let source = cx.node_source(node)?;
+            let card = aero_core::rich_content::link_card(source)?;
+            Some(MarkdownNode::new("link-card", card).markdown(source.to_owned()))
+        })
+        .markdown_block_renderer("link-card", move |node, _, cx| {
+            let card = node.data::<aero_core::rich_content::LinkCard>().expect("link card parser data");
+            render_link_card(card, &card_editor, cx)
+        })
         .markdown_block_parser(|node, cx| {
             let source = cx.node_source(node)?;
             let is_pdf = matches!(node, markdown_ast::Node::Paragraph(_))
@@ -848,6 +861,51 @@ fn image_source(id: SharedString, embed: &ImageEmbed, style: &TextViewStyle, cx:
         .text_size(px(13.))
         .text_color(cx.theme().muted_foreground)
         .child(embed.source.clone())
+        .into_any_element()
+}
+
+fn render_link_card(
+    card: &aero_core::rich_content::LinkCard,
+    editor: &Entity<super::Editor>,
+    cx: &App,
+) -> AnyElement {
+    let url = card.url.clone();
+    let selector = format!("link-card:{url}");
+    let editor = editor.clone();
+    let hover = cx.theme().list_hover;
+    h_flex()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .p_3()
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background)
+        .cursor_pointer()
+        .hover(move |el| el.bg(hover))
+        .child(Icon::new(IconName::FileText).size(px(24.)).text_color(cx.theme().muted_foreground))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(card.site.clone()))
+                .child(div().text_xs().text_color(cx.theme().info).truncate().child(card.url.clone()))
+                .child(
+                    div().text_xs().text_color(cx.theme().muted_foreground).child("网页链接 · 不自动联网"),
+                ),
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            if link_click(&url, event) == LinkClick::External {
+                editor.update(cx, |editor, cx| editor.open_external_link(&url, window, cx));
+            }
+        })
         .into_any_element()
 }
 

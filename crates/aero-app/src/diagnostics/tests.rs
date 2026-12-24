@@ -92,7 +92,11 @@ fn detail_expiry_and_anonymous_identity_are_session_local() {
         r.flush();
         let rows = records(&r.session_dir);
         assert!(rows.iter().any(|r| r["event"] == "visible"));
-        assert!(rows.iter().any(|r| r["phase"] == "visible_phase"));
+        assert!(
+            rows.iter().any(|row| row["phase"] == "visible_phase"),
+            "seconds={} records={rows:?}",
+            r.seconds()
+        );
         assert!(!rows.iter().any(|r| r["phase"] == "hidden_phase"));
         assert!(!rows.iter().any(|r| r["event"] == "hidden_before" || r["event"] == "hidden_after"));
     });
@@ -222,6 +226,36 @@ fn process_probe() {
         assert_eq!(flags, -1);
         return;
     }
+    if mode == "span_callsite" {
+        let root = crate::paths::app_data_dir().join("logs");
+        recorded(&root, Default::default(), |_| {
+            std::thread::spawn(|| {
+                drop(Operation::new("unsubscribed", Default::default()));
+            })
+            .join()
+            .unwrap();
+            tracing::info!(target: "aero::diagnostics", event = "visible_control");
+            Operation::new("subscribed", Default::default()).finish(Outcome::Ok);
+        });
+        return;
+    }
+    if mode == "detail_callsite" {
+        let root = crate::paths::app_data_dir().join("logs");
+        recorded(&root, Default::default(), |recorder| {
+            recorder.detail_until.store(recorder.seconds() + 10, Ordering::Relaxed);
+            let operation = Operation::new("detail_callsite", Default::default());
+            let worker_operation = operation.clone();
+            std::thread::spawn(move || {
+                worker_operation.stage("worker_phase", Default::default());
+            })
+            .join()
+            .unwrap();
+            tracing::debug!(target: "aero::diagnostics", event = "visible_control");
+            operation.stage("visible_phase", Default::default());
+            operation.finish(Outcome::Ok);
+        });
+        return;
+    }
     let guard = init("probe").expect("probe diagnostics available");
     let operation = Operation::new("probe", Default::default());
     if mode == "caught" {
@@ -331,6 +365,77 @@ fn probe(data: &Path, mode: &str) -> std::process::Output {
         stdout: Vec::new(),
         stderr: Vec::new(),
     }
+}
+
+#[test]
+fn operation_spans_survive_first_use_on_an_unsubscribed_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(probe(dir.path(), "span_callsite").status.success());
+    let session = fs::read_dir(dir.path().join("logs")).unwrap().next().unwrap().unwrap().path();
+    let rows = records(&session);
+    assert!(rows.iter().any(|row| row["event"] == "visible_control"), "{rows:?}");
+    assert!(rows.iter().any(|row| row["kind"] == "subscribed" && row["phase"] == "accepted"), "{rows:?}");
+    assert!(rows.iter().any(|row| row["kind"] == "subscribed" && row["outcome"] == "ok"), "{rows:?}");
+}
+
+#[test]
+fn operation_cancellation_returns_to_its_subscriber() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let path = recorded(dir.path(), Default::default(), |_| {
+        let operation = Operation::new("worker_cancel", Default::default());
+        std::thread::spawn(move || {
+            recorded(other.path(), Default::default(), |_| drop(operation));
+        })
+        .join()
+        .unwrap();
+    });
+    let rows = records(&path);
+    assert_eq!(
+        rows.iter().filter(|row| row["kind"] == "worker_cancel" && row["outcome"] == "cancelled").count(),
+        1,
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn operation_scope_carries_its_subscriber_and_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = recorded(dir.path(), Default::default(), |_| {
+        let operation = Operation::new("worker_scope", Facts { doc_id: 7, ..Default::default() });
+        std::thread::spawn(move || {
+            operation.scope(|| {
+                tracing::warn!(target: "aero::legacy", event = "worker_event");
+                Operation::new("worker_child", Default::default()).finish(Outcome::Ok);
+            });
+            operation.finish(Outcome::Ok);
+        })
+        .join()
+        .unwrap();
+    });
+    let rows = records(&path);
+    let root = rows.iter().find(|row| row["kind"] == "worker_scope").unwrap()["operation_id"].clone();
+    assert!(
+        rows.iter()
+            .any(|row| row["event"] == "worker_event" && row["operation_id"] == root && row["doc_id"] == 7),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["kind"] == "worker_child" && row["parent_id"] == root && row["doc_id"] == 7),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn operation_stages_survive_first_use_on_an_unsubscribed_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(probe(dir.path(), "detail_callsite").status.success());
+    let session = fs::read_dir(dir.path().join("logs")).unwrap().next().unwrap().unwrap().path();
+    let rows = records(&session);
+    assert!(rows.iter().any(|row| row["event"] == "visible_control"), "{rows:?}");
+    assert!(rows.iter().any(|row| row["phase"] == "visible_phase"), "{rows:?}");
+    assert!(rows.iter().any(|row| row["phase"] == "worker_phase"), "{rows:?}");
 }
 
 #[cfg(target_os = "macos")]

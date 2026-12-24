@@ -5,6 +5,7 @@
 //! 处理不了（光标不在首行 / 末行）时 `cx.propagate()` 再交还给 gpui-base 的文本控件。
 
 use gpui_kit::*;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 actions!(
@@ -35,8 +36,26 @@ actions!(
         OpenDaily,
         ToggleSidebar,
         TogglePanel,
+        SplitEditor,
+        SplitSameEditor,
+        SplitEditorVertical,
+        SplitActiveHorizontal,
+        SplitActiveVertical,
+        CloseEditorPane,
+        CloseEditorSplit,
+        FocusOtherEditor,
+        /// ⌘⌥\：专注模式，只留正文与一条保存 / 冲突指示（`ui_design.md` 2.2）
+        ToggleFocusMode,
+        /// ⌘[：回到上一条浏览记录（3.3）
+        HistoryBack,
+        /// ⌘]：前进到下一条浏览记录（3.3）
+        HistoryForward,
         /// 手动立即保存
         SaveNow,
+        ExportMarkdown,
+        ExportHtml,
+        ExportJson,
+        PrintNote,
         /// 把文件树里选中的笔记（没有则是打开中的笔记）移到废纸篓
         DeleteNote,
         /// ⌘⇧F：左侧栏切到搜索视图并聚焦输入框（`ui_design.md` 4.2）
@@ -120,6 +139,11 @@ pub struct RevealInFinder(pub String);
 #[action(namespace = aero, no_json)]
 pub struct CopyNotePath(pub String);
 
+/// 标签树右键菜单：把这个标签全库改成新名字（4.4）
+#[derive(Clone, Debug, PartialEq, Eq, Action)]
+#[action(namespace = aero, no_json)]
+pub struct RenameTag(pub String);
+
 actions!(
     editor,
     [
@@ -166,14 +190,33 @@ actions!(
         CloseImageViewer,
         /// `⌘V`：剪贴板里是位图 / 文件就导入到 `<note>.assets/`；是文字就交还给文本控件
         PasteAttachment,
+        PastePlainText,
         /// `⌘⇧H`：把上次用过的颜色应用到选中的文字或选中的块（7.7）
         ApplyLastColor,
         /// `⌘/`：打开颜色菜单（7.7）。块菜单（5.3）做出来之后它会变成菜单里的"颜色 ▸"
         OpenColorMenu,
+        /// `⌘F`：文档内查找（5.8）；`⌘⌥F` 带上替换行
+        OpenFind,
+        OpenFindReplace,
+        /// 查找条里的 `Esc`
+        CloseFind,
+        /// 查找条里的 `⏎` / `⇧⏎`
+        FindNext,
+        FindPrev,
+        /// `⌘⇧O`：标题跳转（9 / 14）
+        OpenHeadingJump,
+        /// 标题跳转里的 `↑` / `↓` / `⏎` / `Esc`
+        HeadingJumpPrev,
+        HeadingJumpNext,
+        ConfirmHeadingJump,
+        CloseHeadingJump,
         /// 颜色菜单里的 `Tab` / `Esc`
         ConfirmColorMenu,
         ConfirmSyncSource,
         CloseColorMenu,
+        /// 属性条里的 `⏎` / `Esc`（5.1）
+        CommitPropertyEdit,
+        CancelPropertyEdit,
         /// 当前笔记在「隐藏标记」和「整篇源码」之间换（9.1）
         ToggleNoteSource,
         /// 偏好：聚焦时显示源码，等于原来的 Live Preview（9.1）
@@ -194,6 +237,346 @@ pub struct ConvertBlock(pub u8);
 #[derive(Clone, Debug, PartialEq, Eq, Action)]
 #[action(namespace = editor, no_json)]
 pub struct FormatInline(pub aero_core::inline_format::Format);
+
+/// 可以改键位的快捷键（`ui_design.md` 14）。`defaults` 必须与 [`init`] 里注册的绑定一致：
+/// 改键时按这里把默认键位解绑，再注册新键位。编辑器内部的键位（方向键、⏎、⇥）不在此列。
+pub struct Shortcut {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub action: fn() -> Box<dyn Action>,
+    /// 默认键位与上下文谓词
+    pub defaults: &'static [(&'static str, Option<&'static str>)],
+}
+
+pub fn shortcuts() -> &'static [Shortcut] {
+    &[
+        Shortcut {
+            id: "settings",
+            label: "设置…",
+            action: || Box::new(OpenSettings),
+            defaults: &[("cmd-,", None)],
+        },
+        Shortcut {
+            id: "open-workspace",
+            label: "打开 Workspace…",
+            action: || Box::new(OpenWorkspace),
+            defaults: &[("cmd-o", None)],
+        },
+        Shortcut {
+            id: "new-note",
+            label: "新建笔记",
+            action: || Box::new(NewNote),
+            defaults: &[("cmd-n", None)],
+        },
+        Shortcut {
+            id: "open-daily",
+            label: "今日日记",
+            action: || Box::new(OpenDaily),
+            defaults: &[("cmd-shift-d", None)],
+        },
+        Shortcut {
+            id: "save",
+            label: "保存笔记",
+            action: || Box::new(SaveNow),
+            defaults: &[("cmd-s", None)],
+        },
+        Shortcut {
+            id: "search",
+            label: "全文搜索",
+            action: || Box::new(OpenSearch),
+            defaults: &[("cmd-shift-f", None)],
+        },
+        Shortcut {
+            id: "files",
+            label: "在文件树中定位当前笔记",
+            action: || Box::new(OpenFiles),
+            defaults: &[("cmd-shift-e", None)],
+        },
+        Shortcut {
+            id: "quick-open",
+            label: "快速打开",
+            action: || Box::new(QuickOpen),
+            defaults: &[("cmd-p", None)],
+        },
+        Shortcut {
+            id: "command-palette",
+            label: "命令面板",
+            action: || Box::new(CommandPalette),
+            defaults: &[("cmd-shift-p", None)],
+        },
+        Shortcut {
+            id: "sidebar",
+            label: "折叠 / 展开左侧栏",
+            action: || Box::new(ToggleSidebar),
+            defaults: &[("cmd-\\", None)],
+        },
+        Shortcut {
+            id: "panel",
+            label: "折叠 / 展开右侧面板",
+            action: || Box::new(TogglePanel),
+            defaults: &[("cmd-shift-\\", None), ("cmd-|", None)],
+        },
+        Shortcut {
+            id: "focus-mode",
+            label: "专注模式",
+            action: || Box::new(ToggleFocusMode),
+            defaults: &[("cmd-alt-\\", None)],
+        },
+        Shortcut {
+            id: "history-back",
+            label: "后退",
+            action: || Box::new(HistoryBack),
+            defaults: &[("cmd-[", None)],
+        },
+        Shortcut {
+            id: "history-forward",
+            label: "前进",
+            action: || Box::new(HistoryForward),
+            defaults: &[("cmd-]", None)],
+        },
+        Shortcut {
+            id: "new-tab",
+            label: "新建标签页",
+            action: || Box::new(NewTab),
+            defaults: &[("cmd-t", None)],
+        },
+        Shortcut {
+            id: "close-tab",
+            label: "关闭标签页",
+            action: || Box::new(CloseTab),
+            defaults: &[("cmd-w", None)],
+        },
+        Shortcut {
+            id: "reopen-tab",
+            label: "重新打开关闭的标签页",
+            action: || Box::new(ReopenClosedTab),
+            defaults: &[("cmd-shift-t", None)],
+        },
+        Shortcut {
+            id: "next-tab",
+            label: "下一个标签页",
+            action: || Box::new(NextTab),
+            defaults: &[("cmd-shift-]", None), ("cmd-}", None), ("ctrl-tab", None)],
+        },
+        Shortcut {
+            id: "prev-tab",
+            label: "上一个标签页",
+            action: || Box::new(PrevTab),
+            defaults: &[("cmd-shift-[", None), ("cmd-{", None), ("ctrl-shift-tab", None)],
+        },
+    ]
+}
+
+fn shortcut(id: &str) -> Option<&'static Shortcut> {
+    shortcuts().iter().find(|shortcut| shortcut.id == id)
+}
+
+/// 键位的规范写法：`shift-cmd-p` 与 `cmd-shift-p` 是同一个键位。
+fn canonical_keystrokes(keystrokes: &str) -> String {
+    let parts: Vec<&str> = keystrokes.split('-').collect();
+    let mut modifiers: Vec<&'static str> = Vec::new();
+    let mut key = String::new();
+    for (ix, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            // 末尾的 "-" 本身是键位，例如 "cmd--"
+            if ix + 1 == parts.len() {
+                key = "-".into();
+            }
+            continue;
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "cmd" | "super" | "win" | "platform" => modifiers.push("cmd"),
+            "ctrl" | "control" => modifiers.push("ctrl"),
+            "alt" | "option" => modifiers.push("alt"),
+            "shift" => modifiers.push("shift"),
+            "fn" | "function" => modifiers.push("fn"),
+            _ => {
+                key = part.to_ascii_lowercase();
+                if part.len() == 1 && part.as_bytes()[0].is_ascii_uppercase() {
+                    modifiers.push("shift");
+                }
+            }
+        }
+    }
+    modifiers.sort_unstable();
+    modifiers.dedup();
+    let mut result = modifiers.join("-");
+    if !result.is_empty() {
+        result.push('-');
+    }
+    result.push_str(&key);
+    result
+}
+
+/// 快捷键当前生效的键位：有自定义就用自定义，否则取第一条默认键位。
+pub fn effective_keystroke(id: &str, overrides: &BTreeMap<String, String>) -> Option<String> {
+    let shortcut = shortcut(id)?;
+    match overrides.get(id) {
+        Some(custom) => Some(custom.clone()),
+        None => shortcut.defaults.first().map(|(keystrokes, _)| (*keystrokes).to_string()),
+    }
+}
+
+/// 另一个快捷键已经占用了这个键位时，返回它的名字。
+pub fn conflicting_shortcut(
+    id: &str,
+    keystrokes: &str,
+    overrides: &BTreeMap<String, String>,
+) -> Option<&'static str> {
+    let wanted = canonical_keystrokes(keystrokes);
+    shortcuts()
+        .iter()
+        .filter(|shortcut| shortcut.id != id)
+        .find(|shortcut| {
+            let taken = match overrides.get(shortcut.id) {
+                Some(custom) => vec![canonical_keystrokes(custom)],
+                None => shortcut.defaults.iter().map(|(default, _)| canonical_keystrokes(default)).collect(),
+            };
+            taken.contains(&wanted)
+        })
+        .map(|shortcut| shortcut.label)
+}
+
+/// 键位不能用作快捷键的原因；可以就用时返回 `None`。
+pub fn keybinding_rejection(
+    id: &str,
+    keystrokes: &str,
+    overrides: &BTreeMap<String, String>,
+) -> Option<String> {
+    let has_command_modifier = keystrokes.split('-').any(|part| {
+        matches!(
+            part.to_ascii_lowercase().as_str(),
+            "cmd" | "super" | "win" | "platform" | "ctrl" | "control" | "alt" | "option"
+        )
+    });
+    if !has_command_modifier {
+        return Some("快捷键要带上 ⌘、⌃ 或 ⌥，否则会和输入正文抢键。".into());
+    }
+    conflicting_shortcut(id, keystrokes, overrides).map(|label| format!("「{label}」已经用了这个键位。"))
+}
+
+fn context_predicate(context: Option<&str>) -> Option<Rc<KeyBindingContextPredicate>> {
+    context.map(|context| {
+        Rc::new(KeyBindingContextPredicate::parse(context).expect("key binding context must be valid"))
+    })
+}
+
+fn load_binding(
+    keystrokes: &str,
+    action: Box<dyn Action>,
+    context: Option<&str>,
+    cx: &App,
+) -> Option<KeyBinding> {
+    KeyBinding::load(keystrokes, action, context_predicate(context), false, None, cx).ok()
+}
+
+/// 键位能不能解析（保存前先确认，免得写进 `state.toml` 之后注册不上）。
+pub fn keybinding_parses(id: &str, keystrokes: &str, cx: &App) -> bool {
+    shortcut(id).is_some_and(|shortcut| load_binding(keystrokes, (shortcut.action)(), None, cx).is_some())
+}
+
+/// 快捷键当前键位的显示文本（`⌘⌥P`）；解析不了就原样显示。
+pub fn shortcut_display(id: &str, overrides: &BTreeMap<String, String>, cx: &App) -> String {
+    let Some(keystrokes) = effective_keystroke(id, overrides) else {
+        return String::new();
+    };
+    let Some(shortcut) = shortcut(id) else {
+        return keystrokes;
+    };
+    match load_binding(&keystrokes, (shortcut.action)(), None, cx) {
+        Some(binding) => binding
+            .keystrokes()
+            .iter()
+            .map(|key| gpui_kit::component::kbd::Kbd::format(key.as_keystroke()))
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => keystrokes,
+    }
+}
+
+/// 录到的按键写成键位字符串（与 `KeyBinding::load` 的写法一致）。
+pub fn unparse_keystroke(keystroke: &Keystroke) -> String {
+    let mut result = String::new();
+    if keystroke.modifiers.function {
+        result.push_str("fn-");
+    }
+    if keystroke.modifiers.control {
+        result.push_str("ctrl-");
+    }
+    if keystroke.modifiers.alt {
+        result.push_str("alt-");
+    }
+    if keystroke.modifiers.platform {
+        result.push_str("cmd-");
+    }
+    if keystroke.modifiers.shift {
+        result.push_str("shift-");
+    }
+    result.push_str(&keystroke.key);
+    result
+}
+
+/// 已经注册进 keymap 的自定义键位（id → 键位），下次应用时据此解绑。
+#[derive(Default)]
+struct AppliedKeybindings(BTreeMap<String, String>);
+
+impl Global for AppliedKeybindings {}
+
+/// 把自定义键位注册进 keymap：先解绑默认键位，再注册新键位（后注册的胜出）。
+/// 恢复默认的快捷键重新注册一遍默认键位，因为之前解绑过。
+pub fn apply_keybindings(overrides: &BTreeMap<String, String>, cx: &mut App) {
+    let applied = cx.try_global::<AppliedKeybindings>().map(|applied| applied.0.clone()).unwrap_or_default();
+    let mut bindings = Vec::new();
+    let mut next = BTreeMap::new();
+    for shortcut in shortcuts() {
+        let custom = overrides.get(shortcut.id).map(String::as_str).filter(|custom| {
+            !shortcut
+                .defaults
+                .iter()
+                .any(|(default, _)| canonical_keystrokes(default) == canonical_keystrokes(custom))
+        });
+        let previous = applied.get(shortcut.id).map(String::as_str);
+        let name = (shortcut.action)().name();
+        if let Some(previous) = previous
+            && Some(previous) != custom
+        {
+            for (_, context) in shortcut.defaults {
+                if let Some(binding) = load_binding(previous, Box::new(Unbind(name.into())), *context, cx) {
+                    bindings.push(binding);
+                }
+            }
+        }
+        match custom {
+            Some(custom) => {
+                for (default, context) in shortcut.defaults {
+                    if let Some(binding) = load_binding(default, Box::new(Unbind(name.into())), *context, cx)
+                    {
+                        bindings.push(binding);
+                    }
+                }
+                for (_, context) in shortcut.defaults {
+                    if let Some(binding) = load_binding(custom, (shortcut.action)(), *context, cx) {
+                        bindings.push(binding);
+                    }
+                }
+                next.insert(shortcut.id.to_string(), custom.to_string());
+            }
+            None => {
+                if previous.is_some() {
+                    for (default, context) in shortcut.defaults {
+                        if let Some(binding) = load_binding(default, (shortcut.action)(), *context, cx) {
+                            bindings.push(binding);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !bindings.is_empty() {
+        cx.bind_keys(bindings);
+    }
+    cx.set_global(AppliedKeybindings(next));
+}
 
 #[derive(Clone, Copy)]
 pub enum CommandScope {
@@ -250,6 +633,11 @@ pub fn commands() -> Vec<Command> {
         ),
         Command::new("open-daily", "今日日记", "daily journal jrrj", Workspace, OpenDaily),
         Command::new("save", "保存笔记", "save note bcbj", Note, SaveNow),
+        Command::new("export-md", "导出 Markdown…", "export markdown dc", Note, ExportMarkdown),
+        Command::new("export-html", "导出 HTML…", "export html dc", Note, ExportHtml),
+        Command::new("export-json", "导出 JSON…", "export json dc", Note, ExportJson),
+        #[cfg(target_os = "macos")]
+        Command::new("print-note", "打印笔记…", "print markdown dy", Note, PrintNote),
         Command::new("delete-note", "移到废纸篓", "delete trash ydfzl", NoteTarget, DeleteNote),
         Command::new("quick-open", "快速打开笔记…", "quick open ksdk", Workspace, QuickOpen),
         Command::new("search", "全文搜索", "search find qwss", Workspace, OpenSearch),
@@ -276,6 +664,56 @@ pub fn commands() -> Vec<Command> {
             ShowBacklinks,
         ),
         Command::new("outline", "显示大纲", "outline headings dg", Workspace, ShowOutline),
+        Command::new(
+            "editor-split",
+            "左右分栏 / 合并视图",
+            "split editor columns fb hl",
+            Workspace,
+            SplitEditor,
+        ),
+        Command::new(
+            "editor-split-close",
+            "合并为单栏",
+            "close merge split editor hf dl",
+            Workspace,
+            CloseEditorSplit,
+        ),
+        Command::new(
+            "editor-pane-other",
+            "切换到另一栏",
+            "focus other editor pane qh ly l",
+            Workspace,
+            FocusOtherEditor,
+        ),
+        Command::new(
+            "editor-pane-split-right",
+            "向右拆分活动栏",
+            "split active pane right",
+            Workspace,
+            SplitActiveHorizontal,
+        ),
+        Command::new(
+            "editor-pane-split-down",
+            "向下拆分活动栏",
+            "split active pane down",
+            Workspace,
+            SplitActiveVertical,
+        ),
+        Command::new(
+            "editor-pane-close",
+            "关闭活动栏，保留笔记",
+            "close active pane view",
+            Workspace,
+            CloseEditorPane,
+        ),
+        Command::new("editor-split-same", "同篇分栏", "same split editor", Workspace, SplitSameEditor),
+        Command::new(
+            "editor-split-direction",
+            "切换左右 / 上下分栏",
+            "vertical horizontal split editor",
+            Workspace,
+            SplitEditorVertical,
+        ),
         Command::new("new-tab", "新建标签页", "new tab xjbqy", Workspace, NewTab),
         Command::new("close-tab", "关闭标签页", "close tab gbbqy", Workspace, CloseTab),
         Command::new(
@@ -324,6 +762,9 @@ pub fn commands() -> Vec<Command> {
         ),
         Command::new("sidebar", "折叠 / 展开左侧栏", "toggle sidebar zcl", Workspace, ToggleSidebar),
         Command::new("panel", "折叠 / 展开右侧面板", "toggle panel ycmb", Workspace, TogglePanel),
+        Command::new("focus-mode", "专注模式", "focus mode zzzms", Workspace, ToggleFocusMode),
+        Command::new("history-back", "后退", "back history ht", Workspace, HistoryBack),
+        Command::new("history-forward", "前进", "forward history qj", Workspace, HistoryForward),
         Command::new("undo", "撤销", "undo cx", Editor, DocUndo),
         Command::new("redo", "重做", "redo cz", Editor, DocRedo),
         Command::new("edit-link", "插入或编辑链接", "link url insert edit lj", Editor, EditLink),
@@ -395,6 +836,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-\\", ToggleSidebar, None),
         KeyBinding::new("cmd-shift-\\", TogglePanel, None),
         KeyBinding::new("cmd-|", TogglePanel, None),
+        KeyBinding::new("cmd-alt-\\", ToggleFocusMode, None),
+        // 文本控件里 ⌘[ / ⌘] 仍是缩进 / 取消缩进（`Input` 上下文更深）；浏览态与工作区焦点下才是浏览历史。
+        KeyBinding::new("cmd-[", HistoryBack, None),
+        KeyBinding::new("cmd-]", HistoryForward, None),
         // 标签页（`ui_design.md` 14）。⇧ 与 [ ] 组合时 macOS 可能报成 { }，两种写法都绑
         KeyBinding::new("cmd-t", NewTab, None),
         KeyBinding::new("cmd-w", CloseTab, None),
@@ -415,6 +860,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-k", EditLink, Some("Editor > Input")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-cmd-space", OpenCharacterPalette, Some("Editor > Input")),
+        KeyBinding::new("cmd-b", FormatInline(Format::Bold), Some("Editor")),
+        KeyBinding::new("cmd-i", FormatInline(Format::Italic), Some("Editor")),
+        KeyBinding::new("cmd-e", FormatInline(Format::Code), Some("Editor")),
+        KeyBinding::new("cmd-shift-s", FormatInline(Format::Strike), Some("Editor")),
         KeyBinding::new("cmd-b", FormatInline(Format::Bold), Some("Editor > Input")),
         KeyBinding::new("cmd-i", FormatInline(Format::Italic), Some("Editor > Input")),
         KeyBinding::new("cmd-e", FormatInline(Format::Code), Some("Editor > Input")),
@@ -423,6 +872,28 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-h", ApplyLastColor, Some("Editor > Input")),
         // ⌘/ 是块菜单的键位（14 节）；块菜单还没做，先直接打开它唯一做好的那一项——颜色
         KeyBinding::new("cmd-/", OpenColorMenu, Some("Editor > Input")),
+        // 文档内查找（5.8）：⌘F 比文本控件自己的 Search 更深；查找条里的 ⏎ / ⇧⏎ / Esc 走 FindBar 上下文，
+        // 否则编辑器的 enter（拆块）与 escape（退出编辑）会抢走它们
+        KeyBinding::new("cmd-f", OpenFind, Some("Editor > Input")),
+        KeyBinding::new("cmd-f", OpenFind, Some("Editor")),
+        KeyBinding::new("cmd-alt-f", OpenFindReplace, Some("Editor > Input")),
+        KeyBinding::new("cmd-alt-f", OpenFindReplace, Some("Editor")),
+        KeyBinding::new("cmd-shift-o", OpenHeadingJump, Some("Editor > Input")),
+        KeyBinding::new("cmd-shift-o", OpenHeadingJump, Some("Editor")),
+        KeyBinding::new("cmd-alt-f", OpenFindReplace, Some("FindBar > Input")),
+        KeyBinding::new("enter", FindNext, Some("FindBar > Input")),
+        KeyBinding::new("shift-enter", FindPrev, Some("FindBar > Input")),
+        KeyBinding::new("escape", CloseFind, Some("FindBar > Input")),
+        KeyBinding::new("escape", CloseFind, Some("FindBar")),
+        // 标题跳转（9 / 14）：焦点在浮层的查询框上，↑ / ↓ / ⏎ / Esc 都要先于编辑器与文本控件的同键绑定
+        KeyBinding::new("up", HeadingJumpPrev, Some("HeadingJump > Input")),
+        KeyBinding::new("down", HeadingJumpNext, Some("HeadingJump > Input")),
+        KeyBinding::new("enter", ConfirmHeadingJump, Some("HeadingJump > Input")),
+        KeyBinding::new("escape", CloseHeadingJump, Some("HeadingJump > Input")),
+        KeyBinding::new("up", HeadingJumpPrev, Some("HeadingJump")),
+        KeyBinding::new("down", HeadingJumpNext, Some("HeadingJump")),
+        KeyBinding::new("enter", ConfirmHeadingJump, Some("HeadingJump")),
+        KeyBinding::new("escape", CloseHeadingJump, Some("HeadingJump")),
         // 颜色菜单（7.7）：焦点在菜单的过滤输入框上，这些绑定比控件自己的同键绑定更晚注册，先于它们匹配
         KeyBinding::new("up", MoveColorMenu(0, -1), Some("ColorMenu > Input")),
         KeyBinding::new("down", MoveColorMenu(0, 1), Some("ColorMenu > Input")),
@@ -439,6 +910,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-z", DocRedo, Some("Input")),
         KeyBinding::new("cmd-z", gpui_kit::base::input::Undo, Some("PdfPageInput > Input")),
         KeyBinding::new("cmd-shift-z", gpui_kit::base::input::Redo, Some("PdfPageInput > Input")),
+        // 属性条（5.1）：焦点在属性输入框上，⏎ 提交、Esc 收起；⌘Z / ⇧⌘Z 只撤销输入框里的字，不动文档
+        KeyBinding::new("enter", CommitPropertyEdit, Some("PropertyBar > Input")),
+        KeyBinding::new("escape", CancelPropertyEdit, Some("PropertyBar > Input")),
+        KeyBinding::new("cmd-z", gpui_kit::base::input::Undo, Some("PropertyBar > Input")),
+        KeyBinding::new("cmd-shift-z", gpui_kit::base::input::Redo, Some("PropertyBar > Input")),
         // 编辑态里 ⇧↑↓ 越过块边界时升级为块选中；否则 propagate 给控件扩展字符选区
         KeyBinding::new("shift-up", ExtendBlockUp, Some("Input")),
         KeyBinding::new("shift-down", ExtendBlockDown, Some("Input")),
@@ -452,6 +928,8 @@ pub fn init(cx: &mut App) {
         // 比文本控件自己的 cmd-v 更具体：先看剪贴板里有没有图片 / 文件，没有就 propagate 回去按文字粘贴
         KeyBinding::new("cmd-v", PasteAttachment, Some("Editor > Input")),
         KeyBinding::new("cmd-v", PasteAttachment, Some("Editor")),
+        KeyBinding::new("cmd-shift-v", PastePlainText, Some("Editor > Input")),
+        KeyBinding::new("cmd-shift-v", PastePlainText, Some("Editor")),
         KeyBinding::new("up", SelectBlockUp, Some("Editor")),
         KeyBinding::new("down", SelectBlockDown, Some("Editor")),
         KeyBinding::new("shift-up", ExtendBlockUp, Some("Editor")),
@@ -553,6 +1031,11 @@ pub fn sync_menus(state: MenuState, cx: &mut App) {
             MenuItem::action("作为副本导入…", ImportNoteCopy),
             MenuItem::action("今日日记", OpenDaily),
             MenuItem::action("保存", SaveNow),
+            MenuItem::action("导出 Markdown…", ExportMarkdown),
+            MenuItem::action("导出 HTML…", ExportHtml),
+            MenuItem::action("导出 JSON…", ExportJson),
+            #[cfg(target_os = "macos")]
+            MenuItem::action("打印笔记…", PrintNote),
             MenuItem::separator(),
             MenuItem::action("新建标签页", NewTab),
             MenuItem::action("关闭标签页", CloseTab),
@@ -614,6 +1097,46 @@ pub fn sync_menus(state: MenuState, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn custom_keystrokes_override_defaults_and_conflicts_are_detected() {
+        use std::collections::BTreeMap;
+        let mut overrides = BTreeMap::new();
+        assert_eq!(super::effective_keystroke("quick-open", &overrides).as_deref(), Some("cmd-p"));
+        assert_eq!(super::conflicting_shortcut("command-palette", "cmd-p", &overrides), Some("快速打开"));
+        overrides.insert("quick-open".to_string(), "cmd-alt-p".to_string());
+        assert_eq!(super::effective_keystroke("quick-open", &overrides).as_deref(), Some("cmd-alt-p"));
+        assert_eq!(
+            super::conflicting_shortcut("quick-open", "cmd-alt-p", &overrides),
+            None,
+            "自己的键位不算冲突"
+        );
+        assert_eq!(super::conflicting_shortcut("command-palette", "cmd-alt-p", &overrides), Some("快速打开"));
+        assert_eq!(
+            super::conflicting_shortcut("command-palette", "cmd-p", &overrides),
+            None,
+            "改掉的默认键位空出来了"
+        );
+        assert_eq!(
+            super::conflicting_shortcut("command-palette", "alt-cmd-p", &overrides),
+            Some("快速打开"),
+            "修饰键顺序不影响判断"
+        );
+        assert_eq!(super::effective_keystroke("no-such-shortcut", &overrides), None);
+    }
+
+    #[test]
+    fn keybindings_need_a_command_modifier_and_must_not_collide() {
+        use std::collections::BTreeMap;
+        let overrides = BTreeMap::new();
+        assert!(super::keybinding_rejection("quick-open", "p", &overrides).is_some(), "单键会和正文抢键");
+        assert!(super::keybinding_rejection("quick-open", "shift-p", &overrides).is_some());
+        assert_eq!(super::keybinding_rejection("quick-open", "cmd-alt-p", &overrides), None);
+        assert_eq!(
+            super::keybinding_rejection("command-palette", "cmd-p", &overrides).as_deref(),
+            Some("「快速打开」已经用了这个键位。")
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn emoji_command_is_scoped_to_the_editor() {
@@ -651,5 +1174,23 @@ mod tests {
             labels,
             ["关于 Aero", "检查更新", "设置…", "服务", "隐藏 Aero", "隐藏其他", "全部显示", "退出 Aero",]
         );
+    }
+
+    #[test]
+    fn focus_mode_is_reachable_from_the_command_palette() {
+        let command = super::commands()
+            .into_iter()
+            .find(|c| c.id == "focus-mode")
+            .expect("focus mode must be discoverable without the keyboard shortcut");
+        assert!(matches!(command.scope, super::CommandScope::Workspace));
+    }
+
+    #[test]
+    fn browsing_history_is_reachable_from_the_command_palette() {
+        let commands = super::commands();
+        let back = commands.iter().find(|c| c.id == "history-back").expect("后退必须能从命令面板找到");
+        let forward = commands.iter().find(|c| c.id == "history-forward").expect("前进必须能从命令面板找到");
+        assert!(matches!(back.scope, super::CommandScope::Workspace));
+        assert!(matches!(forward.scope, super::CommandScope::Workspace));
     }
 }

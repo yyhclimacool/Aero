@@ -467,6 +467,74 @@ pub fn scan_embeds(src: &str) -> Vec<EmbedSpan> {
         .collect()
 }
 
+pub(crate) fn scan_embeds_tree<'a>(root: &'a comrak::nodes::AstNode<'a>, src: &str) -> Vec<EmbedSpan> {
+    if !src.contains("![[") {
+        return Vec::new();
+    }
+    let line_starts = line_starts(src);
+    let source_range = |mut position: Sourcepos| {
+        // Text 和父块需要包含末字节，不能沿用 Wikilink 的近似候选终点。
+        position.end.column += 1;
+        sourcepos_range(&line_starts, src, position)
+    };
+    let mut candidates = Vec::new();
+    for node in root.descendants().filter(|node| matches!(node.data().value, NodeValue::Text(_))) {
+        if node.ancestors().any(|parent| {
+            matches!(parent.data().value, NodeValue::Link(_) | NodeValue::Image(_) | NodeValue::WikiLink(_))
+        }) {
+            continue;
+        }
+        let Some(range) = source_range(node.data().sourcepos) else { continue };
+        let Some(text) = src.get(range.clone()) else { continue };
+        let limit = node
+            .ancestors()
+            .find_map(|parent| {
+                matches!(
+                    parent.data().value,
+                    NodeValue::Paragraph | NodeValue::Heading(_) | NodeValue::TableCell
+                )
+                .then(|| source_range(parent.data().sourcepos).map(|range| range.end))
+                .flatten()
+            })
+            .unwrap_or(range.end);
+        candidates.extend(text.match_indices("![[").map(|(offset, _)| (range.start + offset, limit)));
+    }
+    // FootnoteDefinition 被移到树尾，候选必须按源码排序。
+    candidates.sort_unstable();
+    candidates.dedup_by_key(|candidate| candidate.0);
+    let mut out = Vec::new();
+    let mut covered_until = 0;
+    for (start, limit) in candidates {
+        if start < covered_until || escaped_at(src, start) {
+            continue;
+        }
+        let Some(range) = anchor(src, start + 1..start + 3) else { continue };
+        if range.end > limit {
+            continue;
+        }
+        covered_until = range.end;
+        let inner = &src[range.start + 2..range.end - 2];
+        if inner.contains('\n')
+            || inner.match_indices(['[', ']']).any(|(offset, _)| !escaped_at(src, range.start + 2 + offset))
+        {
+            continue;
+        }
+        let (head, parameter) = split_alias(inner);
+        let (target, fragment) = split_target(head);
+        let fragment = fragment.filter(|fragment| !fragment.is_empty());
+        if target.is_empty() && fragment.is_none() {
+            continue;
+        }
+        out.push(EmbedSpan {
+            range: start..range.end,
+            target,
+            fragment,
+            parameter: parameter.map(|value| unescape(value.trim())).filter(|value| !value.is_empty()),
+        });
+    }
+    out
+}
+
 fn escaped_at(src: &str, at: usize) -> bool {
     src[..at].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }

@@ -121,6 +121,7 @@ dependencies = [
  "aero-embedding",
  "aero-index",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "gpui-kit",
@@ -139,9 +140,12 @@ dependencies = [
  "ratex-render",
  "ratex-types",
  "resvg 0.45.1",
+ "ring",
  "rmcp",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "tempfile",
  "tokio",
@@ -150,6 +154,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "ureq",
+ "url",
  "uuid",
 ]
 
@@ -158,11 +163,14 @@ name = "aero-core"
 version = "0.1.0"
 dependencies = [
  "comrak",
+ "html5ever",
  "ignore",
+ "markup5ever_rcdom",
  "proptest",
  "ropey 2.0.0-beta.1",
  "serde",
  "serde-saphyr",
+ "similar",
  "tempfile",
  "thiserror 2.0.20",
  "toml 1.1.6+spec-1.1.0",
@@ -177,6 +185,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "ort",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokenizers",

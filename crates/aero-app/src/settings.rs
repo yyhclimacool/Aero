@@ -1,27 +1,33 @@
 //! `⌘,` 设置：左侧分组，右侧是已经能改的偏好。
 //! 搜索与隐私仍由 [`crate::search_settings`] 管，这里只把它嵌进来。
 
+use std::rc::Rc;
+
 use gpui_kit::StatefulInteractiveElement as _;
+use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::component::button::Button;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::paths::LinkPreviewMode;
+use crate::paths::{LinkPreviewMode, ThemePreference};
 use crate::search_settings::{self, SearchSettings};
 use crate::workspace::WorkspaceView;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Editor,
+    Appearance,
+    Shortcuts,
     Search,
     Diagnostics,
     About,
 }
 
 pub fn open(workspace: Entity<WorkspaceView>, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| Settings::new(workspace, cx));
+    let view = cx.new(|cx| Settings::new(workspace, window, cx));
     window.open_dialog(cx, move |dialog, window, _| {
         dialog
             .title("设置")
@@ -47,21 +53,7 @@ pub fn open_about(window: &mut Window, cx: &mut App) {
 }
 
 pub fn open_updates(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, _| {
-        dialog
-            .title("检查更新")
-            .width(px(420.))
-            .child(info_panel(
-                "update-panel",
-                vec![
-                    format!("当前版本 {}", env!("CARGO_PKG_VERSION")),
-                    "这个构建没有配置更新源，不会联网检查。换版本时替换应用程序即可。".into(),
-                ],
-            ))
-            .footer(
-                Button::new("close-updates").label("好").on_click(|_, window, cx| window.close_dialog(cx)),
-            )
-    });
+    crate::updates::open(window, cx);
 }
 
 fn info_panel(id: &'static str, lines: Vec<String>) -> impl IntoElement {
@@ -77,6 +69,11 @@ struct Settings {
     workspace: Entity<WorkspaceView>,
     section: Section,
     search: Option<(EntityId, Entity<SearchSettings>)>,
+    font_input: Entity<InputState>,
+    _font_subscription: Subscription,
+    recording: Option<&'static str>,
+    keybinding_error: String,
+    _recorder: Subscription,
     _subscription: Subscription,
     _tick: Task<()>,
     exporting: bool,
@@ -84,8 +81,43 @@ struct Settings {
 }
 
 impl Settings {
-    fn new(workspace: Entity<WorkspaceView>, cx: &mut Context<Self>) -> Self {
+    fn new(workspace: Entity<WorkspaceView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&workspace, |_, _, cx| cx.notify());
+        let font_input = cx.new(|cx| InputState::new(window, cx).placeholder("默认字体"));
+        let font_subscription = cx.subscribe_in(&font_input, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        // 录制键位：先于所有动作与事件拿到按键，录制期间按下的键不触发任何功能
+        let this = cx.entity().downgrade();
+        let recorder = cx.intercept_keystrokes(move |event, _, cx| {
+            let Some(settings) = this.upgrade() else {
+                return;
+            };
+            let Some(id) = settings.read(cx).recording else {
+                return;
+            };
+            cx.stop_propagation();
+            let keystroke = &event.keystroke;
+            if keystroke.is_modifier_key() || keystroke.key.is_empty() {
+                return;
+            }
+            let keystrokes = crate::actions::unparse_keystroke(keystroke);
+            settings.update(cx, |settings, cx| {
+                settings.recording = None;
+                settings.keybinding_error = if keystrokes == "escape" {
+                    String::new()
+                } else {
+                    settings
+                        .workspace
+                        .update(cx, |workspace, cx| workspace.set_keybinding(id, &keystrokes, cx))
+                        .err()
+                        .unwrap_or_default()
+                };
+                cx.notify();
+            });
+        });
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
@@ -105,6 +137,11 @@ impl Settings {
             workspace,
             section: Section::Editor,
             search: None,
+            font_input,
+            _font_subscription: font_subscription,
+            recording: None,
+            keybinding_error: String::new(),
+            _recorder: recorder,
             _subscription: subscription,
             _tick: tick,
             exporting: false,
@@ -200,11 +237,62 @@ impl Settings {
             .into_any_element()
     }
 
-    fn search_view(&mut self, cx: &mut Context<Self>) -> Option<Entity<SearchSettings>> {
+    fn shortcuts_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let overrides = self.workspace.read(cx).keybindings().clone();
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let danger = cx.theme().danger;
+        let rows = crate::actions::shortcuts().iter().map(|shortcut| {
+            let id = shortcut.id;
+            let keystrokes = if self.recording == Some(id) {
+                "按下新键位…".to_string()
+            } else {
+                crate::actions::shortcut_display(id, &overrides, cx)
+            };
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w(px(0.)).text_sm().child(shortcut.label))
+                .child(div().min_w(px(88.)).text_sm().text_color(muted).child(keystrokes))
+                .child(shortcut_button(cx, id, "record", "录制", border))
+                .child(shortcut_button(cx, id, "reset", "默认", border))
+                .into_any_element()
+        });
+        v_flex()
+            .id("settings-shortcuts")
+            .debug_selector(|| "settings-shortcuts".into())
+            .w_full()
+            .gap_2()
+            .child(div().font_weight(FontWeight::MEDIUM).child("快捷键"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("点「录制」后按下新键位，Esc 取消。键位要带 ⌘、⌃ 或 ⌥，不能和别的快捷键重复。"),
+            )
+            .children(rows)
+            .when(!self.keybinding_error.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("settings-shortcut-error")
+                        .debug_selector(|| "settings-shortcut-error".into())
+                        .text_sm()
+                        .text_color(danger)
+                        .child(self.keybinding_error.clone()),
+                )
+            })
+            .child(
+                div().text_xs().text_color(muted).child("编辑器内部的键位（方向键、⏎、⇥、块菜单）不能改。"),
+            )
+            .into_any_element()
+    }
+
+    fn search_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<SearchSettings>> {
         let service = self.workspace.read(cx).semantic_service()?;
         let id = service.entity_id();
         if self.search.as_ref().is_none_or(|(bound, _)| *bound != id) {
-            self.search = Some((id, search_settings::view(service, cx)));
+            self.search = Some((id, search_settings::view(service, window, cx)));
         }
         self.search.as_ref().map(|(_, view)| view.clone())
     }
@@ -246,12 +334,15 @@ impl Render for Settings {
         let workspace = self.workspace.clone();
         let focus_source = workspace.read(cx).focus_shows_source();
         let preview = workspace.read(cx).link_preview();
+        let appearance = workspace.read(cx).appearance();
         let muted = cx.theme().muted_foreground;
         let sidebar = cx.theme().sidebar;
         let border = cx.theme().border;
-        let search = if self.section == Section::Search { self.search_view(cx) } else { None };
+        let search = if self.section == Section::Search { self.search_view(window, cx) } else { None };
         let diagnostics =
             if self.section == Section::Diagnostics { Some(self.diagnostics_section(cx)) } else { None };
+        let shortcuts =
+            if self.section == Section::Shortcuts { Some(self.shortcuts_section(cx)) } else { None };
         let height = px(420.).min(window.viewport_size().height * 0.7);
 
         h_flex()
@@ -269,6 +360,8 @@ impl Render for Settings {
                     .border_r_1()
                     .border_color(border)
                     .child(self.nav("settings-nav-editor", "编辑器", Section::Editor, cx))
+                    .child(self.nav("settings-nav-appearance", "外观", Section::Appearance, cx))
+                    .child(self.nav("settings-nav-shortcuts", "快捷键", Section::Shortcuts, cx))
                     .child(self.nav("settings-nav-search", "搜索与隐私", Section::Search, cx))
                     .child(self.nav("settings-nav-diagnostics", "日志与诊断", Section::Diagnostics, cx))
                     .child(self.nav("settings-nav-about", "关于", Section::About, cx)),
@@ -287,11 +380,63 @@ impl Render for Settings {
                         let accent = cx.theme().accent;
                         el.child(editor_section(focus_source, preview, muted, border, accent, workspace))
                     })
+                    .when(self.section == Section::Appearance, |el| {
+                        let border = cx.theme().border;
+                        let accent = cx.theme().accent;
+                        let fonts = cx.text_system().all_font_names();
+                        let query = self.font_input.read(cx).value().to_string();
+                        el.child(appearance_section(
+                            appearance,
+                            self.font_input.clone(),
+                            query,
+                            fonts,
+                            muted,
+                            border,
+                            accent,
+                            self.workspace.clone(),
+                        ))
+                    })
                     .when(self.section == Section::Search, |el| el.child(search_section(search, muted)))
+                    .children(shortcuts)
                     .children(diagnostics)
                     .when(self.section == Section::About, |el| el.child(about_section())),
             )
     }
+}
+
+/// 快捷键行里的按钮：`录制` 开始录新键位，`默认` 恢复默认键位。
+fn shortcut_button(
+    cx: &mut Context<Settings>,
+    id: &'static str,
+    kind: &'static str,
+    label: &'static str,
+    border: Hsla,
+) -> AnyElement {
+    let selector = format!("settings-shortcut-{kind}-{id}");
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .px_2()
+        .py(px(3.))
+        .rounded_md()
+        .text_sm()
+        .cursor_pointer()
+        .border_1()
+        .border_color(border)
+        .child(label)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.keybinding_error.clear();
+            if kind == "record" {
+                this.recording = Some(id);
+            } else {
+                this.recording = None;
+                this.workspace.update(cx, |workspace, cx| workspace.reset_keybinding(id, cx));
+            }
+            cx.notify();
+        }))
+        .into_any_element()
 }
 
 fn editor_section(
@@ -352,6 +497,197 @@ fn editor_section(
                 .child(preview_button("settings-preview-command", "按住 ⌘", LinkPreviewMode::Command))
                 .child(preview_button("settings-preview-off", "关闭", LinkPreviewMode::Off)),
         )
+        .into_any_element()
+}
+
+type StepHandler = Rc<dyn Fn(f32, &mut App)>;
+
+/// 步进器：`−` / `+` 两个按钮夹着当前值。
+fn stepper(
+    dec_id: &'static str,
+    inc_id: &'static str,
+    value_id: &'static str,
+    value: String,
+    border: Hsla,
+    on_step: StepHandler,
+) -> AnyElement {
+    let button = move |id: &'static str, label: &'static str, delta: f32| {
+        let on_step = on_step.clone();
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .w(px(24.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .text_sm()
+            .cursor_pointer()
+            .child(label)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                on_step(delta, cx);
+            })
+    };
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(button(dec_id, "−", -1.))
+        .child(
+            div().id(value_id).debug_selector(move || value_id.into()).min_w(px(56.)).text_sm().child(value),
+        )
+        .child(button(inc_id, "+", 1.))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn appearance_section(
+    appearance: crate::appearance::Appearance,
+    font_input: Entity<InputState>,
+    query: String,
+    fonts: Vec<String>,
+    muted: Hsla,
+    border: Hsla,
+    accent: Hsla,
+    workspace: Entity<WorkspaceView>,
+) -> AnyElement {
+    let theme_button = |id: &'static str, label: &'static str, preference: ThemePreference| {
+        let workspace = workspace.clone();
+        let on = appearance.theme == preference;
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .px_2()
+            .py(px(4.))
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .border_1()
+            .border_color(if on { accent } else { border })
+            .child(label)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                workspace.update(cx, |workspace, cx| workspace.set_theme(preference, window, cx));
+            })
+    };
+    let font_size = appearance.body_font_size;
+    let column_width = appearance.column_width;
+    let size_step = {
+        let workspace = workspace.clone();
+        Rc::new(move |delta: f32, cx: &mut App| {
+            workspace.update(cx, |workspace, cx| workspace.set_body_font_size(font_size + delta, cx));
+        }) as Rc<dyn Fn(f32, &mut App)>
+    };
+    let width_step = {
+        let workspace = workspace.clone();
+        Rc::new(move |delta: f32, cx: &mut App| {
+            workspace.update(cx, |workspace, cx| workspace.set_column_width(column_width + delta * 40., cx));
+        }) as Rc<dyn Fn(f32, &mut App)>
+    };
+    let needle = query.trim().to_lowercase();
+    let options: Vec<String> = fonts
+        .into_iter()
+        .filter(|name| needle.is_empty() || name.to_lowercase().contains(&needle))
+        .take(6)
+        .collect();
+    let current_font = appearance
+        .body_font_family
+        .clone()
+        .map(|family| family.to_string())
+        .unwrap_or_else(|| "默认（跟随主题）".into());
+    let apply_input = font_input.clone();
+    let apply_workspace = workspace.clone();
+    let reset_input = font_input.clone();
+    let reset_workspace = workspace.clone();
+    v_flex()
+        .id("settings-appearance")
+        .debug_selector(|| "settings-appearance".into())
+        .w_full()
+        .gap_4()
+        .child(div().font_weight(FontWeight::MEDIUM).child("主题"))
+        .child(
+            h_flex()
+                .gap_2()
+                .child(theme_button("settings-theme-system", "跟随系统", ThemePreference::System))
+                .child(theme_button("settings-theme-light", "浅色", ThemePreference::Light))
+                .child(theme_button("settings-theme-dark", "深色", ThemePreference::Dark)),
+        )
+        .child(div().text_xs().text_color(muted).child("跟随系统时，系统外观一变就跟着换。"))
+        .child(div().font_weight(FontWeight::MEDIUM).child("正文字体"))
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .id("settings-font-family-input")
+                        .debug_selector(|| "settings-font-family-input".into())
+                        .w(px(220.))
+                        .child(Input::new(&font_input).small()),
+                )
+                .child(div().debug_selector(|| "settings-font-apply".into()).child(
+                    Button::new("settings-font-apply-button").label("应用").on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let name = apply_input.read(cx).value().to_string();
+                        apply_workspace
+                            .update(cx, |workspace, cx| workspace.set_body_font_family(Some(name), cx));
+                    }),
+                ))
+                .child(div().debug_selector(|| "settings-font-reset".into()).child(
+                    Button::new("settings-font-reset-button").label("默认").on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        reset_input.update(cx, |input, cx| input.set_value("", window, cx));
+                        reset_workspace.update(cx, |workspace, cx| workspace.set_body_font_family(None, cx));
+                    }),
+                )),
+        )
+        .child(div().text_xs().text_color(muted).child(format!("当前：{current_font}")))
+        .children(options.into_iter().enumerate().map(|(ix, name)| {
+            let workspace = workspace.clone();
+            let input = font_input.clone();
+            let chosen = name.clone();
+            div()
+                .id(SharedString::from(format!("settings-font-option-{ix}")))
+                .debug_selector(move || format!("settings-font-option-{ix}"))
+                .px_2()
+                .py(px(3.))
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(muted.opacity(0.12)))
+                .child(name)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    input.update(cx, |input, cx| input.set_value(chosen.clone(), window, cx));
+                    workspace
+                        .update(cx, |workspace, cx| workspace.set_body_font_family(Some(chosen.clone()), cx));
+                })
+                .into_any_element()
+        }))
+        .child(div().font_weight(FontWeight::MEDIUM).child("正文字号"))
+        .child(stepper(
+            "settings-font-size-dec",
+            "settings-font-size-inc",
+            "settings-font-size-value",
+            format!("{font_size:.0} px"),
+            border,
+            size_step,
+        ))
+        .child(div().font_weight(FontWeight::MEDIUM).child("正文列宽"))
+        .child(stepper(
+            "settings-column-width-dec",
+            "settings-column-width-inc",
+            "settings-column-width-value",
+            format!("{column_width:.0} px"),
+            border,
+            width_step,
+        ))
         .into_any_element()
 }
 

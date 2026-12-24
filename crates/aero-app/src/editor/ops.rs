@@ -16,6 +16,246 @@ pub struct Plan {
     pub focus_offset: usize,
 }
 
+pub(super) fn replace_text_range(
+    doc: &Document,
+    units: &[Unit],
+    selection: Range<usize>,
+    replacement: &str,
+) -> Option<Plan> {
+    if units.iter().any(|unit| {
+        matches!(unit.kind, BlockKind::Table | BlockKind::Callout { .. })
+            && unit.range.start < selection.end
+            && selection.start < unit.range.end
+    }) {
+        return replace_control_range(doc, units, selection, replacement);
+    }
+    let first_index = units
+        .iter()
+        .position(|unit| unit.range.start <= selection.start && selection.start <= unit.range.end)?;
+    let last_index = units
+        .iter()
+        .rposition(|unit| unit.range.start <= selection.end && selection.end <= unit.range.end)?;
+    if first_index >= last_index
+        || units[first_index..=last_index].iter().any(|unit| unit.selection_range(doc).is_none())
+    {
+        return None;
+    }
+    let first = &units[first_index];
+    let last = &units[last_index];
+    let first_range = first.selection_range(doc)?;
+    let last_range = last.selection_range(doc)?;
+    if selection.start < first_range.start
+        || selection.start > first_range.end
+        || selection.end < last_range.start
+        || selection.end > last_range.end
+    {
+        return None;
+    }
+    let source = doc.to_string();
+    let left_source = &source[first_range.clone()];
+    let right_source = &source[last_range.clone()];
+    let start = selection.start - first_range.start;
+    let end = selection.end - last_range.start;
+    let mut left = if first.is_text() {
+        aero_core::inline_format::split_preserving_whitespace(left_source, start).0
+    } else {
+        left_source[..start].to_owned()
+    };
+    let mut right = if last.is_text() {
+        aero_core::inline_format::split_preserving_whitespace(right_source, end).1
+    } else {
+        right_source[end..].to_owned()
+    };
+    let heading = if last.is_text() { heading_prefix_len(right_source) } else { 0 };
+    if heading > 0 && !right.is_empty() {
+        right.insert_str(0, &right_source[..heading]);
+    }
+    let at = if first.is_text() {
+        let analysis = aero_core::markup::analyze(&left);
+        left.char_indices()
+            .filter(|(offset, _)| !analysis.conceals(*offset))
+            .map(|(offset, character)| offset + character.len_utf8())
+            .next_back()
+            .unwrap_or(left.len())
+    } else {
+        left.len()
+    };
+    left.insert_str(at, replacement);
+    let mut cursor = at + replacement.len();
+    if !first.is_text() {
+        let prefix = aero_core::containers::continuation(doc, first.id);
+        let (body, caret) = aero_core::containers::repair_prefixes(&left, &prefix, true, cursor..cursor);
+        left = body;
+        cursor = caret.end;
+        if left.is_empty() || left.ends_with('\n') {
+            left.push_str(&prefix);
+            cursor += prefix.len();
+        }
+    }
+    if !last.is_text() {
+        let prefix = aero_core::containers::continuation(doc, last.id);
+        right = aero_core::containers::repair_prefixes(&right, &prefix, true, 0..0).0;
+        if right.is_empty() || right.ends_with('\n') {
+            right.push_str(&prefix);
+        }
+    }
+    let focus_offset = first_range.start + cursor;
+    let joined = format!("{left}{}", &right[heading.min(right.len())..]);
+    let mut ids: Vec<_> = units[first_index + 1..last_index].iter().map(|unit| unit.id).collect();
+    let empty_left = first.is_text()
+        && replacement.is_empty()
+        && aero_core::markup::analyze(&left).visible_text(&left).trim().is_empty();
+    let empty_right =
+        last.is_text() && aero_core::markup::analyze(&right).visible_text(&right).trim().is_empty();
+    if empty_left {
+        ids.push(first.id);
+    }
+    if empty_right {
+        ids.push(last.id);
+    }
+    let mut edits = block_ops::deletions(doc, &source, &ids);
+    if !empty_right {
+        edits.push(Edit::replace(last_range, right));
+    }
+    if !empty_left {
+        edits.push(Edit::replace(first_range, left));
+    }
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+    let mut next = doc.clone();
+    next.edit_group(edits).ok()?;
+    next.reparse();
+    let current = super::units::units(&next);
+    let parent = |id| {
+        next.blocks()
+            .iter()
+            .find(|(_, block)| block.children.iter().any(|child| child.id == id))
+            .map(|(_, block)| block.id)
+    };
+    if first.is_text()
+        && last.is_text()
+        && parent(first.id) == parent(last.id)
+        && let Some(index) = current.iter().position(|unit| unit.id == last.id)
+        && index > 0
+        && current[index - 1].id == first.id
+        && let Backspace::Edit(plan) = backspace_at_start(&next, &current, index)
+    {
+        next.edit(plan.edit).ok()?;
+        next.reparse();
+        let merged = next.blocks().find(first.id)?;
+        // 解析会忽略段首空白，合并正文仍需保留两端原片段的空格。
+        let range = next.content_range(merged);
+        next.edit(Edit::replace(range, joined)).ok()?;
+    }
+    let edit = super::text_ops::minimal_edit(0, &source, &next.to_string())?;
+    Some(Plan { edit, focus_offset })
+}
+
+fn replace_control_range(
+    doc: &Document,
+    units: &[Unit],
+    selection: Range<usize>,
+    replacement: &str,
+) -> Option<Plan> {
+    use super::presenter::Part;
+    let parts: Vec<_> = units.iter().flat_map(|unit| unit.selection_parts(doc)).collect();
+    let first =
+        parts.iter().position(|(_, range)| range.start <= selection.start && selection.start <= range.end)?;
+    let last =
+        parts.iter().rposition(|(_, range)| range.start <= selection.end && selection.end <= range.end)?;
+    if first >= last {
+        return None;
+    }
+    let mut edits = Vec::new();
+    let mut focus_offset = selection.start;
+    for (index, (key, range)) in parts.iter().enumerate().take(last + 1).skip(first) {
+        let source = doc.slice(range.clone()).to_string();
+        let kind = &doc.blocks().find(key.content_id())?.kind;
+        let code = matches!(kind, BlockKind::CodeFence { .. });
+        let left = if index == first {
+            let at = selection.start - range.start;
+            if code {
+                source[..at].to_owned()
+            } else {
+                aero_core::inline_format::split_preserving_whitespace(&source, at).0
+            }
+        } else {
+            String::new()
+        };
+        let mut right = if index == last {
+            let at = selection.end - range.start;
+            if code {
+                source[at..].to_owned()
+            } else {
+                aero_core::inline_format::split_preserving_whitespace(&source, at).1
+            }
+        } else {
+            String::new()
+        };
+        if index == last && matches!(kind, BlockKind::Heading { .. }) && !right.is_empty() {
+            right.insert_str(0, &source[..heading_prefix_len(&source)]);
+        }
+        let mut next = left;
+        let insertion = if code {
+            next.len()
+        } else {
+            let markup = aero_core::markup::analyze(&next);
+            next.char_indices()
+                .filter(|(at, _)| !markup.conceals(*at))
+                .map(|(at, ch)| at + ch.len_utf8())
+                .next_back()
+                .unwrap_or(next.len())
+        };
+        let mut inserted = if index == first { replacement.to_owned() } else { String::new() };
+        if matches!(key.part, Part::Cell(..) | Part::NestedCell(..)) {
+            let mut escaped = false;
+            inserted = inserted
+                .chars()
+                .flat_map(|ch| {
+                    let out = if ch == '|' && !escaped {
+                        "\\|".to_owned()
+                    } else if matches!(ch, '\n' | '\r' | '\t') {
+                        " ".to_owned()
+                    } else {
+                        ch.to_string()
+                    };
+                    escaped = ch == '\\' && !escaped;
+                    out.chars().collect::<Vec<_>>()
+                })
+                .collect();
+        }
+        next.insert_str(insertion, &inserted);
+        next.push_str(&right);
+        let mut caret = insertion + inserted.len();
+        let prefix = if key.part == Part::CalloutBody {
+            format!("{}> ", aero_core::containers::continuation(doc, key.id))
+        } else if code || matches!(key.part, Part::Nested(..)) {
+            aero_core::containers::continuation(doc, key.content_id())
+        } else {
+            String::new()
+        };
+        if code || key.part == Part::CalloutBody || matches!(key.part, Part::Nested(..)) {
+            let first_prefix = code || key.part == Part::CalloutBody;
+            let (fixed, cursor) =
+                aero_core::containers::repair_prefixes(&next, &prefix, first_prefix, caret..caret);
+            next = fixed;
+            caret = cursor.end;
+            if next.is_empty() || next.ends_with('\n') {
+                next.push_str(&prefix);
+                caret += prefix.len();
+            }
+        }
+        if index == first {
+            focus_offset = range.start + caret;
+        }
+        edits.push(Edit::replace(range.clone(), next));
+    }
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+    let mut next = doc.clone();
+    next.edit_group(edits).ok()?;
+    let edit = super::text_ops::minimal_edit(0, &doc.to_string(), &next.to_string())?;
+    Some(Plan { edit, focus_offset })
+}
+
 /// ⏎（非软换行）：
 /// - 列表项：空项退出列表（嵌套则降一级）；项末在整项之后新建一项；项中拆成两项
 /// - 其余：插入空行，光标后的部分成为新段落
@@ -1283,6 +1523,164 @@ mod tests {
             .filter(|&ix| us[ix].range.start <= plan.focus_offset)
             .map(|ix| doc.slice(us[ix].range.clone()).to_string());
         (doc.to_string(), focused)
+    }
+
+    #[test]
+    fn cross_text_replacement_keeps_unselected_characters_and_merges_plain_siblings() {
+        let source = "abcde\n\nuvwxyz\n";
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let plan = replace_text_range(&doc, &us, 2..10, "新").expect("跨块字符选区应能替换");
+        assert_eq!(plan.focus_offset, "ab新".len());
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "ab新xyz\n");
+        doc.undo().unwrap();
+        assert_eq!(doc.to_string(), source);
+    }
+
+    #[test]
+    fn cross_text_replacement_preserves_different_styles_and_endpoint_identity() {
+        let first = aero_core::identity::new_block_id();
+        let last = aero_core::identity::new_block_id();
+        let source = format!(
+            "**abc** {{.red custom=left}} ^{first}\n\nmiddle\n\n*xyz* {{.blue custom=right}} ^{last}\n"
+        );
+        let mut doc = Document::from_text(&source);
+        let us = units(&doc);
+        let end = source.find("*xyz*").unwrap() + "*xy".len();
+        let plan =
+            replace_text_range(&doc, &us, "**a".len()..end, "新").expect("应能只替换两端的字符与中间块");
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(
+            next,
+            format!("**a新** {{.red custom=left}} ^{first}\n\n*z* {{.blue custom=right}} ^{last}\n")
+        );
+        assert_eq!(doc.blocks().roots[0].persisted_id.as_deref(), Some(first.as_str()));
+        assert_eq!(doc.blocks().roots[1].persisted_id.as_deref(), Some(last.as_str()));
+    }
+
+    #[test]
+    fn cross_text_deletion_preserves_quotes_and_list_shells() {
+        let source = "> abcde\n>\n> uvwxyz\n\nlast\n";
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let selection = us[0].range.start + 2..us[1].range.start + 3;
+        let plan = replace_text_range(&doc, &us, selection, "").expect("引用内跨段选区应能删除");
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "> abxyz\n\nlast\n");
+        let source = "- abcde\n- uvwxyz\n";
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let selection = us[0].range.start + 2..us[1].range.start + 3;
+        let plan = replace_text_range(&doc, &us, selection, "").expect("列表项正文应保留外壳");
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "- ab\n- xyz\n");
+    }
+
+    #[test]
+    fn cross_text_deletion_of_complete_endpoints_does_not_reassign_their_ids() {
+        let before = aero_core::identity::new_block_id();
+        let first = aero_core::identity::new_block_id();
+        let last = aero_core::identity::new_block_id();
+        let after = aero_core::identity::new_block_id();
+        let source = format!("before ^{before}\n\nabc ^{first}\n\nxyz ^{last}\n\nafter ^{after}\n");
+        let mut doc = Document::from_text(&source);
+        let us = units(&doc);
+        let selection = us[1].range.start..us[2].range.end;
+        let plan = replace_text_range(&doc, &us, selection, "").expect("应能删除完全选中的正文");
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, format!("before ^{before}\n\nafter ^{after}\n"));
+        assert_eq!(doc.blocks().roots[0].persisted_id.as_deref(), Some(before.as_str()));
+        assert_eq!(doc.blocks().roots[1].persisted_id.as_deref(), Some(after.as_str()));
+    }
+
+    #[test]
+    fn cross_text_replacement_keeps_unselected_spaces_and_code_padding() {
+        let source = "ab cde\n\nuv w xyz\n";
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let selection = us[0].range.start + "ab ".len()..us[1].range.start + "uv w".len();
+        let plan = replace_text_range(&doc, &us, selection, "新").unwrap();
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "ab 新 xyz\n");
+    }
+
+    #[test]
+    fn cross_text_replacement_keeps_code_padding_valid() {
+        let source = "`` 中文字 ``\n\nlast\n";
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let selection = "`` 中".len()..us[1].range.start + "la".len();
+        let plan = replace_text_range(&doc, &us, selection, "新").unwrap();
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "``中新``st\n");
+    }
+
+    #[test]
+    fn cross_text_replacement_preserves_code_fences_and_literal_body() {
+        let source = "abcde\n\n```rust\nuvw**xyz**\n```\n\nlast\n";
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let code = us[1].id;
+        let end = source.find("uvw").unwrap() + 3;
+        let plan = replace_text_range(&doc, &us, 2..end, "新").expect("代码正文应支持字符端点");
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "ab新\n\n```rust\n**xyz**\n```\n\nlast\n");
+        assert!(doc.blocks().find(code).is_some());
+        doc.undo().unwrap();
+        assert_eq!(doc.to_string(), source);
+    }
+
+    #[test]
+    fn cross_text_replacement_from_code_keeps_empty_body_and_properties() {
+        let source = "~~~rust {custom=keep}\n**ab中😀**\n~~~\n\nuvwxyz\n";
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let code = doc.blocks().find(us[0].id).unwrap().clone();
+        let start = source.find("**ab").unwrap() + "**ab中".len();
+        let plan = replace_text_range(&doc, &us, start..us[1].range.start + 3, "新").unwrap();
+        assert_eq!(plan.focus_offset, start + "新".len());
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "~~~rust {custom=keep}\n**ab中新\n~~~\n\nxyz\n");
+        assert_eq!(doc.blocks().find(code.id).unwrap().attrs, code.attrs);
+
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let start = source.find("**ab").unwrap();
+        let plan = replace_text_range(&doc, &us, start..us[1].range.start + 3, "").unwrap();
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "~~~rust {custom=keep}\n\n~~~\n\nxyz\n");
+    }
+
+    #[test]
+    fn cross_text_replacement_deletes_an_intermediate_code_block() {
+        let source = "abcde\n\n```rust\nlet x = 1;\n```\n\nuvwxyz\n";
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let plan = replace_text_range(&doc, &us, 2..us[2].range.start + 3, "新").unwrap();
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "ab新xyz\n");
+        doc.undo().unwrap();
+        assert_eq!(doc.to_string(), source);
+    }
+
+    #[test]
+    fn cross_text_code_endpoints_keep_quote_and_list_prefixes() {
+        let source = "> abcde\n>\n> ```rust\n> uvwxyz\n> ```\n";
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let end = source.find("uvw").unwrap() + 3;
+        let plan = replace_text_range(&doc, &us, us[0].range.start + 2..end, "新").unwrap();
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "> ab新\n>\n> ```rust\n> xyz\n> ```\n");
+
+        let source = "- ```rust\n  abcde\n  ```\n- uvwxyz\n";
+        let mut doc = Document::from_text(source);
+        let us = units(&doc);
+        let start = source.find("abc").unwrap() + 2;
+        let plan = replace_text_range(&doc, &us, start..us[1].range.start + 3, "\n").unwrap();
+        let (next, _) = apply(&mut doc, plan);
+        assert_eq!(next, "- ```rust\n  ab\n  \n  ```\n- xyz\n");
     }
 
     #[test]

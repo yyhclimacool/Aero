@@ -90,11 +90,15 @@ impl Editor {
 
     /// 选区没变过才显示（延迟期间又动了就作废），顺手读一次按下态。
     fn show_toolbar(&mut self, selection: &Range<usize>, cx: &mut Context<Self>) {
-        let Some(f) = self.focused.as_ref() else { return };
         if self.textarea_selection(cx).as_ref() != Some(selection) {
             return;
         }
-        let range = f.range.start + selection.start..f.range.start + selection.end;
+        let range = if self.text_selection.is_some() {
+            selection.clone()
+        } else {
+            let Some(f) = self.focused.as_ref() else { return };
+            f.range.start + selection.start..f.range.start + selection.end
+        };
         let source = self.doc.to_string();
         let active = aero_core::inline_format::active(&source, range.clone());
         let colored = colors::inline_color(&source, range.clone(), Slot::Text).is_some()
@@ -166,7 +170,9 @@ impl Editor {
     }
 
     fn textarea_selection(&self, cx: &App) -> Option<Range<usize>> {
-        Some(self.focused.as_ref()?.textarea.read(cx).selected_range())
+        self.text_selection
+            .map(|selection| selection.range())
+            .or_else(|| self.focused.as_ref().map(|f| f.textarea.read(cx).selected_range()))
     }
 
     fn toggle_convert_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -284,10 +290,60 @@ impl Editor {
     /// 工具条浮层：锚在选区首行上方 8 px，顶部放不下就翻到下方；选区滚出视口时不画。
     pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let bar = self.toolbar.as_ref()?;
-        let f = self.focused.as_ref()?;
-        // 选区跨多行时锚定首行（5.9）
-        let anchor_at = bar.selection.start..bar.selection.start;
-        let line = f.textarea.read(cx).range_to_bounds(&anchor_at)?;
+        let line = if self.text_selection.is_some() {
+            let viewport = self.scroll.bounds();
+            self.presenters
+                .values()
+                .filter_map(|p| {
+                    let start = bar.selection.start.max(p.range.start);
+                    let end = bar.selection.end.min(p.range.end);
+                    if start >= end {
+                        return None;
+                    }
+                    let local = start - p.range.start;
+                    p.textarea.read(cx).range_to_bounds(&(local..local)).filter(|bounds| {
+                        bounds.bottom() >= viewport.top() && bounds.top() <= viewport.bottom()
+                    })
+                })
+                .min_by(|a, b| a.top().partial_cmp(&b.top()).unwrap_or(std::cmp::Ordering::Equal))?
+        } else {
+            let f = self.focused.as_ref()?;
+            let anchor_at = bar.selection.start..bar.selection.start;
+            f.textarea.read(cx).range_to_bounds(&anchor_at)?
+        };
+        if self.text_selection.is_some() {
+            let theme = cx.theme().clone();
+            return Some(
+                deferred(
+                    anchored()
+                        .position(point(
+                            line.left(),
+                            (line.top() - GAP - HEIGHT).max(self.scroll.bounds().top()),
+                        ))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(
+                            h_flex()
+                                .id("selection-toolbar")
+                                .debug_selector(|| "selection-toolbar".into())
+                                .occlude()
+                                .h(HEIGHT)
+                                .p_1()
+                                .gap_1()
+                                .bg(theme.popover)
+                                .text_color(theme.popover_foreground)
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded_md()
+                                .child(self.format_button(Format::Bold, "B", cx))
+                                .child(self.format_button(Format::Italic, "I", cx))
+                                .child(self.format_button(Format::Strike, "S", cx))
+                                .child(self.format_button(Format::Code, "<>", cx)),
+                        ),
+                )
+                .with_priority(1)
+                .into_any_element(),
+            );
+        }
         let viewport = self.scroll.bounds();
         if line.bottom() < viewport.origin.y || line.origin.y > viewport.bottom_right().y {
             return None;

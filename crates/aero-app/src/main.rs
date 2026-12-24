@@ -8,6 +8,7 @@
 //! - [`actions`]：快捷键总表（第 14 节）中 M1a 的部分
 
 mod actions;
+mod appearance;
 mod backlinks;
 mod branding;
 mod catalog;
@@ -17,8 +18,10 @@ mod demo_workspace;
 mod diagnostics;
 mod editor;
 mod file_tree;
+mod local_graph;
 mod matching;
 mod mcp;
+mod mentions;
 mod paths;
 mod quick_open;
 mod render;
@@ -33,12 +36,13 @@ mod tags_view;
 mod trash;
 #[cfg(debug_assertions)]
 mod ui_channel;
+mod updates;
 mod watch;
 mod workspace;
 
 use std::path::PathBuf;
 
-use gpui_kit::component::{Root, Theme, TitleBar};
+use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::*;
 
 use crate::workspace::WorkspaceView;
@@ -52,12 +56,15 @@ fn ui_parked() -> bool {
 }
 
 fn sync_window_theme(window: &mut Window, cx: &mut App) {
-    Theme::sync_system_appearance(Some(window), cx);
-    colors::apply_text_selection(cx);
+    appearance::apply_theme(appearance::appearance(cx).theme, Some(window), cx);
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = updates::apply_from_args(&args) {
+        std::process::exit(code);
+    }
+    let update_health = updates::startup_health_args(&mut args);
     let cli = cli::wants_cli(&args);
     let diagnostics = diagnostics::init(if cli { "cli" } else { "gui" });
     // 子命令走 CLI（方案 13.1）。无参数，或第一个参数是 Workspace 目录，才启动图形界面。
@@ -105,6 +112,15 @@ fn main() {
                         .detach();
                         WorkspaceView::new(initial_workspace, paths::app_data_dir(), window, cx)
                     });
+                    if let Some((directory, nonce)) = update_health {
+                        window.on_next_frame(move |window, _| {
+                            window.on_next_frame(move |_, _| {
+                                if let Err(error) = updates::confirm_startup(&directory, &nonce) {
+                                    log::error!("update startup: {error}");
+                                }
+                            });
+                        });
+                    }
                     cx.new(|cx| Root::new(workspace, window, cx))
                 })
                 .expect("failed to open window");

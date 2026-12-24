@@ -1,3 +1,25 @@
+/// 独占段落的 HTTP(S) 地址，不包含远程网页元数据。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkCard {
+    pub url: String,
+    pub site: String,
+}
+
+/// 识别整段唯一的 HTTP(S) URL 或尖括号自动链接。
+pub fn link_card(source: &str) -> Option<LinkCard> {
+    let source = source.trim();
+    let source = source.strip_prefix('<').and_then(|text| text.strip_suffix('>')).unwrap_or(source);
+    if source.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (scheme, _) = source.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let url = url::Url::parse(source).ok()?;
+    Some(LinkCard { site: url.host_str()?.to_owned(), url: url.into() })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PdfEmbed {
     pub target: String,
@@ -77,6 +99,30 @@ pub fn pdf_source_with_page(source: &str, page: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_link_card_accepts_only_absolute_http_urls() {
+        for source in ["https://example.com/notes#start", " <https://example.com/notes#start>\n"] {
+            assert_eq!(
+                link_card(source),
+                Some(LinkCard { url: "https://example.com/notes#start".into(), site: "example.com".into() })
+            );
+        }
+        for source in [
+            "",
+            "text https://example.com",
+            "https://example.com more",
+            "https://example.com\nhttps://example.org",
+            "[label](https://example.com)",
+            "`https://example.com`",
+            "javascript:alert(1)",
+            "file:///tmp/note",
+            "ftp://example.com",
+            "https:example.com",
+        ] {
+            assert!(link_card(source).is_none(), "{source}");
+        }
+    }
 
     #[test]
     fn mermaid_reads_fenced_code_without_changing_the_source() {

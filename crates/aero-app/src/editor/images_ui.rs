@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use aero_core::{Edit, Snapshot, Workspace, WorkspaceError, WorkspacePath};
 
-use crate::actions::{CloseImageViewer, PasteAttachment};
+use crate::actions::{CloseImageViewer, PasteAttachment, PastePlainText};
 use crate::render::{Attachment, RenderService, State};
 
 /// Chain complete requests, not just writes: repeated pastes keep their order and each is one undo step.
@@ -162,6 +162,20 @@ pub(super) struct ImageViewer {
     focus: FocusHandle,
 }
 
+fn clipboard_html() -> Option<String> {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        use objc2_app_kit::NSPasteboard;
+        use objc2_foundation::NSString;
+        let board = NSPasteboard::generalPasteboard();
+        let generation = board.changeCount();
+        let html = board.stringForType(&NSString::from_str("public.html"))?.to_string();
+        (generation == board.changeCount()).then_some(html)
+    }
+    #[cfg(any(not(target_os = "macos"), test))]
+    None
+}
+
 impl super::Editor {
     /// 接上渲染服务；没接上时图片块按源码显示（无 workspace 的测试上下文就是这样）。
     pub fn connect_images(&mut self, service: Entity<RenderService>, cx: &mut Context<Self>) {
@@ -178,15 +192,38 @@ impl super::Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(item) = cx.read_from_clipboard() else {
+        let item = cx.read_from_clipboard();
+        if self.text_selection.is_some()
+            && item
+                .as_ref()
+                .and_then(|item| item.metadata())
+                .and_then(|metadata| serde_json::from_str::<aero_core::clipboard::Payload>(metadata).ok())
+                .is_some_and(|payload| payload.version == 1)
+        {
+            window.push_notification(Notification::info("块内容需要在块间粘贴，请先取消字符选区。"), cx);
+            return;
+        }
+        if let Some(item) = &item
+            && self.paste_blocks(item, window, cx)
+        {
+            return;
+        }
+        if let Some(html) = clipboard_html()
+            && self.paste_html(&html, window, cx)
+        {
+            return;
+        }
+        let Some(item) = item else {
             cx.propagate();
             return;
         };
-        if self.paste_blocks(&item, window, cx) {
-            return;
-        }
         // 文字优先：从浏览器复制的图片往往同时带 HTML / 文字，用户要的是文字
         if item.entries().iter().any(|entry| matches!(entry, ClipboardEntry::String(_))) {
+            if let Some(text) = item.text()
+                && self.replace_selected_text(&text, window, cx)
+            {
+                return;
+            }
             cx.propagate();
             return;
         }
@@ -210,6 +247,99 @@ impl super::Editor {
         }
         bitmaps.extend(files);
         self.start_import(bitmaps, window, cx);
+    }
+
+    pub(super) fn paste_html(&mut self, html: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.paste_targets_document(window, cx) {
+            return false;
+        }
+        if self.io.suspended {
+            return true;
+        }
+        if self
+            .focused
+            .as_ref()
+            .and_then(|focused| focused.id)
+            .and_then(|id| self.units.iter().find(|unit| unit.id == id))
+            .is_some_and(|unit| {
+                matches!(unit.kind, aero_core::BlockKind::CodeFence { .. } | aero_core::BlockKind::CodeBlock)
+            })
+        {
+            return false;
+        }
+        let markdown = match aero_core::html::to_markdown(html) {
+            Ok(markdown) => markdown,
+            Err(error) => {
+                window.push_notification(Notification::error(error.to_string()).title("粘贴 HTML"), cx);
+                return true;
+            }
+        };
+        let markdown = markdown.trim_end_matches('\n');
+        if markdown.is_empty() {
+            return false;
+        }
+        self.insert_pasted_text(markdown, window, cx);
+        true
+    }
+
+    pub(super) fn capture_html_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.read_from_clipboard().is_some_and(|item| item.metadata().is_some()) {
+            return;
+        }
+        if let Some(html) = clipboard_html()
+            && self.paste_html(&html, window, cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn on_paste_plain_text(
+        &mut self,
+        _: &PastePlainText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.paste_targets_document(window, cx) {
+            cx.propagate();
+            return;
+        }
+        if self.io.suspended {
+            return;
+        }
+        if let Some(text) =
+            cx.read_from_clipboard().and_then(|item| item.text()).filter(|text| !text.is_empty())
+        {
+            self.insert_pasted_text(&text, window, cx);
+        }
+    }
+
+    fn paste_targets_document(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.is_focused(window)
+            || self
+                .focused
+                .as_ref()
+                .is_some_and(|focused| focused.textarea.focus_handle(cx).is_focused(window))
+    }
+
+    fn insert_pasted_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.replace_selected_text(text, window, cx) {
+            return;
+        }
+        self.ensure_current_parse();
+        let range = if let Some(focused) = &self.focused {
+            let selected = focused.textarea.read(cx).selected_range();
+            focused.range.start + selected.start..focused.range.start + selected.end
+        } else if let Some(selected) = self.selection {
+            self.units[selected.first()].range.start..self.units[selected.last()].range.end
+        } else {
+            self.doc.len()..self.doc.len()
+        };
+        let caret = range.start + text.len();
+        self.slash = None;
+        self.wiki = None;
+        self.tag_menu = None;
+        self.last_edit_at = None;
+        self.structural_edit(Edit::replace(range, text), caret, window, cx);
     }
 
     /// Finder 拖进编辑区：和 `⌘V` 的文件规则相同（`ui_design.md` 7.6 / 7.5）。

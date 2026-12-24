@@ -178,6 +178,13 @@ pub(crate) enum Operation {
         open: Option<WorkspacePath>,
         journal: PathBuf,
     },
+    /// 全库把一个标签改成另一个（4.4）：执行时才读盘算编辑，参与文件一起提交。
+    TagRename {
+        token: String,
+        old: String,
+        new: String,
+        journal: PathBuf,
+    },
     ApplyMcpReview {
         ids: Vec<String>,
         data: PathBuf,
@@ -223,6 +230,7 @@ impl Operation {
             Self::Paste { journal, .. }
             | Self::SyncReference { journal, .. }
             | Self::Transaction { journal, .. }
+            | Self::TagRename { journal, .. }
             | Self::ApplyMcpReview { journal, .. }
             | Self::CreateChild { journal, .. }
             | Self::Reparent { journal, .. } => *journal = path,
@@ -236,6 +244,7 @@ impl Operation {
             Self::Reparent { .. } => "document_reparent",
             Self::SyncReference { .. } => "sync_reference",
             Self::Transaction { .. } => "workspace_transaction",
+            Self::TagRename { .. } => "tag_rename",
             Self::ApplyMcpReview { .. } => "mcp_review_apply",
             Self::Create { .. } => "file_create",
             Self::Import { .. } => "file_import",
@@ -255,6 +264,8 @@ struct Outcome {
     removed: Vec<(WorkspacePath, Option<WorkspacePath>)>,
     touched: Vec<WorkspacePath>,
     error: Option<String>,
+    /// 操作成功，但有内容没敢动，需要用户去源码里处理。
+    warning: Option<String>,
 }
 
 fn insert_sync(
@@ -630,6 +641,43 @@ fn execute_with_paste_snapshot(
                 direction,
             ));
         }
+        Operation::TagRename { token, old, new, journal } => {
+            let mut changes = Vec::new();
+            let mut unreadable = Vec::new();
+            for path in workspace.notes().map_err(|e| e.to_string())? {
+                let (bytes, _) = workspace.read_bytes(&path).map_err(|e| e.to_string())?;
+                let mut doc = aero_core::Document::from_bytes(&bytes).map_err(|e| e.to_string())?;
+                let plan = aero_core::tag_rename::rename(&doc, &old, &new)?;
+                if !plan.unreadable.is_empty() {
+                    unreadable.push(path.clone());
+                }
+                if plan.edits.is_empty() {
+                    continue;
+                }
+                doc.edit_group(plan.edits).map_err(|e| e.to_string())?;
+                doc.reparse();
+                changes.push(FileChange { path, before: Some(bytes), after: Some(doc.to_bytes()) });
+            }
+            if changes.is_empty() {
+                return Err(if unreadable.is_empty() {
+                    format!("没有笔记使用 #{old}")
+                } else {
+                    format!(
+                        "没有能改写的 #{old}；{} 的 tags 结构较复杂，请在源码里整理",
+                        unreadable.iter().map(|path| path.as_str()).collect::<Vec<_>>().join("、")
+                    )
+                });
+            }
+            commit(workspace, &journal, changes.clone(), control)?;
+            outcome.touched = changes.iter().map(|change| change.path.clone()).collect();
+            outcome.history.push((token, changes, None));
+            if !unreadable.is_empty() {
+                outcome.warning = Some(format!(
+                    "{} 的 tags 结构较复杂，没有改动；请在源码里整理。",
+                    unreadable.iter().map(|path| path.as_str()).collect::<Vec<_>>().join("、")
+                ));
+            }
+        }
         Operation::ApplyMcpReview { ids, data, journal } => {
             let mut errors = Vec::new();
             if let Some(control) = control {
@@ -942,6 +990,9 @@ impl WorkspaceView {
                 }
                 if let Some(error) = outcome.error {
                     window.push_notification(Notification::error(error).title("文件操作"), cx);
+                }
+                if let Some(warning) = outcome.warning {
+                    window.push_notification(Notification::warning(warning).title("重命名标签"), cx);
                 }
                 if let Some(path) = outcome.trashed {
                     this.drop_tab_showing(&path, window, cx);

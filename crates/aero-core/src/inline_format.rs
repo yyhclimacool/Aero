@@ -49,6 +49,15 @@ pub struct Plan {
 /// delimiter. Only wrappers crossing the caret are rebuilt; all other source
 /// bytes, including link destinations and inline attributes, stay intact.
 pub fn split_at(src: &str, cursor: usize) -> (String, String) {
+    split_inline(src, cursor, false)
+}
+
+/// Balance inline wrappers without trimming the text beside a character selection.
+pub fn split_preserving_whitespace(src: &str, cursor: usize) -> (String, String) {
+    split_inline(src, cursor, true)
+}
+
+fn split_inline(src: &str, cursor: usize, preserve_whitespace: bool) -> (String, String) {
     let arena = Arena::new();
     let root = parse_document(&arena, src, &parse::comrak_options());
     let positions = SourceMap::new(src);
@@ -120,6 +129,7 @@ pub fn split_at(src: &str, cursor: usize) -> (String, String) {
         range: Range<usize>,
         cursor: usize,
         wrappers: &[(Range<usize>, Range<usize>, bool)],
+        preserve_whitespace: bool,
     ) -> (String, String) {
         if let Some((outer, body, code)) = wrappers.iter().find(|(outer, body, _)| {
             range.start <= outer.start
@@ -130,7 +140,7 @@ pub fn split_at(src: &str, cursor: usize) -> (String, String) {
                 && cursor <= body.end
                 && *body != range
         }) {
-            let (left, right) = divide(src, body.clone(), cursor, wrappers);
+            let (left, right) = divide(src, body.clone(), cursor, wrappers, preserve_whitespace);
             let wrap = |part: &str| {
                 if part.is_empty() {
                     return String::new();
@@ -156,16 +166,20 @@ pub fn split_at(src: &str, cursor: usize) -> (String, String) {
                 format!("{}{}", wrap(&right), &src[outer.end..range.end]),
             );
         }
-        (
-            src[range.start..cursor].trim_end_matches([' ', '\t']).to_owned(),
-            src[cursor..range.end].trim_start_matches([' ', '\t']).to_owned(),
-        )
+        if preserve_whitespace {
+            (src[range.start..cursor].to_owned(), src[cursor..range.end].to_owned())
+        } else {
+            (
+                src[range.start..cursor].trim_end_matches([' ', '\t']).to_owned(),
+                src[cursor..range.end].trim_start_matches([' ', '\t']).to_owned(),
+            )
+        }
     }
     let mut cursor = cursor.min(src.len());
     while !src.is_char_boundary(cursor) {
         cursor -= 1;
     }
-    divide(src, 0..src.len(), cursor, &wrappers)
+    divide(src, 0..src.len(), cursor, &wrappers, preserve_whitespace)
 }
 
 /// 选区已经带着的行内格式，按 [`Format`] 的固定顺序返回（选区浮动工具条的按下态，UI 设计 5.9）。

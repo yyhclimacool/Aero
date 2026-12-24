@@ -140,13 +140,53 @@ trait Renderer {
 
 struct Images;
 
+pub(crate) fn print_media(
+    source: Source,
+    bytes: &[u8],
+    text_system: Arc<TextSystem>,
+) -> Result<Vec<u8>, String> {
+    let image = match &source {
+        Source::Formula { latex, .. } => Math.rasterize(
+            &Request { kind: Kind::Math, source: source.clone(), size: 16, scale: 200 },
+            latex.as_bytes(),
+            32,
+        )?,
+        Source::Diagram { source, dark, font } => rich::diagram(source, *dark, font, text_system, 480)?,
+        Source::Pdf { page, .. } => rich::PdfPage::new(bytes.to_vec(), *page, 480)?.rasterize()?,
+        Source::File(path) => return print_image(path.clone(), bytes),
+    };
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?;
+    Ok(encoded.into_inner())
+}
+
+pub(crate) fn print_image(path: WorkspacePath, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let request = Request { kind: Kind::Image, source: Source::File(path), size: 480, scale: 100 };
+    let image = Images.rasterize(&request, bytes, 480)?;
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?;
+    Ok(encoded.into_inner())
+}
+
 impl Renderer for Images {
     /// 只等比缩小、不放大：原图比目标窄时保持原尺寸，由元素按自然宽度显示。
-    fn rasterize(&self, _: &Request, bytes: &[u8], target: u32) -> Result<RgbaImage, String> {
-        if is_svg(bytes) {
+    fn rasterize(&self, request: &Request, bytes: &[u8], target: u32) -> Result<RgbaImage, String> {
+        let extension = match &request.source {
+            Source::File(path) => path.as_str().rsplit_once('.').map_or("", |(_, extension)| extension),
+            _ => "",
+        };
+        if extension.eq_ignore_ascii_case("svg") || is_svg(bytes) {
             return rasterize_svg(bytes, target);
         }
-        let decoded = image::load_from_memory(bytes).map_err(|e| readable(&e.to_string()))?;
+        let decoded = if extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif") {
+            decode_heif(bytes)?
+        } else {
+            image::load_from_memory(bytes).map_err(|e| readable(&e.to_string()))?
+        };
         let (width, height) = (decoded.width(), decoded.height());
         if width == 0 || height == 0 {
             return Err("图片尺寸为 0".into());
@@ -175,9 +215,31 @@ fn is_svg(bytes: &[u8]) -> bool {
     text.starts_with("<svg") || (text.starts_with("<?xml") && text.contains("<svg"))
 }
 
+fn decode_heif(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::AnyThread;
+        use objc2_app_kit::NSImage;
+        use objc2_foundation::NSData;
+        objc2::rc::autoreleasepool(|_| {
+            let data = NSData::with_bytes(bytes);
+            let image = NSImage::initWithData(NSImage::alloc(), &data).ok_or("HEIC 图片无法解码")?;
+            let tiff = image.TIFFRepresentation().ok_or("HEIC 图片无法转换")?;
+            image::load_from_memory(&tiff.to_vec()).map_err(|error| readable(&error.to_string()))
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bytes;
+        Err("HEIC 图片解码目前仅支持 macOS".into())
+    }
+}
+
 fn rasterize_svg(bytes: &[u8], target: u32) -> Result<RgbaImage, String> {
-    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default())
-        .map_err(|error| format!("SVG 无法解析：{error}"))?;
+    let mut options = resvg::usvg::Options { fontdb: rich::fonts(), ..Default::default() };
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let tree =
+        resvg::usvg::Tree::from_data(bytes, &options).map_err(|error| format!("SVG 无法解析：{error}"))?;
     let size = tree.size();
     let src_w = size.width().ceil() as u32;
     let src_h = size.height().ceil() as u32;
@@ -191,7 +253,15 @@ fn rasterize_svg(bytes: &[u8], target: u32) -> Result<RgbaImage, String> {
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or("无法分配位图")?;
     let scale = width as f32 / size.width();
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
-    RgbaImage::from_raw(width, height, pixmap.take()).ok_or_else(|| "SVG 光栅化失败".into())
+    let pixels = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|pixel| {
+            let pixel = pixel.demultiply();
+            [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]
+        })
+        .collect();
+    RgbaImage::from_raw(width, height, pixels).ok_or_else(|| "SVG 光栅化失败".into())
 }
 
 /// 数学公式（方案 6.5）：LaTeX → AST → 排版（带主题色）→ 位图。
@@ -767,7 +837,10 @@ enum Origin {
 
 /// 磁盘缓存文件：源内容指纹（含主题、字体、页码、渲染版本）+ 目标宽度 + 倍率。
 fn cache_file(cache: &Path, request: &Request, hash: u64) -> PathBuf {
-    cache.join(request.kind.dir()).join(format!("{hash:016x}-w{}@{}.png", request.size, request.scale))
+    let version = if request.kind == Kind::Image { "v2-" } else { "" };
+    cache
+        .join(request.kind.dir())
+        .join(format!("{version}{hash:016x}-w{}@{}.png", request.size, request.scale))
 }
 
 #[cfg(test)]
@@ -913,6 +986,85 @@ mod tests {
         // 极端比例仍至少 1 像素高，不会变成 0 尺寸纹理
         let strip = Images.rasterize(&request, &png(1000, 1, [1, 2, 3, 255]), 10).unwrap();
         assert_eq!((strip.width(), strip.height()), (10, 1));
+    }
+
+    #[test]
+    fn svg_disables_external_images_and_preserves_straight_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.png");
+        std::fs::write(&secret, png(8, 8, [255, 0, 0, 255])).unwrap();
+        for href in [secret.to_str().unwrap(), "https://example.invalid/secret.png"] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="8" height="8"><image width="8" height="8" xlink:href="{href}"/></svg>"#
+            );
+            let request = req(&WorkspacePath::new("a.svg").unwrap(), 8, 100);
+            let rgba = Images.rasterize(&request, svg.as_bytes(), 8).unwrap();
+            assert!(rgba.pixels().all(|pixel| pixel[3] == 0), "SVG 不应读取外部图片：{href}");
+        }
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red" opacity="0.5"/></svg>"#;
+        let rgba = super::rasterize_svg(svg, 8).unwrap();
+        assert_eq!(&rgba.get_pixel(4, 4).0[..3], &[255, 0, 0]);
+        assert!((127..=128).contains(&rgba.get_pixel(4, 4)[3]));
+    }
+
+    #[test]
+    fn svg_does_not_reuse_the_old_image_cache_format() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red" opacity="0.5"/></svg>"#;
+        let (_dir, workspace, path) = workspace_with(svg, "a.svg");
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cache.path().join("images")).unwrap();
+        let hash = aero_core::hash_bytes(svg);
+        std::fs::write(
+            cache.path().join("images").join(format!("{hash:016x}-w8@100.png")),
+            png(8, 8, [128, 0, 0, 128]),
+        )
+        .unwrap();
+        let produced = produce(&workspace, cache.path(), &req(&path, 8, 100)).unwrap();
+        assert!(matches!(produced.origin, Origin::Rendered), "不应复用旧的预乘 alpha 图片缓存");
+    }
+
+    #[test]
+    fn svg_text_uses_available_system_fonts() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40"><text x="4" y="28" font-family="Arial" font-size="24">Aero</text></svg>"#;
+        let rgba = super::rasterize_svg(svg, 160).unwrap();
+        assert!(rgba.pixels().any(|pixel| pixel[3] != 0), "SVG 文字不应因字体目录为空而消失");
+    }
+
+    #[test]
+    fn svg_file_headers_can_contain_bom_and_long_comments() {
+        let svg = format!(
+            "\u{feff}<!--{}--><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"20\" height=\"10\" fill=\"red\"/></svg>",
+            "header ".repeat(100)
+        );
+        let request = req(&WorkspacePath::new("a.svg").unwrap(), 10, 100);
+        let rgba = Images.rasterize(&request, svg.as_bytes(), 10).unwrap();
+        assert_eq!(rgba.dimensions(), (10, 5));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn heic_native_decode_scales_and_round_trips_through_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.png");
+        let heic = dir.path().join("photo.heic");
+        std::fs::write(&source, png(64, 32, [220, 40, 20, 255])).unwrap();
+        let output = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "heic"])
+            .arg(&source)
+            .arg("--out")
+            .arg(&heic)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let bytes = std::fs::read(&heic).unwrap();
+        let (_dir, workspace, path) = workspace_with(&bytes, "a.assets/photo.heic");
+        let cache = tempfile::tempdir().unwrap();
+        let request = req(&path, 16, 100);
+        let first = produce(&workspace, cache.path(), &request).unwrap();
+        assert_eq!((first.pixels.width, first.pixels.height), (16, 8));
+        assert!(matches!(first.origin, Origin::Rendered));
+        assert!(matches!(produce(&workspace, cache.path(), &request).unwrap().origin, Origin::Disk));
+        assert_eq!(std::fs::read(workspace.fs_path(&path)).unwrap(), bytes, "HEIC 原件不改写");
     }
 
     #[test]

@@ -75,3 +75,28 @@ git diff --check
 **「未引用」不等于可以安全删除**，因此目前不提供按孤儿批量删除的入口。会算出假 0 的情况：同名附件造成目标歧义时两个都不计数（`Ambiguous` 不计）；读不出来的笔记（权限、非 UTF-8）被整篇跳过，它的引用全部丢失；被 `.gitignore` / `.aero/ignore` 或隐藏目录排除的笔记不在枚举范围；内联 HTML 的 `<img src>` 不算（扫描只认 Markdown 的 Link / Image 节点）；百分号编码的地址解析不到同一个文件；Workspace 外部（导出站点、别的库）的引用无从得知。加上报告不是实时刷新，刚写下的引用可能还没算进去。将来要做删除入口，前提是：删前实时重扫、把歧义 / 读不出显式报成「不确定」而不是 0、删除走系统废纸篓、批量操作先列清单确认。
 
 仍未实现：视图菜单的「显示附件目录」开关（`*.assets/` 作为普通文件夹展示）、附件的 Workspace 内改名 / 删除入口、把引用计数写进索引（现在是按需全库扫描，不落 SQLite）、`.assets/` 里非图片 / PDF 的其他文件不进树。📎 徽标目前常显而不是悬停才显。
+
+## 主解析嵌入元数据缓存（2026-12-22，O1）
+
+- `ParseOutput` 增加 `embeds`，从主解析的原始 Markdown 树中合法正文 Text 节点提取，不再另建一棵语法树；不改写源码，也不改变块树结构。代码、数学、转义、链接 / 图片上下文仍排除。
+- 候选按源码顺序处理（脚注节点可能移到树尾），限制在原段落 / 表格单元格内，排除嵌套方括号等非法形状；未闭合嵌入不会吞掉后面段落。参数、片段、Unicode 与表格转义保留原规则。
+- `Document::parsed_embeds()` 返回当前解析版本的缓存；编辑尚未解析时返回 None，过期快照不能安装元数据。区间随编辑漂移，普通段落局部重解析无需重扫其他嵌入；修改嵌入、撤销 / 重做后由完整解析刷新。
+- 附件索引的 `referenced_targets` 改为接收 `&Document`，复用缓存；未解析的只读文档可用快照补齐，不修改原文档。主文档的笔记嵌入预取复用当前 Document 元数据；深层 / 标题 / 块片段仍使用独立扫描，未把所有局部预览都改为共享解析。
+- 本次不是新的性能测量，不关闭端到端呈现、真实 IME、大库与持续 20% 性能门禁。
+
+新增 core 5 项、index 1 项回归：主解析字段与字节区间、复杂上下文和原扫描一致、快照版本 / 撤销、局部解析区间漂移、附件目标缓存及保存替换。原有 19 项 app 嵌入回归通过。
+
+```sh
+cargo test -p aero-core -- main_parse
+cargo test -p aero-core -- parsed_embed
+cargo test -p aero-core -- referenced_targets_use_document
+cargo test -p aero-index -- indexed_attachment_targets_follow
+cargo test -p aero-app -- embed
+```
+
+最终完整门禁 1176 项通过、4 项忽略，无失败；四个正式 crate 的 Clippy（全部 targets / features，警告作为错误）与 core 文档检查通过。本机真实窗口核对两篇笔记嵌入、行内代码不当嵌入、浅色 / 深色及来源外部更新刷新。临时证据：
+
+- [深色嵌入](file:///tmp/aero-ui/shots/view/embed-cache-dark~53.png)
+- [浅色嵌入](file:///tmp/aero-ui/shots/view/embed-cache-light~54.png)
+- [初始来源](file:///tmp/aero-ui/shots/view/embed-cache-initial~55.png)
+- [外部更新后的来源](file:///tmp/aero-ui/shots/view/embed-cache-updated~56.png)

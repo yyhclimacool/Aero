@@ -114,6 +114,7 @@ impl Shared {
 }
 
 pub struct SearchService {
+    workspace: Arc<Workspace>,
     pub(crate) catalog: Arc<crate::catalog::Catalog>,
     indexer: Arc<Mutex<Option<Indexer>>>,
     shared: Arc<Shared>,
@@ -190,7 +191,7 @@ impl SearchService {
         let indexer: Arc<Mutex<Option<Indexer>>> = Arc::default();
         let shared = Arc::new(Shared::default());
         let catalog = crate::catalog::Catalog::new(workspace.clone());
-        let sync_thread = spawn_sync(workspace, data_dir, indexer.clone(), shared.clone());
+        let sync_thread = spawn_sync(workspace.clone(), data_dir, indexer.clone(), shared.clone());
 
         // 前台轮询进度，直到进入稳定状态
         let poll = cx.spawn(async move |this, cx| {
@@ -214,6 +215,7 @@ impl SearchService {
             }
         });
         SearchService {
+            workspace,
             catalog,
             indexer,
             shared,
@@ -290,12 +292,25 @@ impl SearchService {
         })
     }
 
-    /// 当前笔记的反向链接；磁盘读取与 SQLite 查询都在后台执行。
+    /// 当前笔记的反向链接首页；磁盘读取与 SQLite 查询都在后台执行。
+    #[cfg(test)]
     pub fn backlinks(
         &self,
         path: WorkspacePath,
         fragment: Option<String>,
         limit: usize,
+        cx: &App,
+    ) -> Task<Result<aero_index::BacklinkPage, String>> {
+        self.backlinks_page(path, fragment, limit, 0, cx)
+    }
+
+    /// 反向链接的一页：`offset` 之后最多 `limit` 条，计数始终是整份。
+    pub fn backlinks_page(
+        &self,
+        path: WorkspacePath,
+        fragment: Option<String>,
+        limit: usize,
+        offset: usize,
         cx: &App,
     ) -> Task<Result<aero_index::BacklinkPage, String>> {
         let indexer = self.indexer.clone();
@@ -305,7 +320,9 @@ impl SearchService {
             shared.wait_for_writes(through, false).await;
             let guard = indexer.lock().unwrap();
             match guard.as_ref() {
-                Some(ix) => ix.backlinks(&path, fragment.as_deref(), limit).map_err(|e| e.to_string()),
+                Some(ix) => {
+                    ix.backlinks_page(&path, fragment.as_deref(), limit, offset).map_err(|e| e.to_string())
+                }
                 None => Err("索引不可用".into()),
             }
         })
@@ -445,6 +462,24 @@ impl SearchService {
     pub fn link_resolver(&self, workspace: Arc<Workspace>, cx: &App) -> Task<Resolver> {
         let snapshot = self.catalog_snapshot_for(workspace, cx);
         cx.background_spawn(async move { snapshot.await.map(|s| s.resolver.clone()).unwrap_or_default() })
+    }
+
+    pub fn unlinked_mentions(
+        &self,
+        note: WorkspacePath,
+        cx: &App,
+    ) -> Task<Result<crate::mentions::MentionPage, String>> {
+        let workspace = self.workspace.clone();
+        cx.background_spawn(async move { crate::mentions::scan(&workspace, &note) })
+    }
+
+    pub fn local_graph(
+        &self,
+        note: WorkspacePath,
+        cx: &App,
+    ) -> Task<Result<crate::local_graph::Graph, String>> {
+        let workspace = self.workspace.clone();
+        cx.background_spawn(async move { crate::local_graph::scan(&workspace, &note) })
     }
 
     /// 编辑器保存后：用刚落盘的文本增量索引。

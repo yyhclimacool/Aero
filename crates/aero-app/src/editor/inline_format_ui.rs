@@ -7,7 +7,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.editing_with_keyboard(window, cx) || !self.format_inline(action.0, window, cx) {
+        if (self.text_selection.is_none() && !self.editing_with_keyboard(window, cx))
+            || !self.format_inline(action.0, window, cx)
+        {
             cx.propagate();
         }
     }
@@ -19,6 +21,57 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(selection) = self.text_selection {
+            if self.io.suspended || self.input_composing(window, cx) {
+                return true;
+            }
+            self.ensure_current_parse();
+            let range = selection.range();
+            let source = self.doc.to_string();
+            let mut edits = Vec::new();
+            for (key, body) in self.units.iter().flat_map(|unit| unit.selection_parts(&self.doc)) {
+                if self
+                    .doc
+                    .blocks()
+                    .find(key.content_id())
+                    .is_some_and(|block| matches!(block.kind, BlockKind::CodeFence { .. }))
+                {
+                    continue;
+                }
+                let start = range.start.max(body.start);
+                let end = range.end.min(body.end);
+                if start >= end {
+                    continue;
+                }
+                if let Some(plan) = aero_core::inline_format::plan(&source, start..end, format) {
+                    edits.push(plan.edit);
+                }
+            }
+            edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+            let mut anchor = selection.anchor;
+            let mut head = selection.head;
+            for edit in &edits {
+                let shift = |at: usize| {
+                    if at >= edit.range.end {
+                        at.saturating_add_signed(edit.delta())
+                    } else if at > edit.range.start {
+                        edit.range.start + edit.text.len()
+                    } else {
+                        at
+                    }
+                };
+                anchor = shift(anchor);
+                head = shift(head);
+            }
+            if edits.is_empty() || self.doc.edit_group(edits).is_err() {
+                return true;
+            }
+            self.last_edit_at = None;
+            self.after_doc_change(cx);
+            self.select_text_range(anchor, head, window, cx);
+            self.refresh_toolbar(cx);
+            return true;
+        }
         if self.focused.is_none() {
             return false;
         }

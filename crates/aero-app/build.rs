@@ -23,6 +23,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/refs");
     println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-env-changed=AERO_UPDATE_URL");
+    println!("cargo:rerun-if-env-changed=AERO_UPDATE_PUBLIC_KEY");
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if os != "macos" && os != "linux" {
         return;

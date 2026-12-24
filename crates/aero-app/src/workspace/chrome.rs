@@ -32,12 +32,16 @@ const HEADER_HEIGHT: f32 = 32.;
 pub(super) enum Side {
     Sidebar,
     Panel,
+    Editor,
 }
 
 pub(super) struct SplitDrag {
     side: Side,
     start_x: Pixels,
     start_width: Pixels,
+    node: u64,
+    vertical: bool,
+    extent: Pixels,
 }
 
 impl WorkspaceView {
@@ -83,6 +87,7 @@ impl WorkspaceView {
         let id = match side {
             Side::Sidebar => "split-sidebar",
             Side::Panel => "split-panel",
+            Side::Editor => "editor-divider",
         };
         div()
             .id(id)
@@ -113,21 +118,92 @@ impl WorkspaceView {
                         match side {
                             Side::Sidebar => this.sidebar_width = px(SIDEBAR_DEFAULT),
                             Side::Panel => this.panel_width = px(PANEL_DEFAULT),
+                            Side::Editor => {
+                                if let Some(open) = &mut this.open
+                                    && let Some(panes) = &mut open.panes
+                                    && let Some((node, _, _)) = panes.layout.root_split()
+                                {
+                                    panes.layout.set_fraction(node, 0.5);
+                                }
+                                this.tabs_changed(cx);
+                            }
                         }
                         this.save_layout();
                     } else {
                         let (sidebar, panel) = this.column_widths(window);
-                        let start_width = if side == Side::Sidebar { sidebar } else { panel };
-                        this.split = Some(SplitDrag { side, start_x: event.position.x, start_width });
+                        let start_width = match side {
+                            Side::Sidebar => sidebar,
+                            Side::Panel => panel,
+                            Side::Editor => {
+                                this.editor_split_width(window)
+                                    * this
+                                        .open
+                                        .as_ref()
+                                        .and_then(|open| open.panes.as_ref())
+                                        .and_then(|panes| panes.layout.root_split())
+                                        .map_or(0.5, |(_, _, fraction)| fraction)
+                            }
+                        };
+                        this.split = Some(SplitDrag {
+                            side,
+                            start_x: event.position.x,
+                            start_width,
+                            node: 0,
+                            vertical: false,
+                            extent: window.viewport_size().width,
+                        });
                     }
                     cx.notify();
                 }),
             )
     }
 
+    fn editor_split_width(&self, window: &Window) -> Pixels {
+        let (sidebar, panel) = if self.focus_mode { (px(0.), px(0.)) } else { self.column_widths(window) };
+        if self
+            .open
+            .as_ref()
+            .and_then(|open| open.panes.as_ref())
+            .and_then(|panes| panes.layout.root_split())
+            .is_some_and(|(_, vertical, _)| vertical)
+        {
+            (window.viewport_size().height - px(112.)).max(px(1.))
+        } else {
+            (window.viewport_size().width - sidebar - panel - px(4.)).max(px(1.))
+        }
+    }
+
+    pub(super) fn start_pane_resize(
+        &mut self,
+        node: u64,
+        vertical: bool,
+        fraction: f32,
+        extent: Pixels,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if event.click_count >= 2 {
+            if let Some(panes) = self.open.as_mut().and_then(|open| open.panes.as_mut()) {
+                panes.layout.set_fraction(node, 0.5);
+            }
+            self.tabs_changed(cx);
+        } else if extent > px(0.) {
+            self.split = Some(SplitDrag {
+                side: Side::Editor,
+                start_x: if vertical { event.position.y } else { event.position.x },
+                start_width: extent * fraction,
+                node,
+                vertical,
+                extent,
+            });
+        }
+        cx.notify();
+    }
+
     /// 拖动中盖住整个窗口的一层：光标一直是左右调整，下面的编辑区不响应悬停和选字。
     fn render_split_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        self.split.as_ref()?;
+        let vertical = self.split.as_ref()?.vertical;
         Some(
             deferred(
                 div()
@@ -135,7 +211,8 @@ impl WorkspaceView {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .cursor_col_resize()
+                    .when(vertical, |el| el.cursor_row_resize())
+                    .when(!vertical, |el| el.cursor_col_resize())
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                         this.drag_split(event, window, cx)
                     }))
@@ -153,12 +230,21 @@ impl WorkspaceView {
             self.finish_split(cx);
             return;
         }
-        let (side, start, dx) = (drag.side, drag.start_width, event.position.x - drag.start_x);
+        let vertical = drag.vertical;
+        let node = drag.node;
+        let extent = drag.extent;
+        let coordinate = if vertical { event.position.y } else { event.position.x };
+        let (side, start, dx) = (drag.side, drag.start_width, coordinate - drag.start_x);
         let total = window.viewport_size().width;
         let (sidebar, panel) = self.column_widths(window);
         let (raw, (min, max), room) = match side {
             Side::Sidebar => (start + dx, SIDEBAR_RANGE, total - panel - px(EDITOR_MIN)),
             Side::Panel => (start - dx, PANEL_RANGE, total - sidebar - px(EDITOR_MIN)),
+            Side::Editor => {
+                let room = extent;
+                let min = px(120.).max(room * 0.1).min(room / 2.);
+                (start + dx, (min.as_f32(), (room - min).as_f32()), room)
+            }
         };
         let visible = raw >= px(min - COLLAPSE_SLOP);
         let width = raw.clamp(px(min), px(max).min(room).max(px(min)));
@@ -175,6 +261,14 @@ impl WorkspaceView {
                     self.panel_width = width;
                 }
             }
+            Side::Editor => {
+                let fraction = (width / extent).clamp(0.1, 0.9);
+                if let Some(open) = &mut self.open
+                    && let Some(panes) = &mut open.panes
+                {
+                    panes.layout.set_fraction(node, fraction);
+                }
+            }
         }
         cx.notify();
     }
@@ -186,6 +280,9 @@ impl WorkspaceView {
             Side::Sidebar if !self.sidebar_visible => self.sidebar_width = drag.start_width,
             Side::Panel if !self.panel_visible => self.panel_width = drag.start_width,
             _ => {}
+        }
+        if drag.side == Side::Editor {
+            self.tabs_changed(cx);
         }
         self.save_layout();
         cx.notify();
@@ -199,13 +296,15 @@ impl WorkspaceView {
     ) -> impl IntoElement {
         let (sidebar, panel) = self.column_widths(window);
         let total = window.viewport_size().width;
+        // 专注模式里两侧面板、拖拽把手和拖拽遮罩都不画，面板开关的记号原样留着（见 `on_toggle_sidebar`）。
+        let panels = !self.focus_mode;
         h_flex()
             .id("columns")
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .when(self.sidebar_visible, |el| {
+            .when(self.sidebar_visible && panels, |el| {
                 el.child(
                     div()
                         .debug_selector(|| "sidebar".into())
@@ -223,7 +322,7 @@ impl WorkspaceView {
                     .h_full()
                     .child(self.render_editor_area(open, cx)),
             )
-            .when(self.panel_visible, |el| {
+            .when(self.panel_visible && panels, |el| {
                 el.child(
                     div()
                         .debug_selector(|| "context-panel".into())
@@ -233,9 +332,13 @@ impl WorkspaceView {
                         .child(self.render_context(open, cx)),
                 )
             })
-            .when(self.sidebar_visible, |el| el.child(self.render_split_handle(Side::Sidebar, sidebar, cx)))
-            .when(self.panel_visible, |el| el.child(self.render_split_handle(Side::Panel, total - panel, cx)))
-            .children(self.render_split_overlay(cx))
+            .when(self.sidebar_visible && panels, |el| {
+                el.child(self.render_split_handle(Side::Sidebar, sidebar, cx))
+            })
+            .when(self.panel_visible && panels, |el| {
+                el.child(self.render_split_handle(Side::Panel, total - panel, cx))
+            })
+            .when(panels, |el| el.children(self.render_split_overlay(cx)))
     }
 
     // ---- 标题栏 ----
@@ -244,6 +347,10 @@ impl WorkspaceView {
         let theme = cx.theme();
         let (sidebar_bg, sidebar_border, muted) =
             (theme.sidebar, theme.sidebar_border, theme.muted_foreground);
+        // 专注模式只留窗口自带的交通灯与拖窗区域，标签页条和面板开关都不画。
+        if self.focus_mode {
+            return TitleBar::new().pl_0();
+        }
         // 全屏时没有交通灯，TitleBar 内部的 bar 自带 pl_3（默认 12 px）。
         let lights = px(if window.is_fullscreen() { 0. } else { TRAFFIC_LIGHTS });
         let inset = if window.is_fullscreen() { window.rem_size() * 0.75 } else { px(0.) };
@@ -357,7 +464,16 @@ impl WorkspaceView {
         open: &WorkspaceSession,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let path = open.editor()?.read(cx).path().clone();
+        self.render_note_breadcrumb(open, open.editor().map(|editor| editor.read(cx).path().clone()), cx)
+    }
+
+    pub(super) fn render_note_breadcrumb(
+        &self,
+        open: &WorkspaceSession,
+        path: Option<WorkspacePath>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let path = path?;
         let theme = cx.theme();
         let (muted, foreground, hover, warning) =
             (theme.muted_foreground, theme.foreground, theme.list_hover, theme.warning);
@@ -605,4 +721,162 @@ impl WorkspaceView {
             editor.update(cx, |editor, cx| editor.show_navigation_outline(cx));
         }
     }
+
+    // ---- Workspace 切换器（`ui_design.md` 3.1）----
+
+    /// 侧栏底部：当前 Workspace 名；点开最近打开过的 Workspace，选择即在当前窗口切换。
+    pub(super) fn render_workspace_switcher(
+        &self,
+        open: &WorkspaceSession,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, hover) = (theme.muted_foreground, theme.list_hover);
+        let root = open.workspace.root().to_path_buf();
+        h_flex()
+            .id("workspace-switcher")
+            .debug_selector(|| "workspace-switcher".into())
+            .flex_none()
+            .w_full()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .items_center()
+            .border_t_1()
+            .border_color(theme.sidebar_border)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(Icon::new(IconName::Folder).size(px(16.)).text_color(muted))
+            .child(div().flex_1().min_w_0().truncate().text_sm().child(workspace_name(&root)))
+            .child(Icon::new(IconName::ChevronsUpDown).size(px(14.)).text_color(muted))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.workspace_menu =
+                        if this.workspace_menu.is_some() { None } else { Some(event.position) };
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// 点开后的最近 Workspace 列表：点遮罩或按 Esc 收起；已经不存在的目录不列出来，当前的那个有标记。
+    pub(super) fn render_workspace_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let position = self.workspace_menu?;
+        let current = self.open.as_ref()?.workspace.root().to_path_buf();
+        let theme = cx.theme();
+        let (muted, hover) = (theme.muted_foreground, theme.list_hover);
+        let rows: Vec<AnyElement> = self
+            .state
+            .recent_workspaces
+            .iter()
+            .filter(|root| root.is_dir())
+            .enumerate()
+            .map(|(ix, root)| {
+                let (root, is_current) = (root.clone(), same_root(root, &current));
+                h_flex()
+                    .id(("workspace-switcher-item", ix))
+                    .debug_selector(move || format!("workspace-switcher-item-{ix}"))
+                    .w_full()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(Icon::new(IconName::Folder).size(px(16.)).text_color(muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(workspace_name(&root)))
+                            .child(div().text_xs().text_color(muted).truncate().child(display_path(&root))),
+                    )
+                    .when(is_current, |el| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "workspace-switcher-current".into())
+                                .child(Icon::new(IconName::Check).size(px(14.)).text_color(muted)),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.workspace_menu = None;
+                        if !is_current {
+                            this.open_recent(root.clone(), window, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let command = |id: &'static str, icon: IconName, label: &'static str| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(Icon::new(icon).size(px(16.)).text_color(muted))
+                .child(div().flex_1().min_w_0().text_sm().child(label))
+        };
+        Some(deferred(
+            div()
+                .id("workspace-menu-layer")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.workspace_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    anchored().position(position).snap_to_window_with_margin(px(8.)).child(
+                        v_flex()
+                            .id("workspace-switcher-menu")
+                            .debug_selector(|| "workspace-switcher-menu".into())
+                            .occlude()
+                            .w(px(300.))
+                            .p_1()
+                            .gap(px(1.))
+                            .bg(theme.popover)
+                            .text_color(theme.popover_foreground)
+                            .border_1()
+                            .border_color(theme.border)
+                            .rounded(px(8.))
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .children(rows)
+                            .child(div().h(px(1.)).my_1().bg(theme.border))
+                            .child(
+                                command("workspace-switcher-open", IconName::FolderOpen, "打开 Workspace…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.workspace_menu = None;
+                                        window.dispatch_action(Box::new(OpenWorkspace), cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                command("workspace-switcher-new", IconName::FolderPlus, "新建 Workspace…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.workspace_menu = None;
+                                        window.dispatch_action(Box::new(NewWorkspace), cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+                ),
+        ))
+    }
+}
+
+/// Workspace 在切换器里的显示名：目录名，根目录没有目录名就用整条路径。
+fn workspace_name(root: &Path) -> String {
+    root.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| root.display().to_string())
 }

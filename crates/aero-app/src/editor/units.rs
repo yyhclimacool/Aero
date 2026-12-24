@@ -55,6 +55,108 @@ impl Unit {
     pub fn is_text(&self) -> bool {
         matches!(self.kind, BlockKind::Paragraph | BlockKind::Heading { .. })
     }
+
+    pub(super) fn selection_parts(&self, doc: &Document) -> Vec<(super::presenter::Key, Range<usize>)> {
+        use super::presenter::{Key, Part};
+        let source = doc.slice(self.range.clone()).to_string();
+        match self.kind {
+            BlockKind::Table => {
+                let prefix = aero_core::containers::continuation(doc, self.id);
+                let Some(grid) = super::table::parse_prefixed(&source, &prefix) else { return Vec::new() };
+                grid.data_rows()
+                    .enumerate()
+                    .flat_map(|(row, cells)| {
+                        cells.iter().enumerate().map(move |(column, cell)| {
+                            (
+                                Key { id: self.id, part: Part::Cell(row, column) },
+                                self.range.start + cell.start..self.range.start + cell.end,
+                            )
+                        })
+                    })
+                    .collect()
+            }
+            BlockKind::Callout { .. } => {
+                let Some(parts) = super::callout_edit_parts(&source) else { return Vec::new() };
+                let mut out = vec![(
+                    Key { id: self.id, part: Part::CalloutTitle },
+                    self.range.start + parts.title.start..self.range.start + parts.title.end,
+                )];
+                if parts.simple_body && !super::presenter::has_rich_block(&parts.body_text) {
+                    out.push((
+                        Key { id: self.id, part: Part::CalloutBody },
+                        self.range.start + parts.body.start..self.range.start + parts.body.end,
+                    ));
+                } else if let Some(root) = doc.blocks().find(self.id) {
+                    let parent = doc.range_of(root);
+                    for (_, child) in doc.blocks().iter().filter(|(_, block)| {
+                        let range = doc.range_of(block);
+                        block.id != root.id && parent.start <= range.start && range.end <= parent.end
+                    }) {
+                        let range = doc.content_range(child);
+                        let source = doc.slice(range.clone()).to_string();
+                        match &child.kind {
+                            BlockKind::Paragraph | BlockKind::Heading { .. }
+                                if super::Editor::presents_text(&source) =>
+                            {
+                                out.push((Key { id: self.id, part: Part::Nested(child.id) }, range));
+                            }
+                            BlockKind::CodeFence { .. } => {
+                                let unit = Unit { id: child.id, kind: child.kind.clone(), range, list: None };
+                                if let Some(range) = unit.selection_range(doc) {
+                                    out.push((Key { id: self.id, part: Part::Nested(child.id) }, range));
+                                }
+                            }
+                            BlockKind::Table => {
+                                let prefix = aero_core::containers::continuation(doc, child.id);
+                                if let Some(grid) = super::table::parse_prefixed(&source, &prefix) {
+                                    for (row, cells) in grid.data_rows().enumerate() {
+                                        for (column, cell) in cells.iter().enumerate() {
+                                            out.push((
+                                                Key {
+                                                    id: self.id,
+                                                    part: Part::NestedCell(child.id, row, column),
+                                                },
+                                                range.start + cell.start..range.start + cell.end,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            BlockKind::Callout { .. } => {
+                                if let Some(parts) = super::callout_edit_parts(&source) {
+                                    out.push((
+                                        Key { id: self.id, part: Part::NestedTitle(child.id) },
+                                        range.start + parts.title.start..range.start + parts.title.end,
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                out.sort_by_key(|(_, range)| (range.start, range.end));
+                out
+            }
+            _ => self.selection_range(doc).map(|range| vec![(Key::unit(self.id), range)]).unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn selection_range(&self, doc: &Document) -> Option<Range<usize>> {
+        if self.is_text() {
+            return Some(self.range.clone());
+        }
+        let BlockKind::CodeFence { info } = &self.kind else { return None };
+        if info.split_whitespace().next() == Some("mermaid")
+            && let Some(source) = aero_core::containers::local_source(doc, self.id)
+            && aero_core::rich_content::mermaid_source(&source).is_some()
+        {
+            return None;
+        }
+        let source = doc.slice(self.range.clone()).to_string();
+        let prefix = aero_core::containers::continuation(doc, self.id);
+        let body = super::presenter::fence_body(&source, &prefix)?;
+        Some(self.range.start + body.start..self.range.start + body.end)
+    }
 }
 
 /// 是否把这个块当作一个整体单位（不再深入子块）。

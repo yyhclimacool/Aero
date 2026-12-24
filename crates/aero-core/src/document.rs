@@ -157,6 +157,7 @@ pub struct Document {
     edits: Option<Vec<text::EditSummary>>,
     anchors: MarkerTable,
     blocks: BlockTree,
+    embeds: Vec<crate::links::EmbedSpan>,
     /// 每次编辑 +1
     version: u64,
     /// 当前块树对应的文本版本
@@ -200,6 +201,7 @@ impl Document {
             edits: None,
             anchors: MarkerTable::new(),
             blocks: BlockTree::default(),
+            embeds: Vec::new(),
             version: 0,
             parsed_version: u64::MAX,
             pending_paragraph: None,
@@ -266,6 +268,11 @@ impl Document {
 
     pub fn blocks(&self) -> &BlockTree {
         &self.blocks
+    }
+
+    /// 返回当前文本版本的嵌入元数据；解析尚未追上编辑时返回 None。
+    pub fn parsed_embeds(&self) -> Option<&[crate::links::EmbedSpan]> {
+        (!self.is_parse_stale()).then_some(self.embeds.as_slice())
     }
 
     /// 块树是否落后于文本（有编辑尚未解析）。
@@ -595,6 +602,15 @@ impl Document {
         self.reference_brackets -= inverse.text.bytes().filter(|&b| b == b'[').count();
         self.reference_brackets += edit.text.bytes().filter(|&b| b == b'[').count();
         self.anchors.apply(edit);
+        self.embeds.retain_mut(|span| {
+            if edit.range.end <= span.range.start {
+                span.range.start = span.range.start.saturating_add_signed(edit.delta());
+                span.range.end = span.range.end.saturating_add_signed(edit.delta());
+                true
+            } else {
+                edit.range.start >= span.range.end
+            }
+        });
         self.version += 1;
         inverse
     }
@@ -699,6 +715,7 @@ impl Document {
             return false;
         }
         self.report = out.report;
+        self.embeds = out.embeds;
         self.rebuild(out.blocks);
         self.parsed_version = version;
         self.pending_paragraph = None;
@@ -982,6 +999,44 @@ mod tests {
     }
 
     #[test]
+    fn parsed_embeds_follow_full_reparse_undo_and_snapshot_version_gates() {
+        let mut doc = Document::from_text("body\n\n![[a.png]]\n");
+        assert_eq!(doc.parsed_embeds().unwrap()[0].target, "a.png");
+        let stale = doc.snapshot();
+        doc.edit(Edit::insert(2, "中文")).unwrap();
+        assert!(doc.parsed_embeds().is_none(), "未解析时不能拿旧嵌入位置");
+        assert!(!doc.apply_parse(stale.version(), stale.parse()));
+        doc.reparse();
+        let span = doc.parsed_embeds().unwrap()[0].clone();
+        assert_eq!(&doc.to_string()[span.range.clone()], "![[a.png]]");
+        doc.edit(Edit::replace(span.range.start + 3..span.range.end - 2, "b.png")).unwrap();
+        doc.reparse();
+        assert_eq!(doc.parsed_embeds().unwrap()[0].target, "b.png");
+        assert!(doc.undo().is_some());
+        doc.reparse();
+        assert_eq!(doc.parsed_embeds().unwrap()[0].target, "a.png");
+        assert!(doc.redo().is_some());
+        doc.reparse();
+        assert_eq!(doc.parsed_embeds().unwrap()[0].target, "b.png");
+    }
+
+    #[test]
+    fn parsed_embed_ranges_follow_edits_before_a_local_paragraph_reparse() {
+        let prefix = "word ".repeat(21_000);
+        let mut doc = Document::from_text(&format!("{prefix}\n\n![[a.png]]\n"));
+        let start = doc.parsed_embeds().unwrap()[0].range.start;
+        take_parse_work();
+        doc.edit(Edit::insert(2, "X")).unwrap();
+        doc.reparse();
+        let work = take_parse_work();
+        assert_eq!(work.len(), 1);
+        assert!(work[0] < doc.len(), "只解析普通段落，而不是整篇");
+        let span = &doc.parsed_embeds().unwrap()[0];
+        assert_eq!(span.range.start, start + 1);
+        assert_eq!(&doc.to_string()[span.range.clone()], "![[a.png]]");
+    }
+
+    #[test]
     fn edit_subscription_drains_utf8_changes_including_undo() {
         let mut doc = Document::from_text("hello\n");
         doc.track_edits();
@@ -1030,6 +1085,7 @@ mod tests {
         assert_eq!(doc.to_string(), full.to_string());
         assert_eq!(blocks(doc, &doc.blocks.roots), blocks(full, &full.blocks.roots));
         assert_eq!(doc.report, full.report);
+        assert_eq!(doc.parsed_embeds(), full.parsed_embeds());
     }
 
     fn assert_matches_full(doc: &Document) {

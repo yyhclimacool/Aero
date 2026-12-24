@@ -15,8 +15,23 @@ pub(super) struct IoState {
 }
 
 #[derive(Clone)]
+pub(super) struct Saved {
+    pub stamp: FileStamp,
+    pub text: aero_core::Rope,
+    pub bom: bool,
+    pub ending: aero_core::LineEnding,
+    pub merge_base: Option<aero_core::Rope>,
+}
+
+impl Saved {
+    pub(super) fn bytes(&self) -> Vec<u8> {
+        aero_core::SourceText::encode(&String::from(&self.text), self.bom, self.ending)
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct SaveOutcome {
-    pub result: Result<Option<FileStamp>, String>,
+    pub result: Result<Option<Saved>, String>,
     pub conflict: Option<WorkspacePath>,
     pub protected_conflict: bool,
 }
@@ -92,11 +107,19 @@ impl WriteJob {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SaveIntent {
+    Edit,
+    Snapshot,
+}
+
 #[derive(Clone)]
 pub(super) struct SaveRequest {
     pub workspace: std::sync::Arc<Workspace>,
     pub path: WorkspacePath,
     pub known: FileStamp,
+    pub base: aero_core::Rope,
+    pub intent: SaveIntent,
     pub conflict_base: WorkspacePath,
     pub snapshot: aero_core::Snapshot,
     pub bom: bool,
@@ -115,72 +138,87 @@ pub(super) enum MissingFile {
 }
 
 impl SaveRequest {
-    pub(super) fn bytes(&self) -> Result<Vec<u8>, String> {
+    fn content(&self) -> Result<(aero_core::Rope, bool, aero_core::LineEnding), String> {
         match &self.pending_cut {
-            Some((doc, tokens)) => Ok(restore_pending_cuts(doc, tokens)?.to_bytes()),
-            None => {
-                Ok(aero_core::SourceText::encode(&String::from(self.snapshot.text()), self.bom, self.ending))
+            Some((doc, tokens)) => {
+                let doc = restore_pending_cuts(doc, tokens)?;
+                Ok((doc.text().clone(), doc.bom, doc.line_ending))
             }
+            None => Ok((self.snapshot.text().clone(), self.bom, self.ending)),
         }
     }
 
-    /// Back up the disk contents when their fingerprint differs from the known version.
     pub(super) fn save(self) -> SaveOutcome {
         let mut conflict = None;
         let mut protected_conflict = false;
         let result = (|| {
             crate::diagnostics::stage_current("disk_check", Default::default());
-            if self.strict {
-                let (disk, stamp) = match self.workspace.read_bytes(&self.path) {
-                    Ok(value) => value,
-                    Err(WorkspaceError::Io { source, .. })
-                        if source.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        return match self.missing_file {
-                            MissingFile::Skip => Ok(None),
-                            MissingFile::Recreate => self
-                                .workspace
-                                .create_bytes(&self.path, &self.bytes()?)
-                                .map(Some)
-                                .map_err(|e| e.to_string()),
-                        };
+            let (disk, known) = match self.workspace.read_bytes(&self.path) {
+                Ok(value) => value,
+                Err(WorkspaceError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                    if matches!(self.missing_file, MissingFile::Skip) {
+                        return Ok(None);
                     }
-                    Err(error) => return Err(error.to_string()),
-                };
-                if stamp.hash != self.known.hash {
-                    protected_conflict = true;
-                    return Err(format!("文件版本冲突：{}，已保留编辑内容", self.path));
+                    let (text, bom, ending) = self.content()?;
+                    let bytes = aero_core::SourceText::encode(&String::from(&text), bom, ending);
+                    let stamp =
+                        self.workspace.create_bytes(&self.path, &bytes).map_err(|error| error.to_string())?;
+                    return Ok(Some(Saved { stamp, text, bom, ending, merge_base: None }));
                 }
-                let bytes = self.bytes()?;
-                if disk == bytes {
-                    return Ok(Some(stamp));
-                }
-                aero_core::transaction::check_writable(&self.workspace, &self.path)?;
-                return self.workspace.replace_bytes(&self.path, &disk, &bytes).map(Some).map_err(|error| {
-                    protected_conflict = matches!(error, WorkspaceError::VersionConflict(_));
-                    error.to_string()
-                });
+                Err(error) => return Err(format!("无法校验磁盘版本，已停止保存：{error}")),
+            };
+            if self.strict && known.hash != self.known.hash {
+                protected_conflict = true;
+                return Err(format!("文件版本冲突：{}，已保留编辑内容", self.path));
             }
-            let (state, _) = disk_state(&self.workspace, &self.path, self.known)
-                .map_err(|e| format!("无法校验磁盘版本，已停止保存：{e}"))?;
-            match state {
-                Disk::Missing if matches!(self.missing_file, MissingFile::Skip) => return Ok(None),
-                Disk::Changed(bytes) => {
+            let (mut text, mut bom, mut ending) = self.content()?;
+            let mut merge_base = None;
+            if known.hash != self.known.hash {
+                let merged = if matches!(self.intent, SaveIntent::Edit) {
+                    let base = String::from(&self.base);
+                    let local = String::from(&text);
+                    aero_core::SourceText::decode(&disk).ok().and_then(|remote| {
+                        let base_id = aero_core::identity::read(&Document::from_text(&base)).ok()?.id;
+                        let remote_id =
+                            aero_core::identity::read(&Document::from_text(&remote.text)).ok()?.id;
+                        if matches!((&base_id, &remote_id), (Some(base), Some(remote)) if base != remote) {
+                            return None;
+                        }
+                        let merged = aero_core::merge::merge(&base, &local, &remote.text)?;
+                        Some((merged, remote.bom, remote.line_ending))
+                    })
+                } else {
+                    None
+                };
+                if let Some((merged, remote_bom, remote_ending)) = merged {
+                    merge_base = Some(text.clone());
+                    text = aero_core::Rope::from_str(&merged);
+                    bom = remote_bom;
+                    ending = remote_ending;
+                } else {
                     conflict = Some(
-                        backup(&self.workspace, self.conflict_base.clone(), &bytes)
-                            .map_err(|e| format!("无法保存冲突副本，已停止保存：{e}"))?,
+                        backup(&self.workspace, self.conflict_base.clone(), &disk)
+                            .map_err(|error| format!("无法保存冲突副本，已停止保存：{error}"))?,
                     );
                 }
-                Disk::Unchanged | Disk::Missing => {}
             }
-            let bytes = self.bytes()?;
-            crate::diagnostics::stage_current(
-                "write_begin",
-                crate::diagnostics::Facts { bytes: bytes.len() as u64, ..Default::default() },
-            );
-            let result = self.workspace.write_bytes(&self.path, &bytes).map(Some).map_err(|e| e.to_string());
-            crate::diagnostics::stage_current("write_done", Default::default());
-            result
+            let bytes = aero_core::SourceText::encode(&String::from(&text), bom, ending);
+            let stamp = if bytes == disk {
+                known
+            } else {
+                aero_core::transaction::check_writable(&self.workspace, &self.path)?;
+                crate::diagnostics::stage_current(
+                    "write_begin",
+                    crate::diagnostics::Facts { bytes: bytes.len() as u64, ..Default::default() },
+                );
+                let stamp = self.workspace.replace_bytes(&self.path, &disk, &bytes).map_err(|error| {
+                    protected_conflict = matches!(error, WorkspaceError::VersionConflict(_));
+                    error.to_string()
+                })?;
+                crate::diagnostics::stage_current("write_done", Default::default());
+                stamp
+            };
+            Ok(Some(Saved { stamp, text, bom, ending, merge_base }))
         })();
         SaveOutcome { result, conflict, protected_conflict }
     }
@@ -196,16 +234,58 @@ impl SaveRequest {
             if let Some(previous) = previous {
                 let outcome = previous.wait();
                 if previous.path == self.path && previous.epoch == self.epoch {
-                    match outcome.result {
-                        Ok(Some(stamp)) => self.known = stamp,
+                    match &outcome.result {
+                        Ok(Some(saved)) => {
+                            if previous.version == self.snapshot.version() {
+                                return outcome;
+                            }
+                            if let Some(base) = &saved.merge_base
+                                && matches!(self.intent, SaveIntent::Edit)
+                            {
+                                let (local, _, _) = match self.content() {
+                                    Ok(content) => content,
+                                    Err(error) => {
+                                        return SaveOutcome {
+                                            result: Err(error),
+                                            conflict: outcome.conflict,
+                                            protected_conflict: false,
+                                        };
+                                    }
+                                };
+                                if let Some(merged) = aero_core::merge::merge(
+                                    &String::from(base),
+                                    &String::from(&local),
+                                    &String::from(&saved.text),
+                                ) {
+                                    self.snapshot = Document::from_text(&merged).snapshot();
+                                    self.pending_cut = None;
+                                    self.bom = saved.bom;
+                                    self.ending = saved.ending;
+                                } else {
+                                    conflict = match backup(
+                                        &self.workspace,
+                                        self.conflict_base.clone(),
+                                        &saved.bytes(),
+                                    ) {
+                                        Ok(copy) => Some(copy),
+                                        Err(error) => {
+                                            return SaveOutcome {
+                                                result: Err(error.to_string()),
+                                                conflict: outcome.conflict,
+                                                protected_conflict: false,
+                                            };
+                                        }
+                                    };
+                                }
+                            }
+                            self.known = saved.stamp;
+                            self.base = saved.text.clone();
+                        }
                         Ok(None) => {}
                         // Do not retry a failed write/backup during irrevocable native shutdown.
                         Err(_) => return outcome,
                     }
-                    if previous.version == self.snapshot.version() && matches!(outcome.result, Ok(Some(_))) {
-                        return outcome;
-                    }
-                    conflict = outcome.conflict;
+                    conflict = conflict.or(outcome.conflict);
                 }
             }
             if !dirty {
@@ -304,6 +384,8 @@ mod tests {
             workspace,
             path,
             known,
+            base: aero_core::Rope::from_str("base\n"),
+            intent: super::SaveIntent::Edit,
             conflict_base: WorkspacePath::new("a.conflict-test.md").unwrap(),
             snapshot: doc.snapshot(),
             bom: true,
@@ -314,6 +396,90 @@ mod tests {
             strict: false,
         };
         (dir, request)
+    }
+
+    #[test]
+    fn merged_save_preserves_the_remote_bom_and_line_endings() {
+        let (dir, mut request) = request();
+        let base = "first\n\nmiddle\n\nlast\n";
+        request.known = request.workspace.write_bytes(&request.path, base.as_bytes()).unwrap();
+        request.base = aero_core::Rope::from_str(base);
+        request.snapshot = Document::from_text("first local\n\nmiddle\n\nlast\n").snapshot();
+        std::fs::write(dir.path().join("a.md"), "\u{feff}first\r\n\r\nmiddle\r\n\r\nlast remote\r\n")
+            .unwrap();
+        let outcome = request.save();
+        assert!(outcome.conflict.is_none());
+        let saved = outcome.result.unwrap().unwrap();
+        assert!(saved.merge_base.is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.md")).unwrap(),
+            "\u{feff}first local\r\n\r\nmiddle\r\n\r\nlast remote\r\n"
+        );
+    }
+
+    #[test]
+    fn managed_identity_changes_are_not_automatically_merged() {
+        let (dir, mut request) = request();
+        let old = aero_core::identity::new_document_id();
+        let new = aero_core::identity::new_document_id();
+        let base = format!("---\naero:\n  id: {old}\n---\n\nbody\n");
+        let remote = format!("---\naero:\n  id: {new}\n---\n\nbody\n");
+        request.known = request.workspace.write_bytes(&request.path, base.as_bytes()).unwrap();
+        request.base = aero_core::Rope::from_str(&base);
+        request.snapshot = Document::from_text(&base.replace("body", "body local")).snapshot();
+        std::fs::write(dir.path().join("a.md"), &remote).unwrap();
+        let outcome = request.save();
+        let copy = outcome.conflict.expect("身份变化必须保留磁盘副本");
+        assert!(outcome.result.unwrap().unwrap().merge_base.is_none());
+        assert_eq!(std::fs::read_to_string(dir.path().join(copy.as_str())).unwrap(), remote);
+    }
+
+    #[test]
+    fn strict_save_refuses_even_disjoint_external_changes() {
+        let (dir, mut request) = request();
+        let base = "first\n\nlast\n";
+        request.known = request.workspace.write_bytes(&request.path, base.as_bytes()).unwrap();
+        request.base = aero_core::Rope::from_str(base);
+        request.snapshot = Document::from_text("first local\n\nlast\n").snapshot();
+        request.strict = true;
+        let remote = "first\n\nlast remote\n";
+        std::fs::write(dir.path().join("a.md"), remote).unwrap();
+        let outcome = request.save();
+        assert!(outcome.result.is_err());
+        assert!(outcome.protected_conflict);
+        assert!(outcome.conflict.is_none());
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), remote);
+    }
+
+    #[test]
+    fn native_barrier_rebases_newer_input_on_a_pending_merged_save() {
+        let (dir, mut first) = request();
+        let base = "first\n\nmiddle\n\nlast\n";
+        let local = "first local\n\nmiddle\n\nlast\n";
+        first.known = first.workspace.write_bytes(&first.path, base.as_bytes()).unwrap();
+        first.base = aero_core::Rope::from_str(base);
+        first.snapshot = Document::from_text(local).snapshot();
+        let mut newest = first.clone();
+        let mut doc = Document::from_text(local);
+        doc.edit(Edit::insert(local.find("last").unwrap() + 4, " newest")).unwrap();
+        newest.snapshot = doc.snapshot();
+        let remote = "first\n\nmiddle remote\n\nlast\n";
+        std::fs::write(dir.path().join("a.md"), remote).unwrap();
+        let (release, gate) = mpsc::channel();
+        let pending = WriteJob::spawn(first.path.clone(), first.epoch, first.snapshot.version(), move || {
+            gate.recv().unwrap();
+            first.save()
+        });
+        let guard = newest.finish(Some(pending), true, None);
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), remote);
+        release.send(()).unwrap();
+        let outcome = guard.wait();
+        assert!(outcome.result.unwrap().is_some());
+        assert!(outcome.conflict.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.md")).unwrap(),
+            "first local\n\nmiddle remote\n\nlast newest\n"
+        );
     }
 
     #[test]
@@ -357,7 +523,7 @@ mod tests {
         request.strict = true;
         let expected = "movable\n\nsecond\n\nremaining edited\n\n";
         let outcome = request.clone().save();
-        request.known = outcome.result.unwrap().unwrap();
+        request.known = outcome.result.unwrap().unwrap().stamp;
         assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), expected);
         assert!(request.finish(None, true, None).wait().result.unwrap().is_some());
         assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), expected);

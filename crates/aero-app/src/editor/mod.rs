@@ -21,6 +21,8 @@ mod color_menu;
 mod colors_ui;
 mod embeds_ui;
 mod empty_slots;
+mod find;
+mod heading_jump;
 mod highlight_ui;
 mod images_ui;
 mod inline_format_ui;
@@ -31,6 +33,7 @@ mod layout_tests;
 mod link_preview;
 mod live_sources;
 mod math_ui;
+mod merge_ui;
 mod navigation;
 mod ops;
 mod pairs;
@@ -39,6 +42,7 @@ mod parsing;
 mod pdf_reader;
 mod presenter;
 mod preview;
+mod property_bar;
 mod rich_ui;
 mod selected_input;
 mod slash;
@@ -119,10 +123,7 @@ const EXTERNAL_POLL: Duration = Duration::from_secs(2);
 /// "已重新载入"横幅自动消失的时间（`ui_design.md` 10.2）
 const RELOADED_BANNER: Duration = Duration::from_secs(10);
 
-pub const BODY_FONT_SIZE: f32 = 16.;
 pub const BODY_LINE_HEIGHT: f32 = 1.7;
-/// 正文列宽（`ui_design.md` 2.1）
-const COLUMN_WIDTH: f32 = 720.;
 /// 块 gutter（`⠿ +`，5.3）占的宽度，留在正文列左侧的内边距里
 const GUTTER: f32 = 48.;
 /// 列表标记列（24）+ 间距（4）：嵌套一层，正文右移这么多
@@ -155,6 +156,10 @@ pub enum EditorEvent {
         path: String,
         fragment: Option<String>,
     },
+    /// 预览里点了正文标签（`#tag`）：工作区按这个标签搜索。
+    TagClicked {
+        tag: String,
+    },
     /// 横幅上的"关闭"：工作区丢掉这个编辑器。
     CloseRequested,
     /// 已提交事务删除了本文件；若当前页被关闭，返回相关父文档。
@@ -178,8 +183,11 @@ impl EventEmitter<EditorEvent> for Editor {}
 pub enum Banner {
     /// 蓝：磁盘版本已重新载入（无未保存修改时不做合并，直接换），10 s 自动消失
     Reloaded,
+    Merged,
     /// 黄：外部修改与未保存修改冲突，磁盘版本已另存为副本；本地版本已照常落盘
-    Conflict { copy: WorkspacePath },
+    Conflict {
+        copy: WorkspacePath,
+    },
     /// A file operation found an external version while the editor held a local draft.
     ProtectedConflict,
     /// 红：文件已在外部被删除；自动保存停止，内容保留
@@ -266,10 +274,22 @@ struct Focused {
     _cursor_subscription: Subscription,
 }
 
+pub(crate) struct ViewPosition {
+    id: Option<BlockId>,
+    part: Option<presenter::Part>,
+    offset: usize,
+    text: String,
+}
+
 pub struct Editor {
     workspace: Arc<Workspace>,
     path: WorkspacePath,
     doc: Document,
+    base: aero_core::Rope,
+    window: Option<AnyWindowHandle>,
+    /// 外观偏好（13.2）：正文字体、字号与正文列宽。跟着全局走，变了就重排。
+    appearance: crate::appearance::Appearance,
+    _appearance_subscription: Subscription,
     /// 上次读 / 写磁盘时文件的指纹，用来发现外部修改（5.5）
     stamp: FileStamp,
     units: Vec<Unit>,
@@ -303,6 +323,10 @@ pub struct Editor {
     selection: Option<BlockSelection>,
     selected_node: Option<BlockId>,
     text_drag_anchor: Option<BlockId>,
+    text_drag_start: Option<usize>,
+    text_drag_pointer: Option<Point<Pixels>>,
+    text_drag_scroll_task: Option<Task<()>>,
+    text_selection: Option<selected_input::TextSelection>,
     sync_picker: Option<sync_picker::SyncPicker>,
     /// 点在图片上：`(块, 这一段里的第几张)`。只给这张图画选中框，不给整块上底色
     selected_image: Option<(BlockId, usize)>,
@@ -325,6 +349,8 @@ pub struct Editor {
     presenters: std::collections::HashMap<presenter::Key, presenter::Presenter>,
     /// 在没编辑的文字里按下的链接，松开时还在它上面才打开
     pending_link: Option<(presenter::Key, String)>,
+    /// 在没编辑的文字里按下的标签，松开时还在它上面才搜索
+    pending_tag: Option<(presenter::Key, String)>,
     hovered_link: Option<(presenter::Key, SharedString, Bounds<Pixels>)>,
     /// 可折叠 callout 的展开状态（块 id → 是否展开），只在界面上，不写进笔记
     callout_folds: std::collections::HashMap<BlockId, bool>,
@@ -349,10 +375,18 @@ pub struct Editor {
     navigation: navigation::Navigation,
     /// 下一帧把这个块滚到合适位置（搜索命中定位、块选区移动）
     reveal: Option<BlockId>,
+    /// 最近一次定位到的块；浏览历史记位置用，不会随滚动动画结束而清空
+    position: Option<BlockId>,
     reveal_mode: RevealMode,
     reveal_generation: u64,
     /// 短暂高亮的块（定位后 1.5 s）
     highlight: Option<BlockId>,
+    /// 文档内查找条（5.8）；没开时为 `None`
+    find: Option<find::Find>,
+    /// 标题跳转浮层（`⌘⇧O`）；没开时为 `None`
+    heading_jump: Option<heading_jump::HeadingJump>,
+    /// 属性条里正在改的那条属性（5.1）；没在改时为 `None`
+    property_edit: Option<property_bar::PropertyEdit>,
     highlight_task: Option<Task<()>>,
     banner: Option<Banner>,
     banner_task: Option<Task<()>>,
@@ -399,6 +433,7 @@ impl Editor {
         stamp: FileStamp,
         cx: &mut Context<Self>,
     ) -> Self {
+        let base = doc.text().clone();
         crate::workspace::history::attach(workspace.id(), &path, &mut doc, cx);
         doc.track_edits();
         let units = units::units(&doc);
@@ -410,6 +445,12 @@ impl Editor {
         let live_subscription = cx.observe_global::<live_sources::LiveSources>(|this, cx| {
             this.embeds.revision = None;
             this.refresh_embeds(cx);
+            cx.notify();
+        });
+        let appearance_subscription = cx.observe_global::<crate::appearance::Appearance>(|this, cx| {
+            this.appearance = crate::appearance::appearance(cx);
+            this.presenters.clear();
+            this.viewport.invalidate();
             cx.notify();
         });
         let poll = cx.spawn(async move |this, cx| {
@@ -424,6 +465,10 @@ impl Editor {
             workspace,
             path,
             doc,
+            base,
+            window: None,
+            appearance: crate::appearance::appearance(cx),
+            _appearance_subscription: appearance_subscription,
             stamp,
             unit_indices: units.iter().enumerate().map(|(ix, unit)| (unit.id, ix)).collect(),
             unit_structure,
@@ -451,6 +496,10 @@ impl Editor {
             selection: None,
             selected_node: None,
             text_drag_anchor: None,
+            text_drag_start: None,
+            text_drag_pointer: None,
+            text_drag_scroll_task: None,
+            text_selection: None,
             sync_picker: None,
             selected_image: None,
             picker_open: false,
@@ -465,6 +514,7 @@ impl Editor {
             source_blocks: HashSet::new(),
             presenters: Default::default(),
             pending_link: None,
+            pending_tag: None,
             hovered_link: None,
             callout_folds: Default::default(),
             table_layout: Rc::default(),
@@ -482,10 +532,14 @@ impl Editor {
             scroll: ScrollHandle::new(),
             navigation: navigation::Navigation::default(),
             reveal: None,
+            position: None,
             reveal_mode: RevealMode::Center,
             reveal_generation: 0,
             highlight: None,
             highlight_task: None,
+            find: None,
+            heading_jump: None,
+            property_edit: None,
             banner: None,
             banner_task: None,
             dirty: false,
@@ -567,6 +621,7 @@ impl Editor {
         self.save_state = SaveState::Clean;
         if let Some(stamp) = stamp {
             self.stamp = stamp;
+            self.base = self.doc.text().clone();
             self.set_banner(None, cx);
         } else {
             self.mark_deleted(cx);
@@ -606,10 +661,9 @@ impl Editor {
             self.doc.can_undo()
         } else if action.as_any().is::<DocRedo>() {
             self.doc.can_redo()
-        } else if action.as_any().is::<EditLink>()
-            || action.as_any().is::<FormatInline>()
-            || action.as_any().is::<OpenCharacterPalette>()
-        {
+        } else if action.as_any().is::<FormatInline>() {
+            self.focused.is_some() || self.text_selection.is_some()
+        } else if action.as_any().is::<EditLink>() || action.as_any().is::<OpenCharacterPalette>() {
             self.focused.is_some()
         } else if let Some(action) = action.as_any().downcast_ref::<ConvertBlock>() {
             let Some(focused) = &self.focused else { return false };
@@ -663,11 +717,129 @@ impl Editor {
     }
 
     /// 给索引用的快照：路径、源文本、磁盘指纹。
+    pub(crate) fn mirror_block(
+        &self,
+        editor: Entity<Editor>,
+        pane: u64,
+        block: BlockId,
+        source: String,
+        cx: &mut App,
+    ) -> AnyElement {
+        if self.doc.blocks().find(block).is_some_and(|block| block.kind == BlockKind::MathBlock) {
+            return self.render_math_block(&source, cx);
+        }
+        let mut states = std::collections::HashMap::new();
+        if let Some(service) = &self.images {
+            for formula in aero_core::highlight::inline_formulas(&source) {
+                let state = service.update(cx, |service, cx| {
+                    service.math(
+                        &formula.latex,
+                        false,
+                        self.appearance.body_font_size,
+                        self.scale,
+                        cx.theme().foreground,
+                        cx,
+                    )
+                });
+                states.insert(formula.latex, state);
+            }
+        }
+        preview::markdown(
+            SharedString::from(format!("mirror-rich:{pane}:{}", block.0)),
+            source.into(),
+            self.text_view_style(cx),
+            preview::PreviewContext {
+                state: self.preview.clone(),
+                editor,
+                block,
+                reveal: self.reveal_generation,
+                origin: Some(self.path.clone()),
+            },
+        )
+        .plugin(math_ui::MirrorFormula {
+            states,
+            scale: self.scale,
+            line_height: self.appearance.body_font_size * BODY_LINE_HEIGHT,
+        })
+        .into_any_element()
+    }
+
+    pub(crate) fn mirror_fragments(&self) -> Vec<(BlockId, String)> {
+        self.doc
+            .blocks()
+            .roots
+            .iter()
+            .filter(|block| !matches!(block.kind, BlockKind::Marker | BlockKind::FrontMatter))
+            .map(|block| (block.id, self.doc.slice(self.doc.content_range(block)).to_string()))
+            .collect()
+    }
+
+    pub(crate) fn swap_viewport(
+        &mut self,
+        scroll: &mut ScrollHandle,
+        cursor: &mut Option<ViewPosition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.focused.as_ref().map(|f| ViewPosition {
+            id: f.id,
+            part: self.presenter_for(f.id, &f.range).map(|key| key.part),
+            offset: f.textarea.read(cx).cursor(),
+            text: self.doc.slice(f.range.clone()).to_string(),
+        });
+        let target = cursor.take();
+        *cursor = current;
+        self.exit_edit(cx);
+        std::mem::swap(&mut self.scroll, scroll);
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.ensure_current_parse();
+                let at = target
+                    .and_then(|saved| {
+                        let unit = this.units.iter().find(|unit| Some(unit.id) == saved.id)?;
+                        let range = unit
+                            .selection_parts(&this.doc)
+                            .into_iter()
+                            .find(|(key, _)| Some(key.part) == saved.part)
+                            .map(|(_, range)| range)
+                            .unwrap_or_else(|| unit.range.clone());
+                        let text = this.doc.slice(range.clone()).to_string();
+                        let mut offset = saved.offset;
+                        if let Some(edit) = text_ops::minimal_edit(0, &saved.text, &text) {
+                            offset = if offset >= edit.range.end {
+                                offset.saturating_add_signed(edit.delta())
+                            } else if offset > edit.range.start {
+                                edit.range.start + edit.text.len()
+                            } else {
+                                offset
+                            };
+                        }
+                        Some(range.start + clamp_to_char_boundary(&text, offset))
+                    })
+                    .unwrap_or(this.doc.len());
+                this.focus_at(at, None, window, cx);
+                cx.notify();
+            });
+        });
+        cx.notify();
+    }
+
     pub fn index_snapshot(&self) -> (WorkspacePath, String, FileStamp) {
         let projected =
             self.pending_cut_snapshot().and_then(|(doc, tokens)| restore_pending_cuts(&doc, &tokens).ok());
         let doc = projected.as_ref().unwrap_or(&self.doc);
         (self.path.clone(), doc.to_string(), self.stamp)
+    }
+
+    /// 浏览历史用：当前所在块在 `aero_core::index::indexable_leaves` 里的序号（与搜索命中的 `ord` 同一套编号）。
+    /// 正在编辑的块优先，其次是上次定位到的块；没有可用的位置时为 `None`。
+    pub fn position_ordinal(&self) -> Option<u32> {
+        let leaves = aero_core::index::indexable_leaves(&self.doc);
+        let id = self.focused.as_ref().and_then(|f| f.id).or(self.position)?;
+        let unit = self.units.iter().find(|unit| unit.id == id)?;
+        let at = unit.range.start;
+        let ix = leaves.iter().position(|block| self.doc.content_range(block).end > at)?;
+        Some(ix as u32)
     }
 
     /// 搜索命中定位：第 `ord` 个可索引块（`aero_core::index::indexable_leaves` 的下标）滚到可见位置并短暂高亮。
@@ -686,16 +858,28 @@ impl Editor {
 
     /// 反链来源定位：版本已经变化时拒绝使用旧位置。
     pub fn reveal_backlink(&mut self, hit: &aero_index::Backlink, cx: &mut Context<Self>) -> bool {
-        if self.path != hit.path
-            || self.stamp.hash != hit.source_hash
+        self.reveal_reference(&hit.path, &hit.range, hit.source_hash, cx)
+    }
+
+    pub fn reveal_mention(&mut self, hit: &crate::mentions::Mention, cx: &mut Context<Self>) -> bool {
+        self.reveal_reference(&hit.path, &hit.range, hit.source_hash, cx)
+    }
+
+    fn reveal_reference(
+        &mut self,
+        path: &WorkspacePath,
+        range: &std::ops::Range<usize>,
+        source_hash: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if &self.path != path
+            || self.stamp.hash != source_hash
             || matches!(self.save_state, SaveState::Dirty | SaveState::Saving | SaveState::Failed(_))
         {
             return false;
         }
-        let Some(unit) = self
-            .units
-            .iter()
-            .find(|unit| unit.range.start <= hit.range.start && hit.range.end <= unit.range.end)
+        let Some(unit) =
+            self.units.iter().find(|unit| unit.range.start <= range.start && range.end <= unit.range.end)
         else {
             return false;
         };
@@ -715,16 +899,20 @@ impl Editor {
         else {
             return false;
         };
-        // 引用 / callout 的标题没有独立的编辑单位，定位其容器并展开折叠预览。
+        self.reveal_block_id(*id, cx);
+        true
+    }
+
+    /// 按块 id 定位。引用 / callout 的标题没有独立的编辑单位，定位其容器并展开折叠预览。
+    fn reveal_block_id(&mut self, id: BlockId, cx: &mut Context<Self>) {
         let range =
-            self.doc.blocks().iter().find(|(_, b)| b.id == *id).map(|(_, b)| self.doc.content_range(b));
+            self.doc.blocks().iter().find(|(_, b)| b.id == id).map(|(_, b)| self.doc.content_range(b));
         let id = range
             .and_then(|range| {
                 self.units.iter().find(|u| u.range.start <= range.start && range.end <= u.range.end)
             })
-            .map_or(*id, |u| u.id);
+            .map_or(id, |u| u.id);
         self.reveal_block(id, cx);
-        true
     }
 
     /// 标题与显式块 ID 使用不同命名空间；重复 ID 拒绝猜测。
@@ -755,9 +943,19 @@ impl Editor {
         // 定位到折叠着的 callout：展开它，高亮褪去后也保持展开
         if self.doc.blocks().find(id).is_some_and(|b| matches!(b.kind, BlockKind::Callout { .. })) {
             self.callout_folds.insert(id, true);
+            let parent = self.doc.range_of(self.doc.blocks().find(id).expect("revealed callout"));
+            for (_, block) in
+                self.doc.blocks().iter().filter(|(_, block)| matches!(block.kind, BlockKind::Callout { .. }))
+            {
+                let range = self.doc.range_of(block);
+                if parent.start <= range.start && range.end <= parent.end {
+                    self.callout_folds.insert(block.id, true);
+                }
+            }
         }
         self.reveal_generation += 1;
         self.reveal = Some(id);
+        self.position = Some(id);
         self.reveal_mode = RevealMode::Center;
         self.highlight = Some(id);
         self.highlight_task = Some(cx.spawn(async move |this, cx| {
@@ -1013,13 +1211,35 @@ impl Editor {
                         return;
                     }
                 }
-                BlockKind::Table
-                    if presenter::presents_table(&text)
-                        && self.focus_table_at(unit_id, cursor, window, cx) =>
-                {
+                BlockKind::Table if self.focus_table_at(unit_id, cursor, window, cx) => {
                     return;
                 }
                 BlockKind::Callout { .. } => {
+                    if let Some((key, body)) =
+                        self.units[ix].selection_parts(&self.doc).into_iter().find(|(key, body)| {
+                            matches!(
+                                key.part,
+                                presenter::Part::Nested(..)
+                                    | presenter::Part::NestedCell(..)
+                                    | presenter::Part::NestedTitle(..)
+                            ) && body.start <= range.start + cursor
+                                && range.start + cursor <= body.end
+                        })
+                    {
+                        let local = range.start + cursor - body.start;
+                        self.focus_range(
+                            body,
+                            Some(key.id),
+                            !matches!(
+                                key.part,
+                                presenter::Part::NestedCell(..) | presenter::Part::NestedTitle(..)
+                            ),
+                            local,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
                     if let Some(parts) = callout_edit_parts(&text) {
                         let (part, local, nl) = if cursor <= parts.title.end || parts.body.is_empty() {
                             (parts.title.clone(), cursor.clamp(parts.title.start, parts.title.end), false)
@@ -1142,6 +1362,12 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.text_selection.is_some() {
+            let selection = textarea.read(cx).selected_range();
+            let reversed = textarea.read(cx).is_selection_reversed();
+            self.clear_text_selection(cx);
+            textarea.update(cx, |input, cx| input.set_selected_range_with_direction(selection, reversed, cx));
+        }
         let subscription = cx.subscribe_in(&textarea, window, Self::on_input_event);
         let editor = cx.weak_entity();
         let pair_keys = cx.intercept_keystrokes(move |event, window, cx| {
@@ -1453,6 +1679,11 @@ impl Editor {
         if self.close_block_menu(cx) {
             return;
         }
+        if let Some(selection) = self.text_selection {
+            self.clear_text_selection(cx);
+            self.focus_at(selection.head, None, window, cx);
+            return;
+        }
         if self.selected_node.take().is_some() {
             cx.notify();
             return;
@@ -1484,6 +1715,11 @@ impl Editor {
     /// 块选中态里的 Esc（或程序化的 `BlurEditor`）：回浏览态。没什么可退的就 propagate。
     fn on_blur_editor(&mut self, _: &BlurEditor, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_block_menu(cx) {
+            return;
+        }
+        if let Some(selection) = self.text_selection {
+            self.clear_text_selection(cx);
+            self.focus_at(selection.head, None, window, cx);
             return;
         }
         self.cancel_link_preview(cx);
@@ -1541,6 +1777,7 @@ impl Editor {
 
     /// 选中 `anchor..=head` 这些单位：退出编辑态（落盘），焦点回容器，`head` 那块滚到可见处。
     fn select_blocks(&mut self, anchor: usize, head: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_text_selection(cx);
         self.selected_node = None;
         if self.units.is_empty() {
             self.blur_to_browse(window, cx);
@@ -1580,6 +1817,13 @@ impl Editor {
 
     /// ⇧↑ / ⇧↓：块选中态里扩展选区；编辑态里光标已在首 / 末行时，字符选区升级为块选区（当前块 + 相邻块）。
     fn extend_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_composing(window, cx) {
+            cx.propagate();
+            return;
+        }
+        if self.extend_text_selection(delta, window, cx) {
+            return;
+        }
         if self.selection.is_some() {
             self.move_selection(delta, true, window, cx);
             return;
@@ -1614,9 +1858,80 @@ impl Editor {
             .map(|(id, _)| *id)
     }
 
+    fn stop_text_drag(&mut self) {
+        self.text_drag_anchor = None;
+        self.text_drag_pointer = None;
+        self.text_drag_scroll_task = None;
+    }
+
+    fn text_drag_scroll_delta(&self, position: Point<Pixels>) -> Pixels {
+        let bounds = self.scroll.bounds();
+        if bounds.size.height <= px(0.) || position.x < bounds.left() || position.x > bounds.right() {
+            return px(0.);
+        }
+        let margin = px(32.).min(bounds.size.height / 4.);
+        if position.y < bounds.top() + margin {
+            (bounds.top() + margin - position.y).min(px(24.))
+        } else if position.y > bounds.bottom() - margin {
+            -(position.y - bounds.bottom() + margin).min(px(24.))
+        } else {
+            px(0.)
+        }
+    }
+
+    fn scroll_text_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.text_drag_scroll_task.is_some() {
+            return;
+        }
+        self.text_drag_scroll_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+                let active = this
+                    .update_in(cx, |this, window, cx| {
+                        let Some(position) =
+                            this.text_drag_pointer.filter(|_| this.text_drag_anchor.is_some())
+                        else {
+                            return false;
+                        };
+                        if this.io.suspended || this.input_composing(window, cx) {
+                            return false;
+                        }
+                        let delta = this.text_drag_scroll_delta(position);
+                        let before = this.scroll.offset();
+                        let max = this.scroll.max_offset().y.max(px(0.));
+                        let offset = point(before.x, (before.y + delta).clamp(-max, px(0.)));
+                        if offset.y != before.y {
+                            this.scroll.set_offset(offset);
+                            cx.notify();
+                        }
+                        let bounds = this.scroll.bounds();
+                        let inside = point(
+                            position.x,
+                            position.y.clamp(bounds.top() + px(1.), bounds.bottom() - px(1.)),
+                        );
+                        this.track_text_drag(
+                            &MouseMoveEvent {
+                                position: inside,
+                                pressed_button: Some(MouseButton::Left),
+                                modifiers: Modifiers::default(),
+                            },
+                            window,
+                            cx,
+                        );
+                        this.text_drag_pointer = Some(position);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !active {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn track_text_drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
-            self.text_drag_anchor = None;
+            self.stop_text_drag();
             return;
         }
         let Some(anchor) = self.text_drag_anchor else { return };
@@ -1625,15 +1940,36 @@ impl Editor {
         }
         let Some(anchor_index) = self.unit_index(anchor) else { return };
         let selecting = self.selection.filter(|selection| selection.anchor == anchor_index);
-        if selecting.is_none() && self.focused_block_id() != Some(anchor) {
+        if selecting.is_none() && self.text_selection.is_none() && self.focused_block_id() != Some(anchor) {
             return;
+        }
+        self.text_drag_pointer = Some(event.position);
+        if self.text_drag_scroll_delta(event.position) != px(0.) {
+            self.scroll_text_drag(window, cx);
         }
         let Some(head) = self.unit_under_pointer(event.position).and_then(|id| self.unit_index(id)) else {
             return;
         };
+        if let Some(start) = self.text_drag_start
+            && let Some(end) = self.text_position_at(event.position, cx)
+            && self.units[anchor_index.min(head)..=anchor_index.max(head)]
+                .iter()
+                .all(|unit| !unit.selection_parts(&self.doc).is_empty())
+        {
+            let same_input = self.presenters.values().any(|p| {
+                p.range.start <= start && start <= p.range.end && p.range.start <= end && end <= p.range.end
+            });
+            if same_input && self.text_selection.is_none() {
+                return;
+            }
+            self.select_text_range(start, end, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if selecting.is_none() && head == anchor_index {
             return;
         }
+        self.clear_text_selection(cx);
         if selecting.is_none_or(|selection| selection.head != head) {
             self.select_blocks(anchor_index, head, window, cx);
         }
@@ -1694,6 +2030,9 @@ impl Editor {
     }
 
     fn on_delete_selected(&mut self, _: &DeleteSelectedBlocks, window: &mut Window, cx: &mut Context<Self>) {
+        if self.replace_selected_text("", window, cx) {
+            return;
+        }
         if self.selection.is_none()
             && let Some((id, _)) = self.selected_image.take()
             && let Some(ix) = self.unit_index(id)
@@ -1746,6 +2085,7 @@ impl Editor {
     }
 
     fn select_node(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_text_selection(cx);
         self.exit_edit(cx);
         self.selection = None;
         self.selected_image = None;
@@ -1755,6 +2095,9 @@ impl Editor {
     }
 
     fn on_copy_selected(&mut self, _: &CopySelectedBlocks, _: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_selected_text(cx) {
+            return;
+        }
         self.ensure_current_parse();
         let ids = self.selection_targets();
         if ids.is_empty() {
@@ -1765,6 +2108,10 @@ impl Editor {
     }
 
     fn on_cut_selected(&mut self, _: &CutSelectedBlocks, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_selected_text(cx) {
+            self.replace_selected_text("", window, cx);
+            return;
+        }
         self.ensure_current_parse();
         let ids = self.selection_targets();
         if ids.is_empty() {
@@ -1809,6 +2156,19 @@ impl Editor {
     }
 
     fn on_change_impl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.text_selection.is_some() {
+            if self.input_composing(window, cx) {
+                return;
+            }
+            if let Some(focused) = &self.focused {
+                let before = self.doc.slice(focused.range.clone()).to_string();
+                let after = focused.textarea.read(cx).value();
+                if let Some(edit) = minimal_edit(0, &before, &after) {
+                    self.replace_selected_text(&edit.text, window, cx);
+                }
+            }
+            return;
+        }
         self.parse_window = Some(window.window_handle());
         self.sanitize_cell(window, cx);
         let paired = self.complete_pairs(window, cx);
@@ -1822,7 +2182,8 @@ impl Editor {
             && let Some(id) = f.id
             && !self.source_blocks.contains(&id)
         {
-            let prefix = aero_core::containers::continuation(&self.doc, id);
+            let content_id = self.presenter_for(Some(id), &f.range).map_or(id, presenter::Key::content_id);
+            let prefix = aero_core::containers::continuation(&self.doc, content_id);
             let old = self.doc.slice(f.range.clone()).to_string();
             let textarea = f.textarea.clone();
             let current = textarea.read(cx).value();
@@ -2236,6 +2597,7 @@ impl Editor {
 
     /// 文本已改：重解析、刷新单位、标脏、排队保存。
     fn after_doc_change(&mut self, cx: &mut Context<Self>) {
+        self.clear_text_selection(cx);
         self.cancel_link_preview(cx);
         self.refresh_parse(cx);
         self.publish_live(cx);
@@ -2256,6 +2618,7 @@ impl Editor {
         self.clamp_selection();
         self.rich.export_menu = None;
         self.sync_diagram_preview(false, cx);
+        self.refresh_find(cx);
         self.dirty = true;
         self.save_state = if self.io.writing { SaveState::Saving } else { SaveState::Dirty };
         self.schedule_save(cx);
@@ -2339,6 +2702,12 @@ impl Editor {
         if let Some(key) = self.presenter_key_of(&f.textarea) {
             match key.part {
                 presenter::Part::CalloutTitle => return self.enter_callout_body(key.id, window, cx),
+                presenter::Part::Nested(..)
+                | presenter::Part::NestedCell(..)
+                | presenter::Part::NestedTitle(..) => {
+                    cx.propagate();
+                    return;
+                }
                 presenter::Part::Cell(row, col) => {
                     return self.move_table_cell(key.id, row + 1, col, window, cx);
                 }
@@ -2701,7 +3070,7 @@ impl Editor {
         if area.size.height <= px(0.) {
             return;
         }
-        let line = ta.read(cx).line_height().unwrap_or(px(BODY_FONT_SIZE * BODY_LINE_HEIGHT));
+        let line = ta.read(cx).line_height().unwrap_or(px(self.appearance.body_font_size * BODY_LINE_HEIGHT));
         let y = if top { area.top() + line / 2. } else { area.bottom() - line / 2. };
         let x = x.clamp(area.left(), area.right() - px(1.));
         if let Some(offset) = ta.read(cx).offset_for_point(point(x, y)) {
@@ -2894,6 +3263,14 @@ impl Editor {
             workspace: self.workspace.clone(),
             path: self.path.clone(),
             known: self.stamp,
+            base: self.base.clone(),
+            intent: if self.io.remove_after_save.is_some()
+                || matches!(missing_file, io::MissingFile::Recreate)
+            {
+                io::SaveIntent::Snapshot
+            } else {
+                io::SaveIntent::Edit
+            },
             conflict_base: self.conflict_path(),
             snapshot: self.doc.snapshot(),
             bom: self.doc.bom,
@@ -2956,8 +3333,15 @@ impl Editor {
                     this.set_banner(Some(Banner::ProtectedConflict), cx);
                 }
                 match outcome.result {
-                    Ok(Some(stamp)) => {
-                        this.stamp = stamp;
+                    Ok(Some(saved)) => {
+                        if saved.merge_base.is_some() {
+                            this.rebase_saved(saved, operation.clone(), cx);
+                            return;
+                        }
+                        this.stamp = saved.stamp;
+                        this.base = saved.text;
+                        this.doc.bom = saved.bom;
+                        this.doc.line_ending = saved.ending;
                         this.update_local_link_names();
                         if this.doc.version() == version {
                             this.dirty = false;
@@ -3126,11 +3510,12 @@ impl Editor {
         self.save_task = None;
         if !self.io.pending_cuts.is_empty() || self.io.strict_save {
             let outcome = self.save_request(io::MissingFile::Skip).save();
-            if let Some(stamp) = outcome.result.map_err(|message| WorkspaceError::Io {
+            if let Some(saved) = outcome.result.map_err(|message| WorkspaceError::Io {
                 path: self.workspace.fs_path(&self.path),
                 source: std::io::Error::other(message),
             })? {
-                self.stamp = stamp;
+                self.stamp = saved.stamp;
+                self.base = saved.text;
                 self.dirty = false;
                 self.save_state = SaveState::Saved(Instant::now());
             }
@@ -3146,6 +3531,7 @@ impl Editor {
         };
         let stamp = self.workspace.write_bytes(&self.path, &self.doc.to_bytes())?;
         self.stamp = stamp;
+        self.base = self.doc.text().clone();
         self.dirty = false;
         self.save_state = SaveState::Saved(Instant::now());
         Ok(conflict)
@@ -3252,6 +3638,9 @@ impl Editor {
     }
 
     fn install_document(&mut self, doc: Document, stamp: FileStamp, cx: &mut Context<Self>) {
+        self.clear_text_selection(cx);
+        self.text_drag_start = None;
+        self.stop_text_drag();
         self.invalidate_pending_cuts(cx);
         self.io.strict_save = false;
         self.wiki = None;
@@ -3268,6 +3657,7 @@ impl Editor {
         self.empty_slots.clear();
         self.highlight = None;
         self.highlight_task = None;
+        self.base = doc.text().clone();
         self.doc = doc;
         crate::workspace::history::attach(self.workspace.id(), &self.path, &mut self.doc, cx);
         self.doc.track_edits();
@@ -3301,17 +3691,23 @@ impl Editor {
         matches!(self.banner, Some(Banner::Deleted))
     }
 
+    /// 专注模式那条 2 px 指示用：保存失败、磁盘冲突或笔记已在磁盘上被删。
+    pub fn needs_attention(&self) -> bool {
+        matches!(self.save_state(), SaveState::Failed(_)) || self.has_source_conflict() || self.is_deleted()
+    }
+
     fn set_banner(&mut self, banner: Option<Banner>, cx: &mut Context<Self>) {
         let was_deleted = self.is_deleted();
         let conflict_changed = self.banner != banner
             && (self.has_source_conflict()
                 || matches!(banner, Some(Banner::Conflict { .. } | Banner::ProtectedConflict)));
         self.banner_task = None;
-        if banner == Some(Banner::Reloaded) {
+        if matches!(banner, Some(Banner::Reloaded | Banner::Merged)) {
+            let expected = banner.clone();
             self.banner_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(RELOADED_BANNER).await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.banner == Some(Banner::Reloaded) {
+                    if this.banner == expected {
                         this.banner = None;
                         cx.notify();
                     }
@@ -3461,6 +3857,7 @@ impl Editor {
         }
         self.io.strict_save = false;
         self.stamp = stamp;
+        self.base = self.doc.text().clone();
         self.dirty = false;
         self.save_task = None;
         self.save_state = SaveState::Saved(Instant::now());
@@ -3536,6 +3933,11 @@ impl Editor {
                 "此文件在外部被修改，已重新载入。".to_owned(),
                 vec![("banner-ok", "好", Box::new(|this, _, cx| this.dismiss_banner(cx)))],
             ),
+            Banner::Merged => (
+                theme.info,
+                "已自动合并外部修改，本地编辑与撤销历史已保留。".to_owned(),
+                vec![("banner-ok", "好", Box::new(|this, _, cx| this.dismiss_banner(cx)))],
+            ),
             Banner::Conflict { copy } => {
                 let copy_open = copy.clone();
                 (
@@ -3605,9 +4007,10 @@ impl Editor {
         )
     }
 
-    fn text_view_style(&self, cx: &App) -> TextViewStyle {
+    pub(crate) fn text_view_style(&self, cx: &App) -> TextViewStyle {
         let theme = cx.theme();
         let radius = theme.semantic_tokens().radius.md;
+        let base = px(self.appearance.body_font_size);
         TextViewStyle::default()
             .with_foreground(theme.foreground)
             .with_muted_foreground(theme.muted_foreground)
@@ -3618,8 +4021,7 @@ impl Editor {
             .with_inline_code(HighlightStyle { background_color: Some(theme.accent), ..Default::default() })
             .with_code_block(StyleRefinement::default().rounded(radius))
             .with_paragraph_gap(rems(0.5))
-            .with_heading(|level| {
-                let base = px(BODY_FONT_SIZE);
+            .with_heading(move |level| {
                 let size = match level {
                     1 => base * 1.75,
                     2 => base * 1.4,
@@ -3691,13 +4093,13 @@ impl Editor {
             Some(BlockKind::Heading { level }) => {
                 // 和预览里的标题同一套字号、字重、下边距，点进去行高不变。
                 el = el
-                    .text_size(heading_size(*level))
+                    .text_size(heading_size(*level, self.appearance.body_font_size))
                     .line_height(relative(BODY_LINE_HEIGHT))
                     .font_weight(if *level == 1 { FontWeight::BOLD } else { FontWeight::SEMIBOLD })
                     .pb(rems(0.3));
             }
             Some(BlockKind::Paragraph) => {
-                el = el.text_size(px(BODY_FONT_SIZE)).line_height(relative(BODY_LINE_HEIGHT));
+                el = el.text_size(px(self.appearance.body_font_size)).line_height(relative(BODY_LINE_HEIGHT));
             }
             Some(BlockKind::CodeFence { .. } | BlockKind::CodeBlock) => {
                 // 和预览代码块同一套：等宽字号、四周 p_3、行高跟正文。
@@ -3723,7 +4125,7 @@ impl Editor {
         }
         if let Some(attrs) = &f.empty_attrs {
             el = Self::painted(el, crate::colors::of(attrs, cx));
-            let width = f32::from(self.scroll.bounds().size.width).min(COLUMN_WIDTH);
+            let width = f32::from(self.scroll.bounds().size.width).min(self.appearance.column_width);
             let indent = (f32::from(aero_core::properties::indent(attrs)) * 24.).min((width - 160.).max(0.));
             el = el.pl(px(indent));
         }
@@ -3942,7 +4344,7 @@ impl Editor {
             }
         };
         let indent = f32::from(aero_core::properties::indent(&attrs)) * 24.;
-        let width = f32::from(self.scroll.bounds().size.width).min(COLUMN_WIDTH);
+        let width = f32::from(self.scroll.bounds().size.width).min(self.appearance.column_width);
         let indent = indent.min((width - 160.).max(0.));
         rendered.map(|body| {
             if indent > 0. { div().w_full().pl(px(indent)).child(body).into_any_element() } else { body }
@@ -4009,7 +4411,7 @@ impl Editor {
                     .id(("empty-item", id.0))
                     .debug_selector(|| format!("unit-{}", id.0))
                     .w_full()
-                    .h(px(BODY_FONT_SIZE * BODY_LINE_HEIGHT))
+                    .h(px(self.appearance.body_font_size * BODY_LINE_HEIGHT))
                     .cursor_text()
                     .when(selected, |el| Self::selected_style(el, selection))
                     .on_mouse_down(
@@ -4040,7 +4442,7 @@ impl Editor {
                 div()
                     .flex_none()
                     .w(px(24.))
-                    .h(px(BODY_FONT_SIZE * BODY_LINE_HEIGHT))
+                    .h(px(self.appearance.body_font_size * BODY_LINE_HEIGHT))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -4272,6 +4674,170 @@ impl Editor {
             .into_any_element()
     }
 
+    fn render_callout_child(&self, owner: BlockId, block: &Block, cx: &mut Context<Self>) -> AnyElement {
+        let key = presenter::Key { id: owner, part: presenter::Part::Nested(block.id) };
+        match &block.kind {
+            BlockKind::List { ordered, start } => {
+                let rows: Vec<_> = block
+                    .children
+                    .iter()
+                    .filter(|item| matches!(item.kind, BlockKind::ListItem { .. }))
+                    .enumerate()
+                    .map(|(index, item)| {
+                        let marker =
+                            if *ordered { format!("{}.", start + index as u32) } else { "•".into() };
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_2()
+                            .child(div().flex_none().child(marker))
+                            .child(
+                                v_flex().flex_1().min_w_0().gap_2().children(
+                                    item.children
+                                        .iter()
+                                        .filter(|b| b.kind != BlockKind::Marker)
+                                        .map(|b| self.render_callout_child(owner, b, cx)),
+                                ),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                v_flex().w_full().gap_2().children(rows).into_any_element()
+            }
+            BlockKind::CodeFence { .. } if self.presenters.contains_key(&key) => div()
+                .w_full()
+                .p_3()
+                .bg(cx.theme().muted)
+                .font_family(cx.theme().mono_font_family.clone())
+                .children(self.render_presenter(key, cx))
+                .into_any_element(),
+            BlockKind::Table => {
+                let source = self.doc.slice(self.doc.content_range(block)).to_string();
+                let prefix = aero_core::containers::continuation(&self.doc, block.id);
+                let rows = table::parse_prefixed(&source, &prefix)
+                    .map(|grid| {
+                        grid.data_rows()
+                            .enumerate()
+                            .map(|(row, cells)| {
+                                let cols: Vec<_> = cells
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(column, _)| {
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p_2()
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .children(self.render_presenter(
+                                                presenter::Key {
+                                                    id: owner,
+                                                    part: presenter::Part::NestedCell(block.id, row, column),
+                                                },
+                                                cx,
+                                            ))
+                                            .into_any_element()
+                                    })
+                                    .collect();
+                                h_flex().w_full().items_stretch().children(cols).into_any_element()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                v_flex().w_full().children(rows).into_any_element()
+            }
+            BlockKind::Paragraph | BlockKind::Heading { .. } if self.presenters.contains_key(&key) => {
+                div().w_full().children(self.render_presenter(key, cx)).into_any_element()
+            }
+            BlockKind::Callout { kind, title: name, fold } => {
+                let (label, _, color) = preview::appearance(kind, cx);
+                let name = name.as_deref().unwrap_or(label).to_owned();
+                let title = presenter::Key { id: owner, part: presenter::Part::NestedTitle(block.id) };
+                let open = self.highlight == Some(owner) || self.callout_open(block.id, *fold);
+                let id = block.id;
+                let fold = *fold;
+                let selector = name.clone();
+                let body_name = name.clone();
+                v_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_2()
+                    .border_l_2()
+                    .border_color(color)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("callout-title-{selector}"))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        self.render_presenter(title, cx)
+                                            .unwrap_or_else(|| div().child(label).into_any_element()),
+                                    ),
+                            )
+                            .when(fold != aero_core::Fold::None, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!("nested-fold:{}", id.0)))
+                                        .ghost()
+                                        .xsmall()
+                                        .debug_selector(move || format!("callout-toggle-{name}"))
+                                        .label(if open { "−" } else { "+" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_callout(id, fold, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .when(open, |el| {
+                        el.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .debug_selector(move || format!("callout-body-{body_name}"))
+                                .children(
+                                    block
+                                        .children
+                                        .iter()
+                                        .filter(|b| b.kind != BlockKind::Marker)
+                                        .map(|b| self.render_callout_child(owner, b, cx)),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
+            kind if kind.is_container() => v_flex()
+                .w_full()
+                .gap_2()
+                .children(
+                    block
+                        .children
+                        .iter()
+                        .filter(|b| b.kind != BlockKind::Marker)
+                        .map(|b| self.render_callout_child(owner, b, cx)),
+                )
+                .into_any_element(),
+            _ => {
+                let source = aero_core::containers::local_source(&self.doc, block.id).unwrap_or_default();
+                preview::markdown(
+                    SharedString::from(format!("callout-rich:{}:{}", owner.0, block.id.0)),
+                    source.into(),
+                    self.text_view_style(cx),
+                    preview::PreviewContext {
+                        state: self.preview.clone(),
+                        editor: cx.entity(),
+                        block: owner,
+                        reveal: self.reveal_generation,
+                        origin: None,
+                    },
+                )
+                .into_any_element()
+            }
+        }
+    }
+
     fn render_callout_block(&self, block: &Block, cx: &mut Context<Self>) -> AnyElement {
         let range = self.doc.content_range(block);
         let src = self.doc.slice(range.clone()).to_string();
@@ -4288,7 +4854,7 @@ impl Editor {
         let foldable = parts.fold != aero_core::Fold::None;
         let revealing = self.highlight == Some(id);
         let open = !foldable || editing_body || revealing || self.callout_open(id, parts.fold);
-        let line = px(BODY_FONT_SIZE * BODY_LINE_HEIGHT);
+        let line = px(self.appearance.body_font_size * BODY_LINE_HEIGHT);
         let title_text = src[parts.title.clone()].trim().to_owned();
         let name = SharedString::from(if title_text.is_empty() { label.to_owned() } else { title_text });
         let title_el =
@@ -4299,6 +4865,28 @@ impl Editor {
             Some(text)
         } else if editing_body {
             Some(self.render_textarea(None, cx))
+        } else if self.presenters.keys().any(|key| {
+            key.id == id
+                && matches!(
+                    key.part,
+                    presenter::Part::Nested(..)
+                        | presenter::Part::NestedCell(..)
+                        | presenter::Part::NestedTitle(..)
+                )
+        }) {
+            Some(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .children(
+                        block
+                            .children
+                            .iter()
+                            .filter(|b| b.kind != BlockKind::Marker)
+                            .map(|child| self.render_callout_child(id, child, cx)),
+                    )
+                    .into_any_element(),
+            )
         } else {
             // 正文里有列表、代码这类结构：浏览时照常渲染，点进去编辑这一段源码
             let body_click = body_abs.clone();
@@ -4576,10 +5164,13 @@ impl Editor {
         let theme = cx.theme();
         let highlighted = self.highlight == Some(id);
         let selected = self.is_selected_block(id);
+        let find_hit = self.find.as_ref().is_some_and(|find| find.hits(id));
         let background = if highlighted {
             Some(theme.accent)
         } else if selected {
             Some(theme.selection)
+        } else if find_hit {
+            Some(theme.list_hover)
         } else {
             paint.background
         };
@@ -4605,7 +5196,7 @@ impl Editor {
             .debug_selector(|| format!("unit-{}", id.0))
             .relative()
             .w_full()
-            .min_h(px(BODY_FONT_SIZE * BODY_LINE_HEIGHT))
+            .min_h(px(self.appearance.body_font_size * BODY_LINE_HEIGHT))
             .when(is_heading, |el| el.pt_2())
             .cursor_text()
             .when_some(paint.text, |el, color| el.text_color(color))
@@ -4675,7 +5266,7 @@ impl Editor {
                 let inner = match &b.kind {
                     BlockKind::Heading { level } => div()
                         .w_full()
-                        .text_size(heading_size(*level))
+                        .text_size(heading_size(*level, self.appearance.body_font_size))
                         .line_height(relative(BODY_LINE_HEIGHT))
                         .font_weight(if *level == 1 { FontWeight::BOLD } else { FontWeight::SEMIBOLD })
                         .pb(rems(0.3))
@@ -4713,6 +5304,7 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window = Some(window.window_handle());
         crate::colors::apply_text_selection(cx);
         self.sync_navigation();
         self.unit_bounds.clear();
@@ -4764,8 +5356,17 @@ impl Render for Editor {
                     cx.notify();
                 }
             }))
-            .capture_key_down(cx.listener(|this, _, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.io.suspended {
+                    cx.stop_propagation();
+                } else if event.keystroke.modifiers == Modifiers::default()
+                    && let Some(selection) = this.text_selection
+                    && matches!(event.keystroke.key.as_str(), "left" | "right" | "up" | "down")
+                {
+                    let range = selection.range();
+                    let start = matches!(event.keystroke.key.as_str(), "left" | "up");
+                    this.clear_text_selection(cx);
+                    this.focus_at(if start { range.start } else { range.end }, None, window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -4773,9 +5374,13 @@ impl Render for Editor {
             // 菜单面板由 occlude 排除，菜单自身的 outside handler 负责关闭。
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 this.clear_navigation(cx);
+                this.clear_text_selection(cx);
+                this.stop_text_drag();
                 this.text_drag_anchor = (event.button == MouseButton::Left && !event.modifiers.alt)
                     .then(|| this.unit_under_pointer(event.position))
                     .flatten();
+                this.text_drag_start =
+                    this.text_drag_anchor.and_then(|_| this.text_position_at(event.position, cx));
             }))
             .on_any_mouse_down(cx.listener(|this, _, _, cx| {
                 this.close_block_menu(cx);
@@ -4798,6 +5403,12 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_link_alias))
             .on_action(cx.listener(Self::on_edit_link))
             .on_action(cx.listener(Self::on_open_character_palette))
+            .on_action(cx.listener(Self::on_open_find))
+            .on_action(cx.listener(Self::on_open_heading_jump))
+            .on_action(cx.listener(Self::on_open_find_replace))
+            .on_action(cx.listener(Self::on_close_find))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_prev))
             .on_action(cx.listener(Self::on_format_inline))
             .on_action(cx.listener(Self::on_apply_last_color))
             .on_action(cx.listener(Self::on_open_color_menu))
@@ -4815,6 +5426,10 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_copy_selected))
             .on_action(cx.listener(Self::on_cut_selected))
             .on_action(cx.listener(Self::on_paste_attachment))
+            .on_action(cx.listener(Self::on_paste_plain_text))
+            .capture_action(cx.listener(|this, _: &gpui_kit::base::input::Paste, window, cx| {
+                this.capture_html_paste(window, cx);
+            }))
             .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, window, cx| {
                 this.drop_external_files(paths, window, cx);
             }))
@@ -4870,18 +5485,27 @@ impl Render for Editor {
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
                 this.preview_modifiers(event.modifiers, cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.show_toolbar_now(cx)))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.stop_text_drag();
+                    this.show_toolbar_now(cx);
+                }),
+            )
             .child(
-                // 左内边距多留 gutter 的宽度：块行向左伸出去画 `⠿ +`，正文仍是 720 宽
+                // 左内边距多留 gutter 的宽度：块行向左伸出去画 `⠿ +`，正文仍是设置的列宽
                 v_flex()
+                    .id("editor-body-column")
+                    .debug_selector(|| "editor-body-column".into())
                     .w_full()
-                    .max_w(px(COLUMN_WIDTH + GUTTER + 24. + GUTTER + 24.))
+                    .max_w(px(self.appearance.column_width + GUTTER + 24. + GUTTER + 24.))
                     .mx_auto()
                     .pl(px(24. + GUTTER))
                     .pr_6()
                     .pt_10()
-                    .text_size(px(BODY_FONT_SIZE))
+                    .text_size(px(self.appearance.body_font_size))
                     .line_height(relative(BODY_LINE_HEIGHT))
+                    .when_some(self.appearance.body_font_family.clone(), |el, family| el.font_family(family))
                     .text_color(foreground)
                     .children(self.render_banner(cx))
                     .child(blocks)
@@ -4913,6 +5537,15 @@ impl Render for Editor {
                     |_, _, _| (),
                     move |_, _, window, _| {
                         let track = editor.clone();
+                        let release = editor.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase.capture()
+                                && event.button == MouseButton::Left
+                                && let Some(editor) = release.upgrade()
+                            {
+                                editor.update(cx, |this, _| this.stop_text_drag());
+                            }
+                        });
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase.capture()
                                 && let Some(editor) = track.upgrade()
@@ -4927,23 +5560,33 @@ impl Render for Editor {
                 .top_0()
                 .left_0()
             })
-            .when(self.selection.is_some() || self.selected_node.is_some(), |el| {
-                el.child(self.selected_input(cx))
-            })
+            .when(
+                self.selection.is_some() || self.selected_node.is_some() || self.text_selection.is_some(),
+                |el| el.child(self.selected_input(cx)),
+            )
             .children(self.render_sync_picker(cx))
+            .children(self.render_heading_jump(cx))
             .children(self.render_block_drop_line(cx))
             .children(self.render_math_editor(cx))
             // 颜色菜单画在编辑器根上：块选中态没有控件可挂，位置由 `color_menu_position` 给
             .children(self.color_menu.is_some().then(|| self.render_color_menu(cx)))
             .children(self.render_image_viewer(window, cx));
         let pinned = self.navigation_pinned();
-        h_flex()
+        v_flex()
             .relative()
             .size_full()
-            .child(body)
-            .when(pinned, |el| el.child(self.pinned_outline(cx)))
-            .when(!pinned, |el| el.children(self.render_navigation(window, cx)))
-            .children(self.render_navigation_preview(window, cx))
+            .children(self.render_find_bar(cx))
+            .children(self.render_properties(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .child(body)
+                    .when(pinned, |el| el.child(self.pinned_outline(cx)))
+                    .when(!pinned, |el| el.children(self.render_navigation(window, cx)))
+                    .children(self.render_navigation_preview(window, cx)),
+            )
     }
 }
 
@@ -4992,8 +5635,8 @@ fn strip_quote_marker(line: &str) -> &str {
         .unwrap_or(line)
 }
 
-fn heading_size(level: u8) -> Pixels {
-    px(BODY_FONT_SIZE
+fn heading_size(level: u8, base: f32) -> Pixels {
+    px(base
         * match level {
             1 => 1.75,
             2 => 1.4,
