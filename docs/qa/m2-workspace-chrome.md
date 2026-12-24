@@ -185,3 +185,9 @@ bash scripts/check-m1.sh
 - [同篇输入同步](file:///tmp/aero-ui/shots/view/same-note-edit-latest~154.png)
 - [共享撤销与浅色](file:///tmp/aero-ui/shots/view/same-note-undo-light~155.png)
 - [上下布局恢复](file:///tmp/aero-ui/shots/view/same-new~152.png)
+
+## 递归多栏代码核对（2026-12-24）
+
+当前源码已超出上节 12 月 23 日的两栏范围：`EditorLayout` 用递归布局树保存方向、比例、栏身份与标签分配；命令面板支持按横向 / 纵向继续拆分活动栏和关闭活动栏，最多 32 栏。关闭栏只移除视图，不关闭笔记；标签可以拖到目标栏。会话恢复重映射标签并移除已删除笔记的叶节点，同篇仍复用唯一 Editor / Document 与撤销历史。
+
+代码证据见 [布局树与拆分](../../crates/aero-app/src/workspace/tabs.rs#L34)、[活动栏拆分与关闭](../../crates/aero-app/src/workspace/tabs.rs#L415)和 [递归渲染](../../crates/aero-app/src/workspace.rs#L2293)。现有回归用例覆盖三栏递归拆分、仅关闭视图、嵌套方向恢复与缺失标签重映射，见 [布局回归](../../crates/aero-app/src/workspace/layout_tests.rs#L177)；本次文档核对未运行这些用例，不能据此新增「通过」结论。递归多栏的真实窗口、窄窗口、全部富内容、焦点 / IME 和长文性能矩阵仍待验收；上节双栏的历史证据不外推到这些场景。

@@ -1,6 +1,6 @@
 # aero-core
 
-Aero 的 headless 核心。当前 GUI 与 CLI 共用它，MCP 客户端接入仍在规划中。不依赖 GPUI、Tokio 或具体索引引擎。模块清单按 2026-09-26 源码更新。
+Aero 的 headless 核心，GUI、CLI 与本地 MCP 共用。不依赖 GPUI、Tokio 或具体索引引擎。下方模块清单保留 2026-09-26 的范围，当前实现与待验收事项以 [技术方案 18.0](../../docs/project_plan.md#180-当前交付状态) 为准。
 
 | 模块 | 内容 | 方案章节 |
 | --- | --- | --- |
