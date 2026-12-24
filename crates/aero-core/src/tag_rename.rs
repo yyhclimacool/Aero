@@ -58,10 +58,25 @@ pub fn rename(doc: &Document, old: &str, new: &str) -> Result<Rename, String> {
 
 /// 一条 `tags` / `tag` 记录里命中标签的编辑；读不懂（复杂结构、未闭合或带转义的引号）时返回 `None`。
 fn property_edits(doc: &Document, property: &Property, old: &str, new: &str) -> Option<Vec<Edit>> {
-    if property.value == Value::Other {
+    let source = doc.slice(property.range.clone()).to_string();
+    let head = source.lines().next()?;
+    let body = head[key_line(head)?.1..].trim();
+    if body.starts_with('[') && !body.ends_with(']') {
         return None;
     }
-    let source = doc.slice(property.range.clone()).to_string();
+    match &property.value {
+        Value::Mapping { .. } => return None,
+        Value::List { items, .. } if items.iter().any(|item| !matches!(item, Value::Scalar { .. })) => {
+            return None;
+        }
+        // Legacy flow tags permit an unquoted #tag that is not valid YAML.
+        Value::Other
+            if !(body.starts_with("[#") && body.ends_with(']') && !body.contains(['&', '*', '!', '{'])) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
     let mut scanner = Scanner { old, new, edits: Vec::new(), depth: 0 };
     let mut offset = property.range.start;
     for (index, line) in source.split('\n').enumerate() {

@@ -7664,19 +7664,193 @@ fn property_bar_edits_a_value_in_place_and_tag_chips_emit_tag_clicked(cx: &mut T
     assert_eq!(text(&editor, cx), source, "改属性是一个撤销组");
 }
 
-/// 属性条：新增一条属性、删掉一条属性；列表 / 映射形状只读，点不出输入框。
 #[gpui_kit::test]
-fn property_bar_adds_and_removes_properties_and_keeps_complex_shapes_read_only(cx: &mut TestAppContext) {
-    let source = "---\ntitle: 旧\naliases: [a, b]\nweird:\n  nested: 1\n---\n\n正文\n";
+fn property_bar_edits_list_items_without_changing_other_properties(cx: &mut TestAppContext) {
+    let source = "---\naliases: [a, 'b,c'] # keep\ntitle: 旧\n---\n\n正文\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let chip = cx.debug_bounds("property-chip:aliases").unwrap();
+    cx.simulate_click(chip.center(), Default::default());
+    settle(cx);
+    let input = cx.debug_bounds("property-value:1").expect("列表项应该可以逐项编辑");
+    cx.simulate_click(input.center(), Default::default());
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("new: value");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "---\naliases: [a, \"new: value\"] # keep\ntitle: 旧\n---\n\n正文\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn property_bar_edits_nested_mapping_values_and_preserves_comments(cx: &mut TestAppContext) {
+    let source = "---\nconfig:\n  owner: Aero # owner note\n  options:\n    theme: light # theme note\n    tags: [rust, cli]\ntitle: 旧\n---\n\n正文\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    let chip = cx.debug_bounds("property-chip:config").unwrap();
+    cx.simulate_click(chip.center(), Default::default());
+    settle(cx);
+    let input = cx.debug_bounds("property-value:1.0").expect("嵌套映射值应该可以编辑");
+    cx.simulate_click(input.center(), Default::default());
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("dark");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source.replace("theme: light", "theme: dark"));
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+fn click_property_control(selector: &'static str, cx: &mut VisualTestContext) {
+    let at = cx.debug_bounds(selector).expect(selector).center();
+    cx.simulate_click(at, Default::default());
+    settle(cx);
+}
+
+#[gpui_kit::test]
+fn property_bar_stages_list_and_mapping_item_additions_and_removals(cx: &mut TestAppContext) {
+    let source = "---\naliases: [first, second]\nconfig: {keep: old}\n---\n\n正文\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    click_property_control("property-chip:aliases", cx);
+    settle(cx);
+    click_property_control("property-item-remove:1", cx);
+    click_property_control("property-add-text:root", cx);
+    settle(cx);
+    cx.simulate_input("third");
+    assert_eq!(text(&editor, cx), source, "增删列表项只修改草稿");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source.replace("[first, second]", "[first, third]"));
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+    click_property_control("property-chip:config", cx);
+    settle(cx);
+    click_property_control("property-add-list:root", cx);
+    settle(cx);
+    cx.simulate_input("tags");
+    click_property_control("property-add-text:1", cx);
+    settle(cx);
+    cx.simulate_input("rust");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source.replace("{keep: old}", "{keep: old, tags: [rust]}"));
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn property_bar_edits_tag_lists_without_breaking_tag_clicks(cx: &mut TestAppContext) {
+    let source = "---\ntags: [rust]\n---\n\n正文\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    click_property_control("property-chip:tags", cx);
+    click_property_control("property-add-text:root", cx);
+    cx.simulate_input("cli");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source.replace("[rust]", "[rust, cli]"));
+    assert!(cx.debug_bounds("property-tag:rust").is_some());
+    assert!(cx.debug_bounds("property-tag:cli").is_some());
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn property_bar_floating_entry_does_not_intercept_the_find_input(cx: &mut TestAppContext) {
+    let source = "needle in body\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    editor.update_in(cx, |editor, window, cx| editor.on_open_find(&crate::actions::OpenFind, window, cx));
+    settle(cx);
+    let find = cx.debug_bounds("find-bar").unwrap();
+    let at = gpui_kit::point(find.left() + gpui_kit::px(37.), find.top() + gpui_kit::px(18.));
+    cx.simulate_click(at, Default::default());
+    cx.simulate_input("needle");
+    settle(cx);
+    assert!(cx.update(|_, cx| editor.read(cx).property_edit.is_none()), "查找输入不能触发新建属性");
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn property_bar_refuses_to_overwrite_a_changed_property(cx: &mut TestAppContext) {
+    let source = "---\nconfig: {owner: Aero}\n---\n正文\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    click_property_control("property-chip:config", cx);
+    click_property_control("property-value:0", cx);
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("draft");
+    editor.update(cx, |editor, cx| {
+        let start = editor.doc.to_string().find("Aero").unwrap();
+        editor.doc.edit(aero_core::Edit::replace(start..start + 4, "external")).unwrap();
+        editor.after_doc_change(cx);
+    });
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source.replace("Aero", "external"));
+    assert!(cx.update(|_, cx| editor.read(cx).property_edit.is_some()));
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source.replace("Aero", "external"));
+}
+
+#[gpui_kit::test]
+fn property_bar_first_collection_and_duplicate_keys_preserve_the_document(cx: &mut TestAppContext) {
+    let source = "正文\n";
+    let (_dir, _, _, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    settle(cx);
+    click_property_control("property-add", cx);
+    settle(cx);
+    cx.simulate_input("config");
+    click_property_control("property-type-map", cx);
+    settle(cx);
+    click_property_control("property-add-text:root", cx);
+    settle(cx);
+    cx.simulate_input("owner");
+    click_property_control("property-value:0", cx);
+    cx.simulate_input("Aero");
+    click_property_control("property-add-text:root", cx);
+    settle(cx);
+    cx.simulate_input("owner");
+    click_property_control("property-value:1", cx);
+    cx.simulate_input("duplicate");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source, "重复键不能创建或覆盖正文");
+    click_property_control("property-item-remove:1", cx);
+    click_property_control("property-value:0", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "---\nconfig: {owner: Aero}\n---\n\n正文\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+}
+
+#[gpui_kit::test]
+fn property_bar_adds_and_removes_properties_and_keeps_unsupported_shapes_read_only(cx: &mut TestAppContext) {
+    let source = "---\ntitle: 旧\nweird: &anchor value\n---\n\n正文\n";
     let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
-    for key in ["aliases", "weird"] {
-        let chip = cx.debug_bounds(Box::leak(format!("property-chip:{key}").into_boxed_str())).unwrap();
-        cx.simulate_click(chip.center(), gpui_kit::Modifiers::default());
-        settle(cx);
-        assert!(cx.debug_bounds("property-value-input").is_none(), "{key} 是列表 / 映射，只读");
-    }
+    let chip = cx.debug_bounds("property-chip:weird").unwrap();
+    cx.simulate_click(chip.center(), gpui_kit::Modifiers::default());
+    settle(cx);
+    assert!(cx.debug_bounds("property-value-input").is_none(), "锚点形状保持只读");
     let add = cx.debug_bounds("property-add").unwrap();
     cx.simulate_click(add.center(), gpui_kit::Modifiers::default());
     settle(cx);
@@ -7688,7 +7862,7 @@ fn property_bar_adds_and_removes_properties_and_keeps_complex_shapes_read_only(c
     settle(cx);
     assert_eq!(
         text(&editor, cx),
-        "---\ntitle: 旧\naliases: [a, b]\nweird:\n  nested: 1\nstatus: 草稿\n---\n\n正文\n",
+        "---\ntitle: 旧\nweird: &anchor value\nstatus: 草稿\n---\n\n正文\n",
         "新属性追加在 front matter 末尾"
     );
     let chip = cx.debug_bounds("property-chip:status").unwrap();
@@ -7700,14 +7874,32 @@ fn property_bar_adds_and_removes_properties_and_keeps_complex_shapes_read_only(c
     assert_eq!(text(&editor, cx), source, "删掉整条记录");
 }
 
-/// 没有 front matter 时不显示属性条。
 #[gpui_kit::test]
-fn property_bar_is_hidden_without_front_matter(cx: &mut TestAppContext) {
-    let (_dir, _workspace, _path, editor) = open(cx, "正文\n");
+fn property_bar_creates_the_first_property_only_on_submission(cx: &mut TestAppContext) {
+    let source = "正文\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
     settle(cx);
-    assert!(cx.debug_bounds("property-bar").is_none());
-    assert!(cx.update(|_, cx| editor.read(cx).property_edit.is_none()));
+    let add = cx.debug_bounds("property-add").expect("无 front matter 时仍提供新建入口");
+    cx.simulate_click(add.center(), Default::default());
+    settle(cx);
+    cx.simulate_input("status");
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source, "取消不能创建 YAML");
+    let add = cx.debug_bounds("property-add").unwrap();
+    cx.simulate_click(add.center(), Default::default());
+    settle(cx);
+    cx.simulate_input("status");
+    let input = cx.debug_bounds("property-value-input").unwrap();
+    cx.simulate_click(input.center(), Default::default());
+    cx.simulate_input("draft");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(text(&editor, cx), "---\nstatus: draft\n---\n\n正文\n");
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
 }
 
 /// 未链接提及定位：与反链同一套校验——来源版本没变、命中区间整个落在某个编辑单位里才定位。

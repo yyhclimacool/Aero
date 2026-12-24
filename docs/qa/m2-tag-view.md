@@ -107,3 +107,22 @@ cargo test -p aero-app -- property_bar
 cargo test -p aero-core -- tag_rename
 cargo test -p aero-app -- tag_rename tag_row_rename
 ```
+
+## 列表与映射属性编辑及首次新建（2026-12-24）
+
+本节为当前进展；上方 12 月 22 日的只读限制与测试名保留为历史。
+
+- 属性 chip 可编辑文本、块式 / 流式列表与映射，嵌套集合递归展开，逐项增删；`tags` / `tag` 的编辑入口与标签点击搜索并存。
+- 无 front matter 时显示不占正文高度的「+ 属性」浮置按钮，查找条打开期间暂时隐藏以避免拦截查询输入；新属性可选文本 / 列表 / 映射，提交第一项才创建 YAML。输入、类型切换与条目增删都只改草稿，`⏎` /「保存」提交，`Esc` /「取消」不写文档，一次提交一步撤销。
+- 通过 core 的递归值和源码区间局部写回，保留未改值的引号 / 数字拼写、无关注释、BOM / CRLF、其它属性与正文身份。文本输入中的 null / 布尔 / 数字字面量需要引用，避免隐式改变文本类型。集合结构增删可能规范化目标集合，不能安全保留内部注释时明确拒绝；重复键、锚点 / 别名、多行块与 `aero` 身份字段不自动改写。目标属性在另一视图或外部变化时拒绝过期草稿。
+- 回归覆盖核心解析 / 写回、嵌套与空集合、原文保护、首次创建 / 取消、增删条目、重复键、标签点击与过期草稿。初次完整回归发现无属性时的条带改变正文高度和视口锚点，改为浮置入口后原 24 项编辑器布局回归与 9 项属性交互回归通过，未放宽断言。随后补齐查找框不被浮置入口拦截的失败回归并修正，属性专项 10 项通过。最终四个正式 crate 默认并行完整回归 1,311 项通过、4 项忽略、无失败，全 targets / features 严格 Clippy、core / embedding 文档检查、构建与差异格式检查通过；不代替完整原生 IME、长文性能或其他平台验收。
+- 本机隔离窗口核对浅色嵌套映射、深色列表新增 / 嵌套字段删除、首次创建映射 / 取消、落盘与单步撤销；引用 / 无关注释与正文 `^id` 原样。没有操作个人 Workspace。完整系统 IME、长文、多窗口、复杂内部注释的全部结构调整仍待验收。
+
+临时窗口证据：[浅色嵌套映射](file:///tmp/aero-ui-properties/shots/view/mapping-editor-light~3.png)、[深色列表](file:///tmp/aero-ui-properties/shots/view/list-editor-dark~7.png)、[首次映射保存](file:///tmp/aero-ui-properties/shots/view/first-mapping-saved-dark~18.png)、[不占正文高度的新建入口](file:///tmp/aero-ui-properties/shots/view/first-floating-light~19.png)、[查找输入不被遮挡](file:///tmp/aero-ui-properties/shots/view/find-without-property-overlay-light~25.png)、[关闭查找后恢复入口](file:///tmp/aero-ui-properties/shots/view/property-entry-restored-light~26.png)。
+
+```sh
+cargo test --locked --offline -p aero-core -- front_matter::tests
+cargo test --locked --offline -p aero-core -- tag_rename::tests
+cargo test --locked --offline -p aero-app -- property_bar_
+cargo test --locked --offline -p aero-app -- editor::layout_tests
+```
