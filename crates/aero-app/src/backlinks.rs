@@ -5,7 +5,9 @@ use std::time::Duration;
 use aero_core::{FileStamp, Snapshot, WorkspacePath};
 use aero_index::Backlink;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::base::Selectable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -160,6 +162,9 @@ pub struct BacklinksView {
     graph_error: Option<String>,
     graph_task: Option<Task<()>>,
     graph_generation: u64,
+    graph_depth: usize,
+    graph_view: crate::local_graph::Viewport,
+    graph_bounds: Option<Bounds<Pixels>>,
     selected_block: Option<String>,
     only_block: bool,
     editor_subscription: Option<Subscription>,
@@ -196,6 +201,9 @@ impl BacklinksView {
             graph_error: None,
             graph_task: None,
             graph_generation: 0,
+            graph_depth: crate::local_graph::DEFAULT_DEPTH,
+            graph_view: crate::local_graph::Viewport::default(),
+            graph_bounds: None,
             selected_block: None,
             only_block: false,
             editor_subscription: None,
@@ -228,6 +236,8 @@ impl BacklinksView {
             return;
         }
         self.note = note;
+        self.graph_view.reset();
+        self.graph_bounds = None;
         if self.tab != ReferenceTab::Graph {
             self.tab = ReferenceTab::Incoming;
         }
@@ -334,6 +344,7 @@ impl BacklinksView {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.graph_view.cancel_drag();
         self.graph_generation += 1;
         self.graph_task = None;
         self.graph = None;
@@ -445,7 +456,7 @@ impl BacklinksView {
         let Some(note) = self.note.clone() else { return };
         self.graph_generation += 1;
         let generation = self.graph_generation;
-        let task = self.service.read(cx).local_graph(note, cx);
+        let task = self.service.read(cx).local_graph(note, self.graph_depth, cx);
         self.graph_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -454,7 +465,12 @@ impl BacklinksView {
                 }
                 this.graph_task = None;
                 match result {
-                    Ok(graph) => this.graph = Some(graph),
+                    Ok(graph) => {
+                        if let Some(note) = &this.note {
+                            this.graph_view.retain(note, &graph);
+                        }
+                        this.graph = Some(graph);
+                    }
                     Err(error) => this.graph_error = Some(error),
                 }
                 cx.notify();
@@ -463,99 +479,277 @@ impl BacklinksView {
         cx.notify();
     }
 
+    fn graph_point(&self, position: Point<Pixels>) -> Option<(Point<f32>, Point<f32>)> {
+        let bounds = self.graph_bounds?;
+        let size = point(f32::from(bounds.size.width), f32::from(bounds.size.height));
+        if size.x <= 0. || size.y <= 0. {
+            return None;
+        }
+        Some((
+            point(
+                f32::from(position.x - bounds.left()) / size.x,
+                f32::from(position.y - bounds.top()) / size.y,
+            ),
+            size,
+        ))
+    }
+
+    fn graph_drag_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.graph_view.is_dragging() {
+            return;
+        }
+        cx.stop_propagation();
+        if let Some((point, size)) = self.graph_point(event.position)
+            && self.graph_view.update_drag(point, size)
+        {
+            cx.notify();
+        }
+    }
+
+    fn graph_drag_end(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if !self.graph_view.is_dragging() {
+            return;
+        }
+        cx.stop_propagation();
+        if let Some((point, size)) = self.graph_point(event.position) {
+            self.graph_view.update_drag(point, size);
+        }
+        if let Some(path) = self.graph_view.finish_drag()
+            && self.note.as_ref() != Some(&path)
+        {
+            cx.emit(ReferenceOpened::Graph(path));
+        }
+        cx.notify();
+    }
+
+    fn graph_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !event.modifiers.platform {
+            cx.propagate();
+            return;
+        }
+        cx.stop_propagation();
+        let Some((anchor, _)) = self.graph_point(event.position) else { return };
+        let delta = f32::from(event.delta.pixel_delta(px(24.)).y);
+        if delta == 0. {
+            return;
+        }
+        self.graph_view.cancel_drag();
+        self.graph_view.zoom_at((delta.clamp(-120., 120.) * 0.002).exp(), anchor);
+        cx.notify();
+    }
+
+    fn change_graph_depth(&mut self, depth: usize, cx: &mut Context<Self>) {
+        if self.graph_depth == depth {
+            return;
+        }
+        self.graph_depth = depth;
+        self.graph_view.cancel_drag();
+        self.graph = None;
+        self.graph_error = None;
+        self.graph_task = None;
+        self.load_graph(cx);
+    }
+
     fn render_graph(&self, graph: &crate::local_graph::Graph, cx: &Context<Self>) -> AnyElement {
-        let positions: Vec<_> = (0..graph.neighbors.len())
-            .map(|ix| {
-                let angle = std::f32::consts::TAU * ix as f32 / graph.neighbors.len() as f32;
-                point(0.5 + 0.36 * angle.cos(), 0.5 + 0.36 * angle.sin())
+        use crate::local_graph::{NODE_HEIGHT, NODE_WIDTH};
+        let center = self.note.as_ref().expect("graph has an active note").clone();
+        let positions = crate::local_graph::positions(graph, &center);
+        let edges: Vec<_> = graph
+            .edges
+            .iter()
+            .map(|edge| {
+                let source =
+                    self.graph_view.screen(self.graph_view.position(&edge.source, positions[&edge.source]));
+                let target =
+                    self.graph_view.screen(self.graph_view.position(&edge.target, positions[&edge.target]));
+                (source, target)
             })
             .collect();
-        let edges = positions.clone();
         let border = cx.theme().border;
-        let background = cx.theme().background;
-        let center = self.note.as_ref().expect("graph has an active note").clone();
-        div()
-            .id("local-graph")
-            .debug_selector(|| "local-graph".into())
-            .relative()
-            .w_full()
-            .h(px(300.))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        let center = bounds.origin + point(bounds.size.width * 0.5, bounds.size.height * 0.5);
-                        let mut builder = PathBuilder::stroke(px(1.));
-                        for position in &edges {
-                            builder.move_to(center);
-                            builder.line_to(
-                                bounds.origin
-                                    + point(bounds.size.width * position.x, bounds.size.height * position.y),
-                            );
-                        }
-                        if let Ok(path) = builder.build() {
-                            window.paint_path(path, border);
-                        }
-                    },
-                )
+        let line_color = cx.theme().muted_foreground;
+        let measuring = cx.weak_entity();
+        let painting = cx.weak_entity();
+        let generation = self.graph_generation;
+        let graph_node = |path: WorkspacePath, title: String, label: String| {
+            let world = self.graph_view.position(&path, positions[&path]);
+            let position = self.graph_view.screen(world);
+            let current = path == center;
+            let selector =
+                if current { format!("graph-center:{path}") } else { format!("graph-node:{path}") };
+            v_flex()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
                 .absolute()
-                .size_full(),
+                .left(relative(position.x))
+                .top(relative(position.y))
+                .ml(px(-NODE_WIDTH / 2.))
+                .mt(px(-NODE_HEIGHT / 2.))
+                .w(px(NODE_WIDTH))
+                .h(px(NODE_HEIGHT))
+                .px_2()
+                .gap_1()
+                .justify_center()
+                .rounded_md()
+                .bg(if current { cx.theme().accent } else { cx.theme().background })
+                .border_1()
+                .border_color(border)
+                .text_sm()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(if current { cx.theme().foreground } else { cx.theme().info })
+                        .child(title),
+                )
+                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(label))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        if this.graph_generation != generation {
+                            return;
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if let Some((pointer, _)) = this.graph_point(event.position) {
+                            this.graph_view.start_drag(path.clone(), world, pointer);
+                        }
+                    }),
+                )
+        };
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .children((1..=3).map(|depth| {
+                        let selector = format!("graph-depth-{depth}");
+                        div().debug_selector(move || selector.clone()).child(
+                            Button::new(SharedString::from(format!("graph-depth-{depth}")))
+                                .ghost()
+                                .xsmall()
+                                .label(format!("{depth} 跳"))
+                                .selected(self.graph_depth == depth)
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.change_graph_depth(depth, cx)),
+                                ),
+                        )
+                    }))
+                    .child(div().debug_selector(|| "graph-zoom-out".into()).child(
+                        Button::new("graph-zoom-out").ghost().xsmall().label("缩小").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.graph_view.zoom_at(1. / 1.2, point(0.5, 0.5));
+                                cx.notify();
+                            },
+                        )),
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{:.0}%", self.graph_view.zoom() * 100.)),
+                    )
+                    .child(div().debug_selector(|| "graph-zoom-in".into()).child(
+                        Button::new("graph-zoom-in").ghost().xsmall().label("放大").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.graph_view.zoom_at(1.2, point(0.5, 0.5));
+                                cx.notify();
+                            },
+                        )),
+                    ))
+                    .child(div().debug_selector(|| "graph-reset".into()).child(
+                        Button::new("graph-reset").ghost().xsmall().label("重置").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.graph_view.reset();
+                                cx.notify();
+                            },
+                        )),
+                    )),
             )
             .child(
                 div()
-                    .debug_selector(move || format!("graph-center:{center}"))
-                    .absolute()
-                    .left(relative(0.5))
-                    .top(relative(0.5))
-                    .ml(px(-46.))
-                    .mt(px(-22.))
-                    .w(px(92.))
-                    .h(px(44.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .bg(cx.theme().accent)
-                    .border_1()
-                    .border_color(border)
-                    .text_sm()
-                    .child(div().truncate().child(graph.title.clone())),
+                    .id("local-graph")
+                    .debug_selector(|| "local-graph".into())
+                    .relative()
+                    .w_full()
+                    .h(px(360.))
+                    .overflow_hidden()
+                    .on_scroll(cx.listener(Self::graph_scroll))
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                let _ = measuring.update(cx, |this, _| this.graph_bounds = Some(bounds));
+                            },
+                            move |bounds, _, window, _| {
+                                let moving = painting.clone();
+                                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                    if phase.capture() {
+                                        let _ = moving.update(cx, |this, cx| this.graph_drag_move(event, cx));
+                                    }
+                                });
+                                let ending = painting.clone();
+                                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                    if phase.capture() && event.button == MouseButton::Left {
+                                        let _ = ending.update(cx, |this, cx| this.graph_drag_end(event, cx));
+                                    }
+                                });
+                                let mut builder = PathBuilder::stroke(px(1.));
+                                for (source, target) in &edges {
+                                    let source =
+                                        point(bounds.size.width * source.x, bounds.size.height * source.y);
+                                    let target =
+                                        point(bounds.size.width * target.x, bounds.size.height * target.y);
+                                    let delta = target - source;
+                                    let dx = f32::from(delta.x);
+                                    let dy = f32::from(delta.y);
+                                    let length = (dx * dx + dy * dy).sqrt();
+                                    if length < 1. {
+                                        continue;
+                                    }
+                                    let cut = ((NODE_WIDTH / 2.) / dx.abs().max(0.001))
+                                        .min((NODE_HEIGHT / 2.) / dy.abs().max(0.001))
+                                        .min(0.45);
+                                    let start = bounds.origin + source + delta * cut;
+                                    let end = bounds.origin + target - delta * cut;
+                                    builder.move_to(start);
+                                    builder.line_to(end);
+                                    let unit = point(px(dx / length), px(dy / length));
+                                    let normal = point(-unit.y, unit.x);
+                                    builder.move_to(end - unit * 6. + normal * 3.);
+                                    builder.line_to(end);
+                                    builder.line_to(end - unit * 6. - normal * 3.);
+                                }
+                                if let Ok(path) = builder.build() {
+                                    window.paint_path(path, line_color);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(graph_node(center.clone(), graph.title.clone(), "当前笔记".into()))
+                    .children(graph.neighbors.iter().map(|node| {
+                        let direction = match (node.incoming, node.outgoing) {
+                            (true, true) => " · 双向",
+                            (true, false) => " · 入链",
+                            (false, true) => " · 出链",
+                            _ => "",
+                        };
+                        graph_node(
+                            node.path.clone(),
+                            node.title.clone(),
+                            format!("{} 跳{direction}", node.distance),
+                        )
+                    })),
             )
-            .children(graph.neighbors.iter().zip(positions).enumerate().map(|(ix, (neighbor, position))| {
-                let path = neighbor.path.clone();
-                let selector = format!("graph-node:{path}");
-                let direction = match (neighbor.incoming, neighbor.outgoing) {
-                    (true, true) => "入链 · 出链",
-                    (true, false) => "入链",
-                    _ => "出链",
-                };
-                v_flex()
-                    .id(("graph-node", ix))
-                    .debug_selector(move || selector.clone())
-                    .absolute()
-                    .left(relative(position.x))
-                    .top(relative(position.y))
-                    .ml(px(-46.))
-                    .mt(px(-22.))
-                    .w(px(92.))
-                    .h(px(44.))
-                    .px_2()
-                    .gap_1()
-                    .justify_center()
-                    .rounded_md()
-                    .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .text_sm()
-                    .cursor_pointer()
-                    .child(div().truncate().text_color(cx.theme().info).child(neighbor.title.clone()))
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(direction))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.emit(ReferenceOpened::Graph(path.clone()));
-                    }))
-            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("拖动节点调整位置，点击打开笔记；⌘ + 滚轮缩放，箭头指向链接目标。"),
+            )
             .into_any_element()
     }
 
@@ -813,11 +1007,20 @@ impl Render for BacklinksView {
                 format!("无法读取局部图谱：{error}")
             } else if let Some(graph) = &self.graph {
                 if graph.neighbors.is_empty() {
-                    "本文还没有一跳关联笔记。".into()
+                    format!("{} 跳范围内还没有关联笔记。", self.graph_depth)
                 } else if graph.truncated {
-                    "仅显示前 8 篇一跳关联笔记，点击节点打开。".into()
+                    format!(
+                        "图谱已截断：最多 {} 个节点（含本文）和 {} 条连线。",
+                        crate::local_graph::NODE_LIMIT,
+                        crate::local_graph::EDGE_LIMIT
+                    )
                 } else {
-                    format!("{} 篇一跳关联笔记，点击节点打开。", graph.neighbors.len())
+                    format!(
+                        "{} 篇关联笔记 · {} 条连线 · {} 跳范围",
+                        graph.neighbors.len(),
+                        graph.edges.len(),
+                        self.graph_depth
+                    )
                 }
             } else {
                 "正在读取局部图谱…".into()

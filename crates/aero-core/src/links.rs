@@ -405,6 +405,30 @@ pub fn scan(src: &str) -> Vec<LinkSpan> {
     raw_spans(src).into_iter().filter(|span| span.pointer.is_none()).collect()
 }
 
+/// 普通 Markdown 笔记链接候选的相对路径，排除图片节点、代码、外部 URL 与越界目标。
+pub fn markdown_note_paths(src: &str, note_dir: &str) -> Vec<String> {
+    let arena = Arena::new();
+    let root = parse_document(&arena, src, &crate::parse::comrak_options());
+    root.descendants()
+        .filter_map(|node| {
+            if node.ancestors().any(|parent| matches!(parent.data().value, NodeValue::Image(_))) {
+                return None;
+            }
+            let data = node.data();
+            let NodeValue::Link(link) = &data.value else { return None };
+            let target = link.url.split(['?', '#']).next()?;
+            if url::Url::parse(target).is_ok() {
+                return None;
+            }
+            let decoded = decode_component(target)?;
+            if decoded.starts_with('/') || decoded.chars().any(char::is_control) {
+                return None;
+            }
+            resolve_relative(note_dir, &decoded)
+        })
+        .collect()
+}
+
 /// `[[显示名]](相对路径)`。`scan` 不返回这些，避免把显示名当成笔记去解析。
 pub fn pointers(src: &str) -> Vec<LinkSpan> {
     raw_spans(src).into_iter().filter(|span| span.pointer.is_some()).collect()
@@ -943,6 +967,23 @@ fn escape_link_text(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_note_paths_resolve_effective_links_without_images_or_escapes() {
+        let source = "[a](a.md#heading) [中文](%E4%B8%AD%E6%96%87.md) [reference][doc]\n\n[doc]: ../b.md?view=1#h\n[unused]: ignored.md\n\n![image](image.md) ![alt [hidden](hidden.md)](x.png)\n\n`[code](code.md)`\n\n```\n[code](code.md)\n```\n\n[escape](../../outside.md) [encoded](%2E%2E/%2E%2E/outside.md) [absolute](/outside.md) [web](https://example.com)\n";
+        assert_eq!(markdown_note_paths(source, "folder"), ["folder/a.md", "folder/中文.md", "b.md"]);
+    }
+
+    #[test]
+    fn markdown_note_paths_keep_encoded_and_explicit_relative_colons() {
+        assert_eq!(
+            markdown_note_paths(
+                "[relative](./note:name.md) [encoded](note%3Aname.md) [web](https://example.com/note.md) [mail](mailto:notes@example.com)",
+                "folder"
+            ),
+            ["folder/note:name.md", "folder/note:name.md"]
+        );
+    }
 
     fn note(s: &str) -> WorkspacePath {
         WorkspacePath::new(s).unwrap()

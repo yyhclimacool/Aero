@@ -127,3 +127,23 @@ cargo test -p aero-app -- local_graph
 - [点击后重新居中](file:///tmp/aero-ui/shots/view/graph-recentered~17.png)
 - [深色图谱](file:///tmp/aero-ui/shots/view/graph-dark~18.png)
 - [外部删链后的孤立节点](file:///tmp/aero-ui/shots/view/graph-empty~19.png)
+
+## 局部图谱扩展（2026-12-24）
+
+本节为当前实现，上方 12 月 22 日的一跳 / 8 邻居限制保留为历史。
+
+- 取数覆盖 Wikilink、笔记指针与普通 Markdown 行内 / 引用式链接。普通链接用同一 comrak 选项提取真实 Link 节点，不使用改名时的逐链接重解析；图片及其 alt、代码、外部 URL、无效编码和越界不计。按来源目录解析普通路径，只匹配库中真实笔记，不猜同名根目录文件，也不把 `report.pdf` 补成 `report.pdf.md`。按原始 URI 判断外部 scheme，不误排除 `./note:name.md` 或 `%3A` 编码的合法文件名；指针显示名不作为目标，外部指针不猜成库内文件。
+- 跳数为 1–3，默认 2；沿入链与出链广度优先展开，路径去重、循环不反复展开，保留节点之间的有向边。最多 64 个节点（含中心）与 256 条边，显示截断提示；边排序优先保留中心入链 / 出链。初始布局按跳数分层并错开角度，避免简单三跳链的节点互相遮挡。
+- 节点可拖动，4 px 阈值区分拖动与点击，连线随位置更新，拖动不打开笔记；点击仍沿原保存保护打开目标并重新居中。按钮和 `⌘ + 滚轮` 缩放到 50%–300%，命令滚轮保持指针锚点，普通滚轮传给文档。「重置」恢复节点位置与 100% 缩放，跳数不变；中心变化清空位置和缩放，外部刷新保留仍存在的节点。状态只在当前引用视图内，不写 Markdown 或 Workspace 配置。
+- 专项 14 项通过，包含真实事件驱动的拖动、跳数 / 缩放按钮、命令 / 普通滚轮、点击与重中心；核心另有普通链接路径 / 引用定义 / 保护上下文回归。滚轮测试初次因图谱在窗口可见区之外而未触发，先滚入视口后通过，未替换为直接调用处理函数。附件误判、密集边截断、简单三跳节点遮挡、相对冒号文件名和外部指针均有先失败后通过的回归。
+- 最终四个正式 crate 默认并行完整回归 **1,324 项通过、4 项忽略、无失败**；全 targets / features 严格 Clippy、core / embedding 文档检查、构建和差异格式检查通过。该结果不关闭原生 IME、全面 GUI 性能、正式发布或其他平台门槛。
+- 真实 Aero 窗口使用隔离样本，核对浅色 1 / 2 / 3 跳、双向箭头、拖动和连线、按钮 / 命令滚轮缩放、深色、重置与点击重中心；五篇样本在交互后逐字节未变。外部移除第二跳笔记的普通链接后，第三跳节点自动消失、节点 / 边计数刷新。没有操作个人 Workspace，验收应用已停止。
+
+临时证据：[浅色两跳](file:///tmp/aero-ui-graph/shots/view/graph-two-hops-light~3.png)、[三跳](file:///tmp/aero-ui-graph/shots/view/graph-three-hops-light~6.png)、[拖动](file:///tmp/aero-ui-graph/shots/view/graph-drag-light~7.png)、[深色缩放](file:///tmp/aero-ui-graph/shots/view/graph-zoom-dark~9.png)、[重置](file:///tmp/aero-ui-graph/shots/view/graph-reset-dark~10.png)、[点击重中心](file:///tmp/aero-ui-graph/shots/view/graph-recentered-dark~11.png)、[外部删链刷新](file:///tmp/aero-ui-graph/shots/view/graph-external-refresh-dark~12.png)。
+
+```sh
+cargo test --locked --offline -p aero-core -- markdown_note_paths
+cargo test --locked --offline -p aero-app -- local_graph
+```
+
+已知边界：取数仍按需扫描磁盘笔记，未保存正文不进入图谱，不改变现有反链索引与计数口径；大库扫描 / 内存 / 拖动帧率与复杂多窗口矩阵未验收。高密度节点仍可能重叠，可手动拖动和缩放，不提供力导向、专用键盘走位或全局图谱；此次不把局部能力扩展为全局交付。

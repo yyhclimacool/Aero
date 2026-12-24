@@ -476,10 +476,11 @@ impl SearchService {
     pub fn local_graph(
         &self,
         note: WorkspacePath,
+        depth: usize,
         cx: &App,
     ) -> Task<Result<crate::local_graph::Graph, String>> {
         let workspace = self.workspace.clone();
-        cx.background_spawn(async move { crate::local_graph::scan(&workspace, &note) })
+        cx.background_spawn(async move { crate::local_graph::scan(&workspace, &note, depth) })
     }
 
     /// 编辑器保存后：用刚落盘的文本增量索引。

@@ -4251,6 +4251,162 @@ mod tests {
         cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking());
     }
 
+    fn show_test_local_graph(workspace: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window
+                .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx));
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.on_show_backlinks(&crate::actions::ShowBacklinks, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let tab = cx.debug_bounds("references-tab-graph").unwrap().center();
+        cx.simulate_click(tab, Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.on_show_backlinks(&crate::actions::ShowBacklinks, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui_kit::test]
+    fn local_graph_node_drag_changes_position_without_opening_a_note(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, point};
+        let (dir, _data, workspace) = open(cx, Some("[[b]]\n"));
+        std::fs::write(dir.path().join("b.md"), "[[a]]\n").unwrap();
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        show_test_local_graph(&workspace, cx);
+        let before = cx.debug_bounds("graph-node:b.md").unwrap();
+        let from = before.center();
+        let to = from + point(px(-50.), px(30.));
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Default::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let after = cx.debug_bounds("graph-node:b.md").unwrap();
+        assert!((after.left() - before.left() + px(50.)).abs() <= px(2.), "节点应该跟随拖动");
+        assert!((after.top() - before.top() - px(30.)).abs() <= px(2.));
+        cx.update(|_, cx| {
+            let open = workspace.read(cx).open.as_ref().unwrap();
+            assert_eq!(open.editor().unwrap().read(cx).path().as_str(), "a.md", "拖动不是点击跳转");
+            open.search.read(cx).close_blocking();
+        });
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), "[[b]]\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("b.md")).unwrap(), "[[a]]\n");
+    }
+
+    #[gpui_kit::test]
+    fn local_graph_depth_and_zoom_controls_update_the_visible_graph(cx: &mut TestAppContext) {
+        let (dir, _data, workspace) = open(cx, Some("[[b]]\n"));
+        std::fs::write(dir.path().join("b.md"), "[[c]]\n").unwrap();
+        std::fs::write(dir.path().join("c.md"), "[[d]]\n").unwrap();
+        std::fs::write(dir.path().join("d.md"), "正文\n").unwrap();
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        show_test_local_graph(&workspace, cx);
+        assert!(cx.debug_bounds("graph-node:c.md").is_some(), "默认两跳");
+        let depth = cx.debug_bounds("graph-depth-1").expect("可选择一跳").center();
+        cx.simulate_click(depth, Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("graph-node:c.md").is_none());
+        let before = cx.debug_bounds("graph-node:b.md").unwrap();
+        let center = cx.debug_bounds("graph-center:a.md").unwrap().center();
+        let zoom = cx.debug_bounds("graph-zoom-in").expect("放大入口").center();
+        cx.simulate_click(zoom, Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let after = cx.debug_bounds("graph-node:b.md").unwrap();
+        assert!(
+            (after.center().x - center.x).abs() > (before.center().x - center.x).abs(),
+            "放大应改变节点间距"
+        );
+        let reset = cx.debug_bounds("graph-reset").unwrap().center();
+        cx.simulate_click(reset, Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let restored = cx.debug_bounds("graph-node:b.md").unwrap();
+        assert!((restored.left() - before.left()).abs() <= px(1.));
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking());
+    }
+
+    #[gpui_kit::test]
+    fn local_graph_command_wheel_zooms_and_plain_wheel_scrolls_the_document(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, point};
+        let source =
+            format!("{}[[b]]\n", (0..20).map(|index| format!("Paragraph {index}.\n\n")).collect::<String>());
+        let (dir, _data, workspace) = open(cx, Some(&source));
+        std::fs::write(dir.path().join("b.md"), "正文\n").unwrap();
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        show_test_local_graph(&workspace, cx);
+        let before = cx.debug_bounds("graph-node:b.md").unwrap();
+        let frame = cx.debug_bounds("local-graph").unwrap();
+        let viewport = cx.update(|window, _| window.viewport_size());
+        assert!(
+            frame.center().y >= px(0.) && frame.center().y < viewport.height,
+            "滚轮必须落在可见图谱内：{frame:?}, viewport {viewport:?}"
+        );
+        cx.simulate_event(ScrollEvent {
+            position: frame.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(50.))),
+            modifiers: Modifiers { platform: true, ..Default::default() },
+            touch_phase: TouchPhase::Started,
+            source: gpui_kit::ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let zoomed = cx.debug_bounds("graph-node:b.md").unwrap();
+        assert!(zoomed.left() > before.left(), "⌘ + 滚轮应缩放节点间距");
+        let frame = cx.debug_bounds("local-graph").unwrap();
+        cx.simulate_event(ScrollEvent {
+            position: frame.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(40.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Started,
+            source: gpui_kit::ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            (cx.debug_bounds("graph-node:b.md").unwrap().left() - zoomed.left()).abs() <= px(1.),
+            "普通滚轮不缩放"
+        );
+        assert!(cx.debug_bounds("local-graph").unwrap().top() > frame.top(), "普通滚轮应交给文档滚动");
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking());
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), source);
+    }
+
+    #[gpui_kit::test]
+    fn local_graph_opening_a_node_resets_the_previous_viewport(cx: &mut TestAppContext) {
+        let (dir, _data, workspace) = open(cx, Some("[b](b.md)\n"));
+        std::fs::write(dir.path().join("b.md"), "[a](a.md)\n").unwrap();
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        show_test_local_graph(&workspace, cx);
+        let initial = cx.debug_bounds("graph-node:b.md").unwrap();
+        let zoom = cx.debug_bounds("graph-zoom-in").unwrap().center();
+        cx.simulate_click(zoom, Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let target = cx.debug_bounds("graph-node:b.md").unwrap().center();
+        cx.simulate_click(target, Default::default());
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| {
+                workspace.read(cx).open.as_ref().unwrap().editor().unwrap().read(cx).path().as_str() == "b.md"
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("graph-center:b.md").is_some());
+        assert!(
+            (cx.debug_bounds("graph-node:a.md").unwrap().left() - initial.left()).abs() <= px(1.),
+            "新中心重置缩放与布局"
+        );
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking());
+    }
+
     /// 编辑器里点正文标签：侧栏切到搜索，查询就是那个标签。
     #[gpui_kit::test]
     fn body_tag_click_in_the_editor_searches_that_tag(cx: &mut TestAppContext) {
