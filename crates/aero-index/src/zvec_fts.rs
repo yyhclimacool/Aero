@@ -131,53 +131,82 @@ impl ZvecFts {
     /// `exclude_tags` 引擎不支持 `NOT LIKE`，多取一些再在这里筛掉——排除的是很常见的标签时结果可能不满。
     fn query(&self, q: &FtsQuery, output: &[&str]) -> Result<Vec<Doc>, IndexError> {
         let text = q.text.trim();
-        if text.is_empty() && q.tags.is_empty() {
+        if q.is_empty() {
             return Ok(Vec::new());
         }
         let limit = q.limit.clamp(1, 1000);
-        let topk = if q.exclude_tags.is_empty() { limit } else { (limit * 4 + 64).min(1000) } as i32;
-        let mut sq = if text.is_empty() {
-            scalar_query(topk)?
-        } else {
-            let mut fts = Fts::new().map_err(engine)?;
-            // 带 `+term -term "phrase"` 的走布尔表达式，其他按自然语言匹配；相邻词默认 AND
-            if is_boolean(text) {
-                fts.set_query_string(text).map_err(engine)?;
+        let filter_paths = !q.paths.is_empty() || !q.exclude_paths.is_empty();
+        let mut topk =
+            if q.exclude_tags.is_empty() && !filter_paths { limit } else { (limit * 4 + 64).min(1000) };
+        loop {
+            let mut sq = if text.is_empty() {
+                scalar_query(topk as i32)?
             } else {
-                fts.set_match_string(text).map_err(engine)?;
+                let mut fts = Fts::new().map_err(engine)?;
+                // 带 `+term -term "phrase"` 的走布尔表达式，其他按自然语言匹配；相邻词默认 AND
+                if is_boolean(text) {
+                    fts.set_query_string(text).map_err(engine)?;
+                } else {
+                    fts.set_match_string(text).map_err(engine)?;
+                }
+                let mut sq = SearchQuery::fts("search_text", &fts, topk as i32).map_err(engine)?;
+                sq.set_fts_params(FtsQueryParams::new(Some("AND")).map_err(engine)?).map_err(engine)?;
+                sq
+            };
+            let mut output: Vec<&str> = output.to_vec();
+            if !q.exclude_tags.is_empty() && !output.contains(&"tags_filter") {
+                output.push("tags_filter");
             }
-            let mut sq = SearchQuery::fts("search_text", &fts, topk).map_err(engine)?;
-            sq.set_fts_params(FtsQueryParams::new(Some("AND")).map_err(engine)?).map_err(engine)?;
-            sq
-        };
-        let mut output: Vec<&str> = output.to_vec();
-        if !q.exclude_tags.is_empty() && !output.contains(&"tags_filter") {
-            output.push("tags_filter");
+            if filter_paths && !output.contains(&"path") {
+                output.push("path");
+            }
+            sq.set_output_fields(&output).map_err(engine)?;
+            let mut filters: Vec<_> =
+                q.tags.iter().map(|tag| format!("tags_filter LIKE '%{}%'", encode_tag(tag))).collect();
+            if text.is_empty() {
+                // 纯标签查询：标签是笔记级的，每篇只取第一块，否则长笔记会吃满 topk（FtsQuery 文档）
+                filters.push("block_ord = 0".to_owned());
+            }
+            if let Some(n) = &q.note_id {
+                filters.push(format!("note_id = {}", sql_literal(n)?));
+            }
+            filters.extend(path_filters(q)?);
+            if !filters.is_empty() {
+                sq.set_filter(&filters.join(" AND ")).map_err(engine)?;
+            }
+            let mut docs = self.col()?.query(&sq).map_err(engine)?;
+            let exhausted = docs.len() < topk || topk == 1000;
+            if !q.exclude_tags.is_empty() {
+                let excluded: Vec<String> = q.exclude_tags.iter().map(|tag| encode_tag(tag)).collect();
+                docs.retain(|d| {
+                    let filter = d.get_string("tags_filter").ok().flatten().unwrap_or_default();
+                    !excluded.iter().any(|e| filter.contains(e.as_str()))
+                });
+            }
+            if filter_paths {
+                docs.retain(|doc| {
+                    doc.get_string("path").ok().flatten().is_some_and(|path| q.matches_path(&path))
+                });
+            }
+            if docs.len() >= limit || exhausted {
+                docs.truncate(limit);
+                return Ok(docs);
+            }
+            topk = (topk * 2).min(1000);
         }
-        sq.set_output_fields(&output).map_err(engine)?;
-        let mut filters: Vec<_> =
-            q.tags.iter().map(|tag| format!("tags_filter LIKE '%{}%'", encode_tag(tag))).collect();
-        if text.is_empty() {
-            // 纯标签查询：标签是笔记级的，每篇只取第一块，否则长笔记会吃满 topk（FtsQuery 文档）
-            filters.push("block_ord = 0".to_owned());
-        }
-        if let Some(n) = &q.note_id {
-            filters.push(format!("note_id = {}", sql_literal(n)?));
-        }
-        if !filters.is_empty() {
-            sq.set_filter(&filters.join(" AND ")).map_err(engine)?;
-        }
-        let mut docs = self.col()?.query(&sq).map_err(engine)?;
-        if !q.exclude_tags.is_empty() {
-            let excluded: Vec<String> = q.exclude_tags.iter().map(|tag| encode_tag(tag)).collect();
-            docs.retain(|d| {
-                let filter = d.get_string("tags_filter").ok().flatten().unwrap_or_default();
-                !excluded.iter().any(|e| filter.contains(e.as_str()))
-            });
-            docs.truncate(limit);
-        }
-        Ok(docs)
     }
+}
+
+pub(crate) fn path_filters(query: &FtsQuery) -> Result<Vec<String>, IndexError> {
+    query
+        .paths
+        .iter()
+        .map(|path| {
+            // LIKE treats these characters as wildcards; validate literal paths after candidate retrieval.
+            let candidate = path.replace(['%', '_'], "%");
+            Ok(format!("path LIKE {}", sql_literal(&format!("%{candidate}%"))?))
+        })
+        .collect()
 }
 
 fn scalar_query(topk: i32) -> Result<SearchQuery, IndexError> {
@@ -462,6 +491,37 @@ mod tests {
             body: body.into(),
             tags: vec![],
         }
+    }
+
+    #[test]
+    fn path_filter_is_literal_and_applied_before_top_k() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = ZvecFts::open(&dir.path().join("fts")).unwrap();
+        let mut blocks = (0..80)
+            .map(|i| {
+                let mut b = block(&format!("noise-{i}"), 0, "anchor anchor anchor");
+                b.path = format!("archive/{i}.md");
+                b
+            })
+            .collect::<Vec<_>>();
+        let mut b = block("good", 0, "anchor");
+        b.path = "notes/项目 计划/100%_done.md".into();
+        blocks.push(b);
+        index.upsert(&blocks).unwrap();
+        let mut query = FtsQuery::parse("anchor path:notes/ -path:archive/");
+        query.limit = 1;
+        assert_eq!(hit_pks(&index, &query), ["good#0"]);
+        let mut excluded = FtsQuery::parse("anchor -path:archive/");
+        excluded.limit = 1;
+        assert_eq!(hit_pks(&index, &excluded), ["good#0"]);
+        assert_eq!(hit_pks(&index, &FtsQuery::parse(r#"path:"项目 计划/""#)), ["good#0"]);
+        assert_eq!(hit_pks(&index, &FtsQuery::parse("path:100%_")), ["good#0"]);
+        assert!(hit_pks(&index, &FtsQuery::parse("anchor -path:notes/ -path:archive/")).is_empty());
+        let mut bad = block("bad", 0, "anchor");
+        bad.path = "notes/100xxx_done.md".into();
+        index.upsert(&[bad]).unwrap();
+        assert_eq!(hit_pks(&index, &FtsQuery::parse("path:100%_")), ["good#0"]);
+        assert!(hit_pks(&index, &FtsQuery::parse(r#"anchor path:"x' OR 1=1 --""#)).is_empty());
     }
 
     fn tagged_block(note: &str, body: &str, tags: &[&str]) -> IndexBlock {

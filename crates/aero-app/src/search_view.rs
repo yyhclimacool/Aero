@@ -10,6 +10,7 @@ use std::time::Duration;
 use aero_core::{FtsQuery, WorkspacePath};
 use aero_index::SearchHit;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Disableable as _;
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -38,6 +39,45 @@ pub enum SearchViewEvent {
 }
 
 impl EventEmitter<SearchViewEvent> for SearchView {}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SearchHistory {
+    queries: Vec<String>,
+}
+
+impl SearchHistory {
+    fn record(&mut self, query: &str) -> bool {
+        let query = query.trim();
+        if query.is_empty() || query.len() > 512 {
+            return false;
+        }
+        self.queries.retain(|previous| previous != query);
+        self.queries.insert(0, query.into());
+        self.queries.truncate(30);
+        true
+    }
+
+    fn load(path: &std::path::Path) -> Self {
+        let saved = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<Self>(&text).ok())
+            .unwrap_or_default();
+        let mut history = Self::default();
+        for query in saved.queries.iter().take(30).rev() {
+            history.record(query);
+        }
+        history
+    }
+
+    fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        let parent = path.parent().expect("history path has a parent");
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        let temporary = parent.join(format!(".history-{}.tmp", aero_core::identity::new_block_id()));
+        let text = toml::to_string(self).map_err(|error| error.to_string())?;
+        std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
+        std::fs::rename(&temporary, path).map_err(|error| error.to_string())
+    }
+}
 
 struct Group {
     path: WorkspacePath,
@@ -107,6 +147,12 @@ pub struct SearchView {
     input: Entity<InputState>,
     /// 最近一次真正发出的查询
     query: String,
+    history: SearchHistory,
+    history_path: Option<std::path::PathBuf>,
+    history_open: bool,
+    history_selected: Option<usize>,
+    history_error: Option<String>,
+    pending_submit: bool,
     hits: Vec<SearchHit>,
     groups: Vec<Group>,
     selected: Option<usize>,
@@ -122,7 +168,7 @@ pub struct SearchView {
 
 impl SearchView {
     pub fn new(service: Entity<SearchService>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索全文…  #标签 -#排除"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("关键词、#标签、path:目录/"));
         let input_sub = cx.subscribe_in(&input, window, Self::on_input_event);
         // 索引刚建好时把当前查询再跑一遍——用户可能在索引完成前就开始输入了
         let service_sub = cx.observe(&service, |this, service, cx| {
@@ -145,6 +191,12 @@ impl SearchView {
             _semantic_subscription: None,
             input,
             query: String::new(),
+            history: SearchHistory::default(),
+            history_path: None,
+            history_open: false,
+            history_selected: None,
+            history_error: None,
+            pending_submit: false,
             hits: Vec::new(),
             groups: Vec::new(),
             selected: None,
@@ -156,6 +208,38 @@ impl SearchView {
             scroll: ScrollHandle::new(),
             _subscriptions: vec![input_sub, service_sub],
         }
+    }
+
+    pub fn connect_history(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.history = SearchHistory::load(&path);
+        self.history_path = Some(path);
+        cx.notify();
+    }
+
+    fn save_history(&mut self) {
+        self.history_error = self.history_path.as_ref().and_then(|path| self.history.save(path).err());
+    }
+
+    fn remember_query(&mut self) {
+        if self.error.is_none() && self.history.record(&self.query) {
+            self.save_history();
+        }
+    }
+
+    fn recall_history(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(query) = self.history.queries.get(index).cloned() else { return };
+        self.history_open = false;
+        self.history_selected = None;
+        self.pending_submit = true;
+        self.input.update(cx, |state, cx| {
+            state.set_value(query, window, cx);
+            state.focus(window, cx);
+        });
+        self.run_search(cx);
+    }
+
+    fn history_visible(&self, cx: &App) -> bool {
+        self.history_open || (self.query.is_empty() && self.input.read(cx).value().trim().is_empty())
     }
 
     /// 单独接线，保留全文视图原有构造函数（包括无模型测试）。
@@ -238,12 +322,32 @@ impl SearchView {
         &mut self,
         _: &Entity<InputState>,
         event: &InputEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::Change => self.schedule(cx),
-            InputEvent::PressEnter { .. } => self.open_selected(cx),
+            InputEvent::Change => {
+                self.pending_submit = false;
+                self.history_open = false;
+                self.history_selected = None;
+                self.schedule(cx);
+            }
+            InputEvent::PressEnter { .. } => {
+                if self.history_visible(cx)
+                    && let Some(index) = self.history_selected
+                {
+                    self.recall_history(index, window, cx);
+                } else if !self.input.read(cx).value().trim().is_empty() {
+                    self.pending_submit = true;
+                    if self.searching || self.query != self.input.read(cx).value().trim() {
+                        self.run_search(cx);
+                    } else {
+                        self.remember_query();
+                        self.pending_submit = false;
+                        self.open_selected(cx);
+                    }
+                }
+            }
             InputEvent::Focus | InputEvent::Blur => {}
         }
     }
@@ -374,6 +478,10 @@ impl SearchView {
             return;
         }
         self.searching = false;
+        if self.pending_submit && result.is_ok() {
+            self.remember_query();
+        }
+        self.pending_submit = false;
         self.results.fulltext = Some(match result {
             Ok(hits) => hits,
             Err(error) => {
@@ -430,6 +538,18 @@ impl SearchView {
     }
 
     fn select_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.history_visible(cx) {
+            let count = self.history.queries.len();
+            if count > 0 {
+                self.history_selected = Some(match self.history_selected {
+                    Some(index) => (index as isize + delta).rem_euclid(count as isize) as usize,
+                    None if delta > 0 => 0,
+                    None => count - 1,
+                });
+                cx.notify();
+            }
+            return;
+        }
         let order = self.visual_order();
         if order.is_empty() {
             return;
@@ -455,6 +575,12 @@ impl SearchView {
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_open {
+            self.history_open = false;
+            self.history_selected = None;
+            cx.notify();
+            return;
+        }
         cx.emit(SearchViewEvent::Dismiss);
     }
 
@@ -471,6 +597,9 @@ impl SearchView {
     }
 
     fn emit_open(&mut self, ix: usize, preview: bool, cx: &mut Context<Self>) {
+        if !preview && self.query == self.input.read(cx).value().trim() {
+            self.remember_query();
+        }
         if let Some(h) = self.hits.get(ix) {
             cx.emit(SearchViewEvent::Open { path: h.path.clone(), block_ord: h.block_ord, preview });
         }
@@ -485,6 +614,63 @@ impl SearchView {
             self.hybrid = hybrid;
             self.schedule(cx);
         }
+    }
+
+    fn render_history(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        v_flex()
+            .debug_selector(|| "search-history-list".into())
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .px_2()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(theme.muted_foreground).child("最近搜索"))
+                    .child(
+                        div().debug_selector(|| "search-history-clear".into()).child(
+                            Button::new("search-history-clear")
+                                .ghost()
+                                .xsmall()
+                                .label("清空")
+                                .disabled(self.history.queries.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.history.queries.clear();
+                                    this.history_selected = None;
+                                    this.pending_submit = false;
+                                    this.save_history();
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
+            .children(self.history.queries.iter().enumerate().map(|(index, query)| {
+                div()
+                    .id(("history", index))
+                    .debug_selector(move || format!("search-history-{index}"))
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_sm()
+                    .truncate()
+                    .child(query.clone())
+                    .when(self.history_selected == Some(index), |el| el.bg(theme.list_active))
+                    .hover(|style| style.bg(theme.list_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| this.recall_history(index, window, cx)))
+            }))
+            .when(self.history.queries.is_empty(), |el| {
+                el.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("按 Enter 或打开结果后记录；仅保存在本机。"),
+                )
+            })
+            .into_any_element()
     }
 
     fn semantic_hint(&self) -> Option<String> {
@@ -663,7 +849,12 @@ impl Render for SearchView {
                 format!("{n} 条结果{suffix}")
             })
         };
-        let groups: Vec<AnyElement> = self.groups.iter().map(|g| self.render_group(g, &terms, cx)).collect();
+        let history_visible = self.history_visible(cx);
+        let groups: Vec<AnyElement> = if history_visible {
+            vec![self.render_history(cx)]
+        } else {
+            self.groups.iter().map(|g| self.render_group(g, &terms, cx)).collect()
+        };
         let empty_hint = if !self.query.is_empty()
             && !self.searching
             && !self.results.semantic_pending
@@ -673,7 +864,7 @@ impl Render for SearchView {
             Some("没有匹配的块。")
         } else if self.query.is_empty() {
             Some(
-                "输入关键词、\"短语\"、+必含 -排除；#标签 / tag:标签 筛选笔记（父标签含子标签，多标签须全部匹配），-#标签 排除；点击结果定位到块。",
+                "输入关键词、\"短语\"、+必含 -排除；#标签 / tag:标签 筛选，-#标签 排除；path:目录/ 或 path:\"带空格的路径\" 筛选相对路径，-path: 排除。",
             )
         } else {
             None
@@ -721,6 +912,20 @@ impl Render for SearchView {
                     )
                     .child(div().flex_1())
                     .child(
+                        div().debug_selector(|| "search-history-toggle".into()).child(
+                            Button::new("search-history-toggle")
+                                .ghost()
+                                .xsmall()
+                                .label("历史")
+                                .selected(self.history_open)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.history_open = !this.history_open;
+                                    this.history_selected = None;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(
                         div().debug_selector(|| "search-settings".into()).child(
                             Button::new("search-settings")
                                 .ghost()
@@ -738,6 +943,16 @@ impl Render for SearchView {
                         .cleanable(true),
                 ),
             )
+            .when_some(self.history_error.clone(), |el, error| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(format!("搜索历史保存失败：{error}")),
+                )
+            })
             .when_some(status, |el, s| el.child(div().px_3().py_1().text_xs().text_color(muted).child(s)))
             .when_some(self.semantic_hint(), |el, hint| {
                 el.child(
@@ -782,6 +997,29 @@ mod tests {
     // 不能 `use super::*`：它会把 GPUI 的 `test` 属性宏带进作用域，遮住标准 `#[test]`
     use super::{SearchView, SearchViewEvent, query_terms, snippet};
     use crate::search::{Phase, SearchService};
+
+    #[test]
+    fn search_history_is_bounded_deduplicated_and_persisted_per_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("one.toml");
+        let second = dir.path().join("two.toml");
+        let mut history = super::SearchHistory::default();
+        assert!(!history.record("   "));
+        assert!(!history.record(&"x".repeat(513)));
+        for index in 0..40 {
+            history.record(&format!("term-{index}"));
+        }
+        assert_eq!(history.queries.len(), 30);
+        history.record("  term-10  ");
+        assert_eq!(history.queries[0], "term-10");
+        assert_eq!(history.queries.iter().filter(|text| *text == "term-10").count(), 1);
+        history.save(&first).unwrap();
+        assert_eq!(super::SearchHistory::load(&first).queries, history.queries);
+        assert!(super::SearchHistory::load(&second).queries.is_empty());
+        history.queries.clear();
+        history.save(&first).unwrap();
+        assert!(super::SearchHistory::load(&first).queries.is_empty());
+    }
 
     #[test]
     fn terms_drop_operators_and_exclusions() {
@@ -1104,6 +1342,57 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn history_recall_keyboard_clear_and_stale_results_preserve_confirmed_queries(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(crate::actions::init);
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let service = cx.new(|cx| SearchService::new(workspace, data.path().into(), cx));
+        let (view, cx) = cx.add_window_view(|window, cx| SearchView::new(service.clone(), window, cx));
+        let history_path = data.path().join("history.toml");
+        view.update_in(cx, |v, window, cx| {
+            v.connect_history(history_path.clone(), cx);
+            v.input.update(cx, |s, cx| s.set_value("anchor path:sub/", window, cx));
+            v.query = "anchor path:sub/".into();
+            v.pending_submit = true;
+            v.generation = 10;
+            v.receive_fulltext(9, Ok(Vec::new()), cx);
+            assert!(v.history.queries.is_empty());
+            v.receive_fulltext(10, Ok(Vec::new()), cx);
+            assert_eq!(v.history.queries, ["anchor path:sub/"]);
+            v.query = "failed".into();
+            v.pending_submit = true;
+            v.receive_fulltext(10, Err("synthetic failure".into()), cx);
+            assert_eq!(v.history.queries, ["anchor path:sub/"]);
+            v.input.update(cx, |s, cx| s.set_value("", window, cx));
+            v.schedule(cx);
+            v.select_step(1, cx);
+            assert_eq!(v.history_selected, Some(0));
+            let input = v.input.clone();
+            v.on_input_event(
+                &input,
+                &gpui_kit::base::input::InputEvent::PressEnter { secondary: false, shift: false },
+                window,
+                cx,
+            );
+            assert_eq!(v.input.read(cx).value().as_ref(), "anchor path:sub/");
+        });
+        assert_eq!(super::SearchHistory::load(&history_path).queries, ["anchor path:sub/"]);
+        view.update_in(cx, |v, _, cx| {
+            v.history_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let clear = cx.debug_bounds("search-history-clear").unwrap().center();
+        cx.simulate_click(clear, Default::default());
+        cx.run_until_parked();
+        assert!(super::SearchHistory::load(&history_path).queries.is_empty());
+        cx.update(|_, cx| service.read(cx).close_blocking());
+    }
+
+    #[gpui_kit::test]
     fn asynchronous_fulltext_first_and_late_semantic_preserve_selection(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let dir = tempfile::tempdir().unwrap();
@@ -1292,6 +1581,7 @@ mod tests {
             assert_eq!(v.hits().len(), 3);
             assert_eq!(v.groups.len(), 2, "grouped by note");
             assert!(v.selected().is_none());
+            assert!(v.history.queries.is_empty(), "typing intermediate queries is not persisted");
         });
 
         // ↓ 选中第一条并预览定位；⏎ 打开；Esc 交还焦点
@@ -1305,6 +1595,7 @@ mod tests {
         assert!(got[0].starts_with("open "));
         assert_eq!(got[1], got[2], "enter opens the current selection");
         assert_eq!(got[3], "dismiss");
+        cx.update(|_, cx| assert_eq!(view.read(cx).history.queries, ["anchor"]));
         // 每条命中都能对应到 a.md / sub/b.md 的某个块
         for e in &got[..3] {
             assert!(e.starts_with("open a.md#") || e.starts_with("open sub/b.md#"), "{e}");
@@ -1318,7 +1609,11 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
         cx.update(|_, cx| assert_eq!(view.read(cx).hits().len(), 2));
-        let cases: [(&str, usize, &[&str]); 8] = [
+        let cases: [(&str, usize, &[&str]); 12] = [
+            ("anchor path:sub/", 1, &["sub/b.md"]),
+            ("anchor -path:sub/", 2, &["a.md"]),
+            ("path:sub/ #rust", 1, &["sub/b.md"]),
+            ("path:missing/", 0, &[]),
             // `cli` 不命中 b.md 的 `rust/cli`（层级只向下）
             ("anchor #RUST tag:#cli", 2, &["a.md"]),
             // 纯标签：标签是笔记级的，一篇只列一条；父标签 `rust` 命中 b.md 的 `rust/cli`

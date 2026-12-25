@@ -42,8 +42,8 @@ impl IndexBlock {
 /// 标签是笔记级的（见 [`blocks_for_note`]），按层级匹配：查 `rust` 命中带 `rust` 或 `rust/...` 的笔记
 /// （见 [`tag_matches`]）。`tags` 全部要命中，`exclude_tags` 命中任一即排除。
 ///
-/// `text` 为空而 `tags` 非空是**纯标签查询**：引擎每篇笔记只返回 `block_ord == 0` 那一块，
-/// 否则一篇长笔记的几百个块会把 `limit` 吃满、挤掉别的笔记。只有 `exclude_tags` 的查询不成立（返回空）。
+/// 只有标签或路径的查询每篇笔记只返回 `block_ord == 0`，避免长笔记吃满结果。
+/// 只有排除条件的查询返回空。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FtsQuery {
     pub text: String,
@@ -54,14 +54,16 @@ pub struct FtsQuery {
     pub tags: Vec<String>,
     /// 命中任一就排除的标签（小写、不带 `#`）
     pub exclude_tags: Vec<String>,
+    pub paths: Vec<String>,
+    pub exclude_paths: Vec<String>,
 }
 
 impl FtsQuery {
     pub fn new(text: impl Into<String>) -> Self {
-        FtsQuery { text: text.into(), limit: 50, note_id: None, tags: Vec::new(), exclude_tags: Vec::new() }
+        FtsQuery { text: text.into(), limit: 50, ..Default::default() }
     }
 
-    /// 从搜索框文本里拆出标签条件（`ui_design.md` 4.2）：
+    /// 从搜索框文本里拆出标签和相对路径条件（`ui_design.md` 4.2）：
     /// `#tag` / `tag:tag` / `tag:#tag` 是要求，前面加 `-` 是排除；标签后面粘着的标点（`#rust,`）忽略；
     /// 其余原样交给引擎做全文匹配（引号内的空格不拆）。
     pub fn parse(text: &str) -> Self {
@@ -74,6 +76,14 @@ impl FtsQuery {
             if c.is_whitespace() && !quoted && !escaped {
                 let token = &text[start..i];
                 if !token.is_empty() {
+                    if let Some((path, exclude)) = path_token(token) {
+                        let paths = if exclude { &mut query.exclude_paths } else { &mut query.paths };
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                        }
+                        start = i + c.len_utf8();
+                        continue;
+                    }
                     match tag_token(token) {
                         Some((tag, false)) => {
                             if !query.tags.contains(&tag) {
@@ -107,8 +117,29 @@ impl FtsQuery {
 
     /// 有没有任何能产生结果的条件。
     pub fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.tags.is_empty()
+        self.text.trim().is_empty() && self.tags.is_empty() && self.paths.is_empty()
     }
+
+    pub fn matches_path(&self, path: &str) -> bool {
+        self.paths.iter().all(|value| path.contains(value))
+            && !self.exclude_paths.iter().any(|value| path.contains(value))
+    }
+}
+
+fn path_token(token: &str) -> Option<(String, bool)> {
+    let (token, exclude) = token.strip_prefix('-').map_or((token, false), |rest| (rest, true));
+    let value = token.strip_prefix("path:")?;
+    let value = if value.starts_with('"') { value.strip_prefix('"')?.strip_suffix('"')? } else { value };
+    let mut path = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek().is_some_and(|ch| matches!(ch, '"' | '\\')) {
+            path.push(chars.next()?);
+        } else {
+            path.push(ch);
+        }
+    }
+    (!path.is_empty() && !path.chars().any(char::is_control)).then_some((path, exclude))
 }
 
 /// 查询里的一个词是不是标签条件：`(标签, 是否排除)`。
@@ -535,7 +566,7 @@ impl FullTextIndex for MemoryFullTextIndex {
 
     fn search(&self, q: &FtsQuery) -> Result<Vec<Hit>, IndexError> {
         let terms: Vec<String> = q.text.split_whitespace().map(|t| t.to_lowercase()).collect();
-        if terms.is_empty() && q.tags.is_empty() {
+        if q.is_empty() {
             return Ok(Vec::new());
         }
         let tags: Vec<String> = q.tags.iter().map(|tag| tag.to_lowercase()).collect();
@@ -547,6 +578,7 @@ impl FullTextIndex for MemoryFullTextIndex {
             .docs
             .values()
             .filter(|d| !tag_only || d.block_ord == 0)
+            .filter(|d| q.matches_path(&d.path))
             .filter(|d| q.note_id.as_ref().is_none_or(|n| *n == d.note_id))
             .filter(|d| tags.iter().all(|t| has(d, t)))
             .filter(|d| !excluded.iter().any(|t| has(d, t)))
@@ -737,6 +769,38 @@ mod tests {
             body: body.into(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn parses_path_filters_and_preserves_quoted_literal_terms() {
+        let query = FtsQuery::parse(
+            r#"anchor path:notes/ path:"项目 计划/" -path:archive/ #rust path:notes/ "path:literal""#,
+        );
+        assert_eq!(query.paths, ["notes/", "项目 计划/"]);
+        assert_eq!(query.exclude_paths, ["archive/"]);
+        assert_eq!(query.text, r#"anchor "path:literal""#);
+        assert_eq!(query.tags, ["rust"]);
+        assert!(!FtsQuery::parse("path:notes/").is_empty());
+        assert!(FtsQuery::parse("-path:archive/").is_empty());
+        assert_eq!(
+            FtsQuery::parse("path: path:\"\" path:\"unclosed").text,
+            "path: path:\"\" path:\"unclosed"
+        );
+    }
+
+    #[test]
+    fn path_filters_match_relative_paths_literally_before_the_limit() {
+        let mut index = MemoryFullTextIndex::new();
+        let mut good = block("good", 0, "anchor", &["rust"]);
+        good.path = "notes/项目 计划/100%_done.md".into();
+        let mut other = block("other", 0, "anchor", &["rust"]);
+        other.path = "archive/100xxx_done.md".into();
+        index.upsert(&[good, other, block("good", 1, "anchor", &[])]).unwrap();
+        let mut query = FtsQuery::parse("path:notes/ -path:archive/ #rust");
+        query.limit = 1;
+        assert_eq!(index.search(&query).unwrap()[0].note_id, "good");
+        assert_eq!(index.search(&FtsQuery::parse("anchor path:100%_")).unwrap()[0].note_id, "good");
+        assert!(index.search(&FtsQuery::parse("anchor path:notes/ -path:计划")).unwrap().is_empty());
     }
 
     #[test]

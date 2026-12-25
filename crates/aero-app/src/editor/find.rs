@@ -1,7 +1,7 @@
 //! 文档内查找与替换（`ui_design.md` 5.8）。
 //!
 //! 匹配基于源码文本（所以 `[[` 这类语法也搜得到），忽略大小写。命中按源码字节区间记，
-//! 跳转时定位到所在编辑单位；高亮是块级的：命中的块给一层底色，当前命中另有定位高亮。
+//! 跳转时定位到所在编辑单位；可见文字按源区间高亮，当前命中加深，隐藏语法仍可按块定位。
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -24,10 +24,12 @@ pub(super) fn matches(source: &str, query: &str) -> Vec<Range<usize>> {
     // 不能直接拿小写串的下标当源码下标。
     let mut lower = String::with_capacity(source.len());
     let mut offsets = Vec::with_capacity(source.len() + 1);
+    let mut ends = Vec::with_capacity(source.len());
     for (at, ch) in source.char_indices() {
         for folded in ch.to_lowercase() {
             for _ in 0..folded.len_utf8() {
                 offsets.push(at);
+                ends.push(at + ch.len_utf8());
             }
             lower.push(folded);
         }
@@ -38,7 +40,10 @@ pub(super) fn matches(source: &str, query: &str) -> Vec<Range<usize>> {
     let mut from = 0;
     while let Some(found) = lower[from..].find(&needle) {
         let at = from + found;
-        out.push(offsets[at]..offsets[at + needle.len()]);
+        let range = offsets[at]..ends[at + needle.len() - 1];
+        if out.last() != Some(&range) {
+            out.push(range);
+        }
         from = at + needle.len().max(1);
     }
     out
@@ -65,6 +70,39 @@ pub(super) struct Find {
 }
 
 impl Editor {
+    pub(super) fn find_highlights(
+        &self,
+        range: &Range<usize>,
+        cx: &App,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let Some(find) = &self.find else { return Vec::new() };
+        let start = find.matches.partition_point(|found| found.end <= range.start);
+        find.matches
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take_while(|(_, found)| found.start < range.end)
+            .filter_map(|(index, found)| {
+                let clipped = found.start.max(range.start)..found.end.min(range.end);
+                (clipped.start < clipped.end).then(|| {
+                    (
+                        clipped.start - range.start..clipped.end - range.start,
+                        HighlightStyle {
+                            background_color: Some(
+                                cx.theme().warning.opacity(if find.current == Some(index) {
+                                    0.55
+                                } else {
+                                    0.25
+                                }),
+                            ),
+                            ..Default::default()
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// ⌘F：编辑区顶部弹出查找条，焦点交给查询框；`replace` 为真时带上替换行。
     pub fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(find) = self.find.as_mut() {
@@ -106,6 +144,7 @@ impl Editor {
         if self.find.take().is_none() {
             return;
         }
+        self.refresh_markup(cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -208,6 +247,7 @@ impl Editor {
         find.matches = found;
         find.units = units;
         find.current = find.current.filter(|&at| at < find.matches.len());
+        self.refresh_markup(cx);
     }
 
     /// 源码偏移所在的编辑单位：优先包含它的单位，其次是它前面最近的一个（块间空行里的命中）。
@@ -230,6 +270,7 @@ impl Editor {
         if let Some(id) = self.find_unit(range.start) {
             self.reveal_block(id, cx);
         }
+        self.refresh_markup(cx);
     }
 
     pub(super) fn on_open_find(&mut self, _: &OpenFind, window: &mut Window, cx: &mut Context<Self>) {

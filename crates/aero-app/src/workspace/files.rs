@@ -312,7 +312,7 @@ struct Outcome {
     moves: BTreeMap<WorkspacePath, WorkspacePath>,
     preview: Option<(aero_core::rename::PathPlan, PathBuf, String)>,
     open: Option<(WorkspacePath, bool)>,
-    show_documents: bool,
+    show_files: bool,
     trashed: Option<WorkspacePath>,
     removed: Vec<(WorkspacePath, Option<WorkspacePath>)>,
     touched: Vec<WorkspacePath>,
@@ -656,7 +656,7 @@ fn execute_with_paste_snapshot(
             });
             outcome.history.push((token, changes, None));
             outcome.open = Some((child, true));
-            outcome.show_documents = true;
+            outcome.show_files = true;
         }
         Operation::Reparent { path, parent, before, journal } => {
             let plan =
@@ -784,7 +784,7 @@ fn execute_with_paste_snapshot(
             outcome.moves = moves.clone();
             outcome.path_history = Some(PathHistory { token: token.clone(), directories, moves, direction });
             outcome.history.push((token, changes, direction));
-            outcome.show_documents = true;
+            outcome.show_files = true;
         }
         Operation::TagRename { token, old, new, journal } => {
             let mut changes = Vec::new();
@@ -1332,22 +1332,13 @@ impl WorkspaceView {
                     }
                     this.set_favorites(this.favorites().into_iter().filter(|p| p != &path).collect(), cx);
                 }
-                if outcome.show_documents {
+                if outcome.show_files {
                     this.show_sidebar(SidebarTab::Files, cx);
-                    if let Some(open) = &this.open {
-                        open.tree.update(cx, |tree, cx| tree.set_documents(true, cx));
-                    }
                 }
                 if let Some((plan, journal, description)) = outcome.preview {
                     this.show_hierarchy_preview(plan, journal, description, window, cx);
                 }
                 if let Some((path, created)) = outcome.open {
-                    if outcome.show_documents {
-                        this.show_sidebar(SidebarTab::Files, cx);
-                        if let Some(open) = &this.open {
-                            open.tree.update(cx, |tree, cx| tree.set_documents(true, cx));
-                        }
-                    }
                     this.open_note(path.clone(), window, cx);
                     if created {
                         this.navigate_note(&path, tabs::Navigation::Write, window, cx);

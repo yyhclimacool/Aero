@@ -668,6 +668,7 @@ impl SemanticIndex {
         if let Some(path) = &query.note_id {
             filters.push(format!("path = {}", crate::zvec_fts::sql_literal(path).map_err(error)?));
         }
+        filters.extend(crate::zvec_fts::path_filters(query).map_err(error)?);
         let mut topk = (limit * 4 + 32).min(MAX_CANDIDATES);
         let mut versions: HashMap<WorkspacePath, Option<String>> = HashMap::new();
         let mut remaining_bytes = MAX_SEARCH_BYTES;
@@ -692,6 +693,9 @@ impl SemanticIndex {
                 }
                 let path = WorkspacePath::new(&doc.get_string("path").map_err(error)?.unwrap_or_default())
                     .map_err(error)?;
+                if !query.matches_path(path.as_str()) {
+                    continue;
+                }
                 if !versions.contains_key(&path) {
                     let committed = self.note_state(&path)?.map(|(v, _)| v);
                     let valid = if let Some(v) = committed {
@@ -1123,6 +1127,23 @@ mod tests {
         let plan = index.prepare_note(&path).unwrap().unwrap();
         assert!(index.commit_note(&plan, &vec![unit(axis); plan.chunks.len()]).unwrap());
         plan
+    }
+
+    #[test]
+    fn semantic_path_filters_match_literal_paths_and_exclude_before_limit() {
+        let (_dir, workspace, mut index) = setup();
+        fs::create_dir_all(workspace.root().join("notes/项目 计划")).unwrap();
+        fs::create_dir_all(workspace.root().join("archive")).unwrap();
+        put(&mut index, "notes/项目 计划/100%_done.md", "content", 1);
+        put(&mut index, "notes/项目 计划/other.md", "content", 0);
+        put(&mut index, "archive/a.md", "content", 0);
+        let mut query = FtsQuery::parse(r#"meaning path:"项目 计划/" -path:other"#);
+        query.limit = 1;
+        assert_eq!(index.search(&unit(0), &query).unwrap()[0].path.as_str(), "notes/项目 计划/100%_done.md");
+        assert_eq!(index.search(&unit(0), &FtsQuery::parse("meaning path:100%_")).unwrap().len(), 1);
+        assert!(
+            index.search(&unit(0), &FtsQuery::parse("meaning path:notes/ -path:计划")).unwrap().is_empty()
+        );
     }
 
     #[test]

@@ -320,6 +320,10 @@ impl WorkspaceView {
                 });
                 let search_view = cx.new(|cx| {
                     let mut view = SearchView::new(search.clone(), window, cx);
+                    view.connect_history(
+                        self.data_dir.join("search-history").join(format!("{}.toml", workspace.id())),
+                        cx,
+                    );
                     view.connect_semantic(semantic.clone(), cx);
                     view
                 });
@@ -3617,7 +3621,6 @@ mod tests {
         cx.run_until_parked();
         let command = original.find("/子文档").unwrap();
         workspace.update_in(cx, |w, window, cx| {
-            w.open.as_ref().unwrap().tree.update(cx, |tree, cx| tree.set_documents(false, cx));
             w.request_operation(
                 super::PendingOperation::File(super::files::Operation::CreateChild {
                     parent: WorkspacePath::new("a.md").unwrap(),
@@ -3660,7 +3663,7 @@ mod tests {
         assert!(row("file-tree-note:a/legacy10.md").bottom() <= row(selector).top());
         cx.update(|_, cx| {
             let open = workspace.read(cx).open.as_ref().unwrap();
-            assert!(open.tree.read(cx).shows_documents());
+            assert_eq!(workspace.read(cx).sidebar_tab, SidebarTab::Files);
             assert_eq!(open.tree.read(cx).selected(), Some(&child_path));
         });
         cx.update(|window, cx| {

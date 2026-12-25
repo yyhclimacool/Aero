@@ -7480,6 +7480,57 @@ fn find_matches_source_text_across_blocks_ignoring_case(cx: &mut TestAppContext)
     cx.update(|_, cx| assert_eq!(editor.read(cx).find_count(), 0));
 }
 
+#[test]
+fn find_partial_unicode_case_fold_keeps_whole_source_characters() {
+    assert_eq!(super::find::matches("İx İ", "i"), vec![0..2, 4..6]);
+    assert_eq!(super::find::matches("İx", "i\u{307}"), vec![0..2]);
+}
+
+#[gpui_kit::test]
+fn find_character_highlights_cover_presenters_and_clear_without_editing(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+    let source = "# needle\n\nneedle **needle**\n\n| Cell | Value |\n| --- | --- |\n| needle | other |\n\n> [!note] needle\n> needle body\n\n```rust\nneedle\n```\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.open_find(false, window, cx);
+            e.set_find_query("needle", window, cx);
+        })
+    });
+    settle(cx);
+    cx.update(|_, cx| {
+        let e = editor.read(cx);
+        assert_eq!(e.find_count(), 7);
+        let mut count = 0;
+        for presenter in e.presenters.values() {
+            for (range, style) in e.find_highlights(&presenter.range, cx) {
+                let absolute = presenter.range.start + range.start..presenter.range.start + range.end;
+                assert_eq!(e.doc.slice(absolute).to_string(), "needle");
+                assert_eq!(style.background_color, Some(cx.theme().warning.opacity(0.25)));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 7, "heading, paragraph, table, callout and code use the same range highlights");
+    });
+    editor.update(cx, |e, cx| e.find_next(cx));
+    settle(cx);
+    cx.update(|_, cx| {
+        let e = editor.read(cx);
+        let highlights = e.find_highlights(&(0..e.doc.len()), cx);
+        assert_eq!(highlights[0].1.background_color, Some(cx.theme().warning.opacity(0.55)));
+        assert_eq!(highlights[1].1.background_color, Some(cx.theme().warning.opacity(0.25)));
+        assert_eq!(e.find_highlights(&(3..6), cx)[0].0, 0..3);
+    });
+    editor.update_in(cx, |e, window, cx| e.close_find(window, cx));
+    settle(cx);
+    cx.update(|_, cx| {
+        let e = editor.read(cx);
+        assert!(e.find_highlights(&(0..e.doc.len()), cx).is_empty());
+        assert_eq!(e.doc.to_string(), source);
+    });
+}
+
 /// ⏎ / ⇧⏎ 在匹配之间跳转并定位到所在块，到头绕回。
 #[gpui_kit::test]
 fn find_next_and_previous_walk_matches_and_reveal_their_blocks(cx: &mut TestAppContext) {

@@ -81,6 +81,7 @@ struct StyleStamp {
     math_color: Hsla,
     math_scale: f32,
     pending_math: bool,
+    find: Vec<(Range<usize>, HighlightStyle)>,
 }
 
 pub(super) struct Spec {
@@ -362,6 +363,7 @@ impl Editor {
                 .collect()
         };
         let preview = self.inline_color_preview(&p.range);
+        let find = self.find_highlights(&p.range, cx);
         if preview.is_none()
             && let Some(stamp) = &p.styled
             && stamp.text == text
@@ -373,6 +375,7 @@ impl Editor {
             && stamp.selection == selection
             && stamp.links == link_styles(&p.links)
             && stamp.navigation_labels == navigation_labels
+            && stamp.find == find
         {
             return;
         }
@@ -434,6 +437,7 @@ impl Editor {
             }
             objects.push(InputInline::label(range.clone(), label.clone().into()));
         }
+        markup.styles.extend(find.iter().cloned());
         let presentation = TextPresentation::default().preserve_words(prose).inline_objects(objects);
         let stamp = StyleStamp {
             text,
@@ -445,6 +449,7 @@ impl Editor {
             math_color,
             math_scale,
             pending_math,
+            find,
         };
         let p = self.presenters.get_mut(&key).expect("checked above");
         p.links = links;

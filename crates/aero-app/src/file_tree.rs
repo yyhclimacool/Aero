@@ -21,12 +21,6 @@ pub const ROW_HEIGHT: f32 = 28.;
 /// 每深一层缩进的宽度
 const INDENT: f32 = 14.;
 
-fn tree_view_file(workspace: &Workspace) -> std::path::PathBuf {
-    crate::paths::app_data_dir()
-        .join("views")
-        .join(format!("{:016x}.tree", aero_core::hash_bytes(workspace.id().as_bytes())))
-}
-
 pub enum FileTreeEvent {
     Open(WorkspacePath),
     /// ⌘ 点击 / 中键 / 右键「在新标签页打开」
@@ -105,7 +99,6 @@ fn document_locations(rows: &[aero_core::relations::Row]) -> BTreeMap<WorkspaceP
 /// 文件树里拖出来的一项。编辑区接受笔记（插入链接），树内接受移动。
 #[derive(Clone)]
 pub(crate) struct TreeDrag {
-    pub(crate) logical: bool,
     pub(crate) workspace: String,
     pub(crate) path: WorkspacePath,
     pub(crate) directory: bool,
@@ -113,8 +106,7 @@ pub(crate) struct TreeDrag {
 
 impl TreeDrag {
     fn target(&self, workspace: &str, directory: &str) -> Option<WorkspacePath> {
-        if self.logical
-            || self.workspace != workspace
+        if self.workspace != workspace
             || (self.directory
                 && (directory == self.path.as_str() || directory.starts_with(&format!("{}/", self.path))))
         {
@@ -283,7 +275,6 @@ enum Row {
 }
 
 pub struct FileTree {
-    documents: bool,
     relations: Vec<aero_core::relations::Note>,
     relation_rows: Vec<aero_core::relations::Row>,
     document_locations: BTreeMap<WorkspacePath, DocumentLocation>,
@@ -338,7 +329,6 @@ impl FileTree {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = FileTree {
-            documents: std::fs::read_to_string(tree_view_file(&workspace)).map_or(true, |s| s != "files"),
             relations: Vec::new(),
             relation_rows: Vec::new(),
             document_locations: BTreeMap::new(),
@@ -466,6 +456,10 @@ impl FileTree {
         self.document_locations = scan.document_locations;
         self.document_drop = None;
         self.document_drop_bounds = None;
+        if let Some(folder) = &self.selected_folder {
+            self.selected =
+                WorkspacePath::new(&format!("{folder}.md")).ok().filter(|path| self.notes.contains(path));
+        }
         self.rebuild_rows();
         // 普通刷新保留手动滚动位置；只补做初次加载或扫描期间请求的定位。
         if self.reveal_after_scan {
@@ -527,7 +521,6 @@ impl FileTree {
 
     /// 面包屑点文件夹：展开到它、选中并滚到它那一行。
     pub fn reveal_folder(&mut self, dir: &str, cx: &mut Context<Self>) {
-        self.documents = false;
         self.workspace_collapsed = false;
         let mut prefix = String::new();
         for seg in dir.split('/').filter(|s| !s.is_empty()) {
@@ -537,7 +530,8 @@ impl FileTree {
             prefix.push_str(seg);
             self.expanded.insert(prefix.clone());
         }
-        self.selected = None;
+        self.selected =
+            WorkspacePath::new(&format!("{dir}.md")).ok().filter(|path| self.notes.contains(path));
         self.selected_folder = WorkspacePath::new(dir).ok();
         self.reveal_after_scan = self.loading || self.scanning.is_some();
         self.rebuild_rows();
@@ -548,11 +542,6 @@ impl FileTree {
     #[cfg(test)]
     pub fn is_scanning(&self) -> bool {
         self.scanning.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shows_documents(&self) -> bool {
-        self.documents
     }
 
     /// 树里是否有这篇笔记（上次 `rescan` 时磁盘上的、且没被忽略规则过滤掉）。
@@ -574,24 +563,6 @@ impl FileTree {
 
     pub fn selected_folder(&self) -> Option<&WorkspacePath> {
         self.selected_folder.as_ref()
-    }
-
-    pub(crate) fn set_documents(&mut self, documents: bool, cx: &mut Context<Self>) {
-        if self.documents == documents {
-            return;
-        }
-        self.documents = documents;
-        let path = tree_view_file(&self.workspace);
-        let save = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(path, if documents { "documents" } else { "files" }));
-        if let Err(error) = save {
-            self.error = Some(format!("无法保存树视图偏好：{error}"));
-        }
-        self.rebuild_rows();
-        self.scroll_to_selection();
-        cx.notify();
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -632,16 +603,13 @@ impl FileTree {
             depth: usize,
             expanded: &HashSet<String>,
             attachments: &BTreeMap<WorkspacePath, Vec<WorkspacePath>>,
-            documents: bool,
             ordering: &BTreeMap<WorkspacePath, usize>,
             out: &mut Vec<Row>,
         ) {
             for sub in &f.folders {
-                if documents
-                    && f.notes.iter().any(|note| {
-                        note.children_dir().is_some_and(|dir| dir.as_str().eq_ignore_ascii_case(&sub.path))
-                    })
-                {
+                if f.notes.iter().any(|note| {
+                    note.children_dir().is_some_and(|dir| dir.as_str().eq_ignore_ascii_case(&sub.path))
+                }) {
                     continue;
                 }
                 let is_open = expanded.contains(&sub.path);
@@ -652,22 +620,20 @@ impl FileTree {
                     expanded: is_open,
                 });
                 if is_open {
-                    walk(sub, depth + 1, expanded, attachments, documents, ordering, out);
+                    walk(sub, depth + 1, expanded, attachments, ordering, out);
                 }
             }
             let mut notes: Vec<_> = f.notes.iter().collect();
-            if documents {
+            if f.name != "daily" {
                 notes.sort_by_key(|note| ordering.get(*note).copied().unwrap_or(usize::MAX));
             }
             for n in notes {
                 out.push(Row::Note { path: n.clone(), depth });
-                if documents
-                    && let Some(sub) = f.folders.iter().find(|sub| {
-                        n.children_dir().is_some_and(|dir| dir.as_str().eq_ignore_ascii_case(&sub.path))
-                    })
-                    && expanded.contains(&sub.path)
+                if let Some(sub) = f.folders.iter().find(|sub| {
+                    n.children_dir().is_some_and(|dir| dir.as_str().eq_ignore_ascii_case(&sub.path))
+                }) && expanded.contains(&sub.path)
                 {
-                    walk(sub, depth + 1, expanded, attachments, documents, ordering, out);
+                    walk(sub, depth + 1, expanded, attachments, ordering, out);
                 }
                 if expanded.contains(n.as_str()) {
                     for file in attachments.get(n).into_iter().flatten() {
@@ -686,18 +652,14 @@ impl FileTree {
         rows.push(Row::WorkspaceHeader { expanded: !self.workspace_collapsed });
         if !self.workspace_collapsed {
             let before = rows.len();
-            if self.documents {
-                let relations = self.relation_rows.clone();
-                self.relation_issues = relations
-                    .iter()
-                    .filter_map(|r| r.issue.as_ref().map(|s| (r.path.clone(), s.clone())))
-                    .collect();
-                let ordering =
-                    relations.iter().enumerate().map(|(index, row)| (row.path.clone(), index)).collect();
-                walk(&self.root, 0, &self.expanded, &self.attachments, true, &ordering, &mut rows);
-            } else {
-                walk(&self.root, 0, &self.expanded, &self.attachments, false, &BTreeMap::new(), &mut rows);
-            }
+            self.relation_issues = self
+                .relation_rows
+                .iter()
+                .filter_map(|row| row.issue.as_ref().map(|issue| (row.path.clone(), issue.clone())))
+                .collect();
+            let ordering =
+                self.relation_rows.iter().enumerate().map(|(index, row)| (row.path.clone(), index)).collect();
+            walk(&self.root, 0, &self.expanded, &self.attachments, &ordering, &mut rows);
             if rows.len() == before {
                 rows.push(if self.loading { Row::WorkspaceLoading } else { Row::WorkspaceEmpty });
             }
@@ -718,7 +680,8 @@ impl FileTree {
 
     fn toggle_folder(&mut self, path: &str, cx: &mut Context<Self>) {
         self.selected_folder = WorkspacePath::new(path).ok();
-        self.selected = None;
+        self.selected =
+            WorkspacePath::new(&format!("{path}.md")).ok().filter(|path| self.notes.contains(path));
         if !self.expanded.remove(path) {
             self.expanded.insert(path.to_owned());
         }
@@ -959,28 +922,13 @@ impl FileTree {
                     .font_weight(FontWeight::MEDIUM)
                     .child(chevron(expanded))
                     .child(div().flex_1().min_w_0().truncate().child(name))
-                    .child(
-                        div()
-                            .id("tree-view-toggle")
-                            .debug_selector(|| "tree-view-toggle".into())
-                            .px_2()
-                            .text_xs()
-                            .child(if self.documents { "笔记层级" } else { "目录" })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.set_documents(!this.documents, cx);
-                                }),
-                            ),
-                    )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_section(false, cx)))
                     .can_drop({
                         let workspace = self.workspace.id().to_owned();
                         move |value, _, _| {
                             value.downcast_ref::<gpui_kit::ExternalPaths>().is_some()
                                 || value.downcast_ref::<TreeDrag>().is_some_and(|d| {
-                                    (d.logical && d.workspace == workspace)
+                                    (!d.directory && d.workspace == workspace)
                                         || d.target(&workspace, "").is_some()
                                 })
                         }
@@ -988,7 +936,7 @@ impl FileTree {
                     .drag_over::<TreeDrag>({
                         let workspace = self.workspace.id().to_owned();
                         move |style, drag, _, _| {
-                            if (drag.logical && drag.workspace == workspace)
+                            if (!drag.directory && drag.workspace == workspace)
                                 || drag.target(&workspace, "").is_some()
                             {
                                 style.bg(active)
@@ -998,7 +946,7 @@ impl FileTree {
                         }
                     })
                     .on_drop(cx.listener(|this, drag: &TreeDrag, _, cx| {
-                        if this.documents && drag.logical && drag.workspace == this.workspace.id() {
+                        if !drag.directory && drag.workspace == this.workspace.id() {
                             cx.emit(FileTreeEvent::Reparent {
                                 path: drag.path.clone(),
                                 parent: None,
@@ -1058,7 +1006,6 @@ impl FileTree {
                 .child(div().flex_1().truncate().child(name))
                 .on_drag(
                     TreeDrag {
-                        logical: false,
                         workspace: self.workspace.id().into(),
                         path: WorkspacePath::new(&path).expect("folder path"),
                         directory: true,
@@ -1086,7 +1033,15 @@ impl FileTree {
                     let path = path.clone();
                     move |this, drag: &TreeDrag, _, cx| {
                         if let Some(to) = drag.target(this.workspace.id(), &path) {
-                            cx.emit(FileTreeEvent::Move { from: drag.path.clone(), to });
+                            if drag.directory {
+                                cx.emit(FileTreeEvent::Move { from: drag.path.clone(), to });
+                            } else {
+                                cx.emit(FileTreeEvent::Reparent {
+                                    path: drag.path.clone(),
+                                    parent: WorkspacePath::new(&path).ok(),
+                                    before: None,
+                                });
+                            }
                         }
                     }
                 }))
@@ -1114,9 +1069,7 @@ impl FileTree {
                 let opened = self.opened.contains(&path);
                 let favorite = self.favorites.contains(&path);
                 let rel = path.as_str().to_owned();
-                let child_dir = path
-                    .children_dir()
-                    .filter(|dir| self.documents && self.root_contains_folder(dir.as_str()));
+                let child_dir = path.children_dir().filter(|dir| self.root_contains_folder(dir.as_str()));
                 let drop_position = self
                     .document_drop
                     .as_ref()
@@ -1176,16 +1129,16 @@ impl FileTree {
                     } else {
                         muted
                     }))
-                    .child(div().flex_1().truncate().child(if self.documents {
-                        self.relations
-                            .iter()
-                            .find(|n| n.path == path)
-                            .map(|n| n.title.clone())
-                            .unwrap_or_else(|| path.stem().into())
-                    } else {
-                        path.stem().into()
-                    }))
-                    .when(self.documents, |el| {
+                    .child(
+                        div().flex_1().truncate().child(
+                            self.relations
+                                .iter()
+                                .find(|note| note.path == path)
+                                .map(|note| note.title.clone())
+                                .unwrap_or_else(|| path.stem().into()),
+                        ),
+                    )
+                    .map(|el| {
                         let issue = self.relation_issues.get(&path).cloned();
                         el.when_some(issue, |el, issue| {
                             el.child(
@@ -1230,7 +1183,6 @@ impl FileTree {
                     })
                     .on_drag(
                         TreeDrag {
-                            logical: self.documents,
                             workspace: self.workspace.id().into(),
                             path: path.clone(),
                             directory: false,
@@ -1251,13 +1203,29 @@ impl FileTree {
                     .can_drop({
                         let workspace = self.workspace.id().to_owned();
                         let target = path.clone();
-                        let logical = self.documents;
                         move |value, _, _| {
                             value.downcast_ref::<gpui_kit::ExternalPaths>().is_some()
-                                || (logical
-                                    && value.downcast_ref::<TreeDrag>().is_some_and(|d| {
-                                        d.logical && d.workspace == workspace && d.path != target
-                                    }))
+                                || value.downcast_ref::<TreeDrag>().is_some_and(|drag| {
+                                    drag.workspace == workspace
+                                        && if drag.directory {
+                                            target.children_dir().is_some_and(|dir| {
+                                                drag.target(&workspace, dir.as_str()).is_some()
+                                            })
+                                        } else {
+                                            drag.path != target
+                                        }
+                                })
+                        }
+                    })
+                    .drag_over::<TreeDrag>({
+                        let workspace = self.workspace.id().to_owned();
+                        let target = path.children_dir().expect("note child directory");
+                        move |style, drag, _, _| {
+                            if drag.directory && drag.target(&workspace, target.as_str()).is_some() {
+                                style.bg(active)
+                            } else {
+                                style
+                            }
                         }
                     })
                     .when_some(drop_position, |el, position| {
@@ -1284,8 +1252,7 @@ impl FileTree {
                         let target = path.clone();
                         move |this, event: &DragMoveEvent<TreeDrag>, _, cx| {
                             let drag = event.drag(cx);
-                            if !this.documents
-                                || !drag.logical
+                            if drag.directory
                                 || drag.workspace != this.workspace.id()
                                 || drag.path == target
                                 || !event.bounds.contains(&event.event.position)
@@ -1304,11 +1271,19 @@ impl FileTree {
                     .on_drop(cx.listener({
                         let target = path.clone();
                         move |this, drag: &TreeDrag, _, cx| {
-                            if this.documents
-                                && drag.logical
-                                && drag.workspace == this.workspace.id()
-                                && drag.path != target
-                            {
+                            if drag.directory {
+                                if let Some(to) = target
+                                    .children_dir()
+                                    .and_then(|dir| drag.target(this.workspace.id(), dir.as_str()))
+                                {
+                                    cx.emit(FileTreeEvent::Move { from: drag.path.clone(), to });
+                                }
+                                this.document_drop = None;
+                                this.document_drop_bounds = None;
+                                cx.notify();
+                                return;
+                            }
+                            if drag.workspace == this.workspace.id() && drag.path != target {
                                 let drop = this
                                     .document_drop
                                     .take()
@@ -1485,7 +1460,7 @@ impl Render for FileTree {
                 }
             }))
             .on_action(cx.listener(|this, _: &RenameSelection, window, cx| {
-                if let Some(path) = this.selected_folder.as_ref().or(this.selected.as_ref()).cloned() {
+                if let Some(path) = this.selected.as_ref().or(this.selected_folder.as_ref()).cloned() {
                     this.start_rename(path, window, cx);
                 }
             }))
@@ -1561,7 +1536,6 @@ mod tests {
         let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
         let (tree, _) = cx.add_window_view(|_, cx| FileTree::new(workspace.clone(), cx));
         tree.update(cx, |tree, _| {
-            tree.documents = false;
             tree.rebuild_rows();
         });
         cx.run_until_parked();
@@ -1960,6 +1934,160 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn unified_tree_keeps_daily_notes_in_reverse_date_order(cx: &mut TestAppContext) {
+        let (dir, _workspace, tree) = setup(cx);
+        std::fs::create_dir(dir.path().join("daily")).unwrap();
+        for date in ["2026-12-23", "2026-12-24", "2026-12-25"] {
+            std::fs::write(dir.path().join(format!("daily/{date}.md")), date).unwrap();
+        }
+        tree.update(cx, |tree, cx| {
+            tree.rescan();
+            tree.reveal_folder("daily", cx);
+        });
+        tree.read_with(cx, |tree, _| {
+            let dates = tree
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Note { path, .. } if path.parent() == "daily" => Some(path.stem()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(dates, ["2026-12-25", "2026-12-24", "2026-12-23"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn unified_tree_merges_paired_folders_and_has_no_view_switch(cx: &mut TestAppContext) {
+        let (dir, _workspace, tree) = setup(cx);
+        std::fs::create_dir_all(dir.path().join("project")).unwrap();
+        std::fs::create_dir_all(dir.path().join("orphan")).unwrap();
+        for (path, bytes) in [
+            ("project.md", "parent"),
+            ("project/child.md", "child"),
+            ("orphan/child.md", "orphan"),
+            ("empty.md", "empty parent"),
+        ] {
+            std::fs::write(dir.path().join(path), bytes).unwrap();
+        }
+        let child = aero_core::WorkspacePath::new("project/child.md").unwrap();
+        tree.update(cx, |tree, cx| {
+            tree.rescan();
+            tree.select(Some(child.clone()), cx);
+        });
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        draw(cx);
+        cx.update(|_, cx| {
+            let tree = tree.read(cx);
+            assert!(
+                !tree.rows.iter().any(
+                    |row| matches!(row, Row::Folder { path, .. } if path == "project" || path == "empty")
+                )
+            );
+            assert!(tree.rows.iter().any(|row| matches!(row, Row::Folder { path, .. } if path == "orphan")));
+            assert!(
+                tree.rows.iter().any(|row| matches!(row, Row::Note { path, depth: 1 } if path == &child))
+            );
+        });
+        assert!(cx.debug_bounds("tree-view-toggle").is_none());
+        assert!(cx.debug_bounds("file-tree-children:project.md").is_some());
+        assert!(cx.debug_bounds("file-tree-children:empty.md").is_some());
+        assert_eq!(std::fs::read_to_string(dir.path().join("project/child.md")).unwrap(), "child");
+    }
+
+    #[gpui_kit::test]
+    fn revealing_a_paired_folder_selects_its_parent_note(cx: &mut TestAppContext) {
+        let (dir, _workspace, tree) = setup(cx);
+        std::fs::create_dir(dir.path().join("project")).unwrap();
+        std::fs::write(dir.path().join("project.md"), "parent").unwrap();
+        std::fs::write(dir.path().join("project/child.md"), "child").unwrap();
+        tree.update(cx, |tree, cx| {
+            tree.rescan();
+            tree.reveal_folder("project", cx);
+        });
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        draw(cx);
+        cx.update(|_, cx| {
+            let tree = tree.read(cx);
+            assert_eq!(tree.selected().map(|path| path.as_str()), Some("project.md"));
+            assert_eq!(tree.selected_folder().map(|path| path.as_str()), Some("project"));
+            assert_eq!(tree.selected_dir().as_deref(), Some("project"));
+        });
+        assert!(cx.debug_bounds("file-tree-folder:project").is_none());
+        assert!(cx.debug_bounds("file-tree-note:project/child.md").is_some());
+        tree.update_in(cx, |tree, window, cx| tree.focus(window, cx));
+        cx.simulate_keystrokes("f2");
+        cx.update(|_, cx| {
+            let tree = tree.read(cx);
+            let rename = tree.rename_input.as_ref().unwrap();
+            assert_eq!(rename.path.as_str(), "project.md");
+            assert!(!rename.directory);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn directory_drop_on_a_parent_note_uses_its_children_directory(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, point, px};
+        use std::{cell::RefCell, rc::Rc};
+        let (dir, _workspace, tree) = setup(cx);
+        std::fs::write(dir.path().join("project.md"), "parent").unwrap();
+        tree.update(cx, |tree, _| tree.rescan());
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let requests = requests.clone();
+            cx.subscribe(&tree, move |_, event, _| {
+                if let super::FileTreeEvent::Move { from, to } = event {
+                    requests.borrow_mut().push((from.to_string(), to.to_string()));
+                }
+            })
+            .detach();
+        });
+        draw(cx);
+        let from = cx.debug_bounds("file-tree-folder:source").unwrap().center();
+        let to = cx.debug_bounds("file-tree-note:project.md").unwrap().center();
+        cx.simulate_mouse_move(from, None, Modifiers::default());
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(from + point(px(10.), px(0.)), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        draw(cx);
+        assert_eq!(requests.borrow().as_slice(), &[("source".into(), "project/source".into())]);
+    }
+
+    #[gpui_kit::test]
+    fn note_drop_on_an_ordinary_folder_requests_reparenting(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, point, px};
+        use std::{cell::RefCell, rc::Rc};
+        let (_dir, _workspace, tree) = setup(cx);
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let requests = requests.clone();
+            cx.subscribe(&tree, move |_, event, _| {
+                if let super::FileTreeEvent::Reparent { path, parent, before } = event {
+                    requests.borrow_mut().push((
+                        path.to_string(),
+                        parent.as_ref().map(ToString::to_string),
+                        before.clone(),
+                    ));
+                }
+            })
+            .detach();
+        });
+        draw(cx);
+        let from = cx.debug_bounds("file-tree-note:source/a.md").unwrap().center();
+        let to = cx.debug_bounds("file-tree-folder:empty").unwrap().center();
+        cx.simulate_mouse_move(from, None, Modifiers::default());
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(from + point(px(10.), px(0.)), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        draw(cx);
+        assert_eq!(requests.borrow().as_slice(), &[("source/a.md".into(), Some("empty".into()), None)]);
+    }
+
+    #[gpui_kit::test]
     fn folder_selection_is_the_new_note_directory(cx: &mut TestAppContext) {
         let (_dir, _workspace, tree) = setup(cx);
         let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -1968,7 +2096,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn logical_tree_drop_previews_match_sibling_order_and_cancel_without_a_request(cx: &mut TestAppContext) {
+    fn note_drop_previews_match_sibling_order_and_cancel_without_a_request(cx: &mut TestAppContext) {
         use gpui_kit::{MouseButton, point, px};
         use std::{cell::RefCell, rc::Rc};
         let (dir, workspace, tree) = setup(cx);
@@ -1991,7 +2119,6 @@ mod tests {
             .unwrap();
         }
         tree.update(cx, |tree, _| {
-            tree.documents = true;
             tree.expanded.extend(["p".to_owned(), "p/a".to_owned()]);
             tree.apply(tree.scan_generation, super::Scan::read(&workspace));
         });
@@ -2070,9 +2197,15 @@ mod tests {
                 super::FileTreeEvent::Open(_) | super::FileTreeEvent::OpenInNewTab(_) => {
                     *opened.borrow_mut() += 1
                 }
-                super::FileTreeEvent::Operation(_)
-                | super::FileTreeEvent::ToggleFavorite(_)
-                | super::FileTreeEvent::Reparent { .. } => {}
+                super::FileTreeEvent::Reparent { path, parent, before } => {
+                    assert!(before.is_none());
+                    let target = parent.as_ref().map_or_else(
+                        || path.file_name().to_owned(),
+                        |parent| format!("{parent}/{}", path.file_name()),
+                    );
+                    moves.borrow_mut().push((path.to_string(), target));
+                }
+                super::FileTreeEvent::Operation(_) | super::FileTreeEvent::ToggleFavorite(_) => {}
             })
             .detach();
         });
@@ -2197,7 +2330,6 @@ mod tests {
     #[test]
     fn tree_drop_rejects_cross_workspace_and_noop_targets() {
         let drag = super::TreeDrag {
-            logical: false,
             workspace: "one".into(),
             path: aero_core::WorkspacePath::new("dir/n.md").unwrap(),
             directory: false,

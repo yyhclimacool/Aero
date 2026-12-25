@@ -1540,13 +1540,15 @@ impl Editor {
             self.restyle_presenter(key, cx);
             return;
         }
-        let markup = if self.conceal_focused(cx) {
+        let range = focused.range.clone();
+        let mut markup = if self.conceal_focused(cx) {
             let text = textarea.read(cx).value().to_string();
             let analysis = aero_core::markup::analyze(&text);
             self.presenter_markup(&text, &analysis, &presenter::Extra::default(), cx)
         } else {
             gpui_kit::base::input::Markup::default()
         };
+        markup.styles.extend(self.find_highlights(&range, cx));
         textarea.update(cx, |textarea, cx| textarea.set_markup(markup, cx));
     }
 
