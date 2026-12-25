@@ -176,6 +176,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        files::register_view(cx);
         let state = PersistedState::load(&data_dir);
         let workspace = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -1293,6 +1294,22 @@ impl WorkspaceView {
         );
     }
 
+    fn on_migrate_note_hierarchy(
+        &mut self,
+        _: &MigrateNoteHierarchy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &self.open else { return };
+        self.request_operation(
+            PendingOperation::File(files::Operation::PreviewHierarchy {
+                journal: self.data_dir.join("transactions").join(open.workspace.id()),
+            }),
+            window,
+            cx,
+        );
+    }
+
     fn on_import_note_copy(&mut self, _: &ImportNoteCopy, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &self.open else { return };
         let workspace = open.workspace.clone();
@@ -1555,6 +1572,17 @@ impl WorkspaceView {
             self.rename_pending = false;
             return;
         };
+        if old != target {
+            let journal = self.data_dir.join("transactions").join(open.workspace.id());
+            self.rename_pending = false;
+            self.execute_file_operation(
+                files::Operation::MovePath { from: old, to: target, journal },
+                diagnostic,
+                window,
+                cx,
+            );
+            return;
+        }
         let editors: Vec<_> = open.editors().cloned().collect();
         // Include tabs opened after preparation. Either all editors are frozen, or none are.
         for editor in &editors {
@@ -1811,7 +1839,10 @@ impl WorkspaceView {
         let is_history = self.pending_operation.as_ref().is_some_and(|q| {
             matches!(
                 &q.operation,
-                PendingOperation::File(files::Operation::Transaction { direction: Some(_), .. })
+                PendingOperation::File(
+                    files::Operation::Transaction { direction: Some(_), .. }
+                        | files::Operation::PathTransaction { direction: Some(_), .. }
+                )
             )
         });
         if editors.iter().any(|e| {
@@ -2638,6 +2669,7 @@ impl Render for WorkspaceView {
                     .on_action(cx.listener(Self::on_close_workspace))
                     .on_action(cx.listener(Self::on_new_note))
                     .on_action(cx.listener(Self::on_import_note_copy))
+                    .on_action(cx.listener(Self::on_migrate_note_hierarchy))
                     .on_action(cx.listener(Self::on_open_daily))
                     .on_action(cx.listener(Self::on_delete_note))
                     .on_action(cx.listener(Self::on_trash_note))
@@ -2801,8 +2833,18 @@ fn moved_path(
     if path == from {
         return to.clone();
     }
-    if directory && let Some(rest) = path.as_str().strip_prefix(&format!("{from}/")) {
-        return WorkspacePath::new(&format!("{to}/{rest}")).expect("mapped workspace path");
+    let roots = if directory {
+        vec![(from.clone(), to.clone())]
+    } else {
+        [from.children_dir().zip(to.children_dir()), from.assets_dir().zip(to.assets_dir())]
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    for (old, new) in roots {
+        if let Some(rest) = path.as_str().strip_prefix(&format!("{old}/")) {
+            return WorkspacePath::new(&format!("{new}/{rest}")).expect("mapped workspace path");
+        }
     }
     path.clone()
 }
@@ -3427,6 +3469,126 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn hierarchy_move_retargets_unloaded_tabs_and_favorites_in_other_windows(cx: &mut TestAppContext) {
+        let (dir, data, first) = open(cx, Some("parent\n"));
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        std::fs::write(dir.path().join("a/child.md"), "child\n").unwrap();
+        std::fs::write(dir.path().join("b.md"), "other\n").unwrap();
+        let first_window = cx.windows()[0];
+        {
+            let visual = &mut VisualTestContext::from_window(first_window, cx);
+            first.update_in(visual, |w, window, cx| {
+                w.open_note(WorkspacePath::new("b.md").unwrap(), window, cx);
+                w.toggle_favorite(WorkspacePath::new("a.md").unwrap(), cx);
+            });
+        }
+        cx.run_until_parked();
+        let root = dir.path().to_path_buf();
+        let data_dir = data.path().to_path_buf();
+        let (second, cx) =
+            cx.add_window_view(move |window, cx| WorkspaceView::new(Some(root), data_dir, window, cx));
+        cx.run_until_parked();
+        let cx = &mut VisualTestContext::from_window(first_window, cx);
+        first.update_in(cx, |w, window, cx| {
+            w.move_entry(
+                WorkspacePath::new("a.md").unwrap(),
+                WorkspacePath::new("new.md").unwrap(),
+                window,
+                cx,
+            );
+        });
+        wait_until(cx, |cx| cx.update(|_, cx| !first.read(cx).rename_pending));
+        cx.update(|_, cx| {
+            let other = second.read(cx);
+            assert!(
+                other
+                    .open
+                    .as_ref()
+                    .unwrap()
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.path(cx).is_some_and(|path| path.as_str() == "new.md"))
+            );
+            assert_eq!(other.favorites(), vec![WorkspacePath::new("new.md").unwrap()]);
+            other.open.as_ref().unwrap().search.read(cx).close_blocking();
+            first.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking();
+        });
+        assert!(dir.path().join("new/child.md").is_file());
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_migration_requires_confirmation_and_retargets_editor_through_undo_redo(
+        cx: &mut TestAppContext,
+    ) {
+        let id = aero_core::identity::new_document_id();
+        let parent_bytes = format!("---\naero: {{id: {id}}}\n---\n[child](child.md)\n");
+        let (dir, _data, workspace) = open(cx, Some(&parent_bytes));
+        let child_bytes = format!("---\naero: {{parent: {id}, order: 1024}}\n---\n[parent](a.md)\n");
+        std::fs::write(dir.path().join("child.md"), &child_bytes).unwrap();
+        let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+        cx.update(|window, cx| {
+            window
+                .replace_root(cx, |window, cx| gpui_kit::component::Root::new(workspace.clone(), window, cx))
+        });
+        workspace
+            .update_in(cx, |w, window, cx| w.open_note(WorkspacePath::new("child.md").unwrap(), window, cx));
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| {
+                workspace
+                    .read(cx)
+                    .open
+                    .as_ref()
+                    .unwrap()
+                    .editor()
+                    .is_some_and(|editor| editor.read(cx).path().as_str() == "child.md")
+            })
+        });
+        let editor = cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editor().unwrap().clone());
+        let preview = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.dispatch_action(Box::new(crate::actions::MigrateNoteHierarchy), cx)
+            });
+            wait_until(cx, |cx| {
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                cx.debug_bounds("hierarchy-confirm").is_some()
+            });
+        };
+        preview(cx);
+        assert_eq!(std::fs::read_to_string(dir.path().join("child.md")).unwrap(), child_bytes);
+        assert!(!dir.path().join("a").exists());
+        let cancel = cx.debug_bounds("hierarchy-cancel").unwrap().center();
+        cx.simulate_click(cancel, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert!(!dir.path().join("a").exists());
+        preview(cx);
+        let confirm = cx.debug_bounds("hierarchy-confirm").unwrap().center();
+        cx.simulate_click(confirm, gpui_kit::Modifiers::default());
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| {
+                !workspace.read(cx).session_busy() && editor.read(cx).path().as_str() == "a/child.md"
+            })
+        });
+        assert!(!editor.read_with(cx, |editor, _| editor.is_deleted()));
+        let token = editor.read_with(cx, |editor, _| editor.history_transaction(false).unwrap().to_owned());
+        workspace.update_in(cx, |w, window, cx| w.request_history(&token, false, window, cx));
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| {
+                !workspace.read(cx).session_busy() && editor.read(cx).path().as_str() == "child.md"
+            })
+        });
+        assert_eq!(std::fs::read_to_string(dir.path().join("child.md")).unwrap(), child_bytes);
+        assert!(!dir.path().join("a").exists());
+        workspace.update_in(cx, |w, window, cx| w.request_history(&token, true, window, cx));
+        wait_until(cx, |cx| {
+            cx.update(|_, cx| {
+                !workspace.read(cx).session_busy() && editor.read(cx).path().as_str() == "a/child.md"
+            })
+        });
+        assert_eq!(workspace.read_with(cx, |w, _| w.open.as_ref().unwrap().tabs.len()), 2);
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().search.read(cx).close_blocking());
+    }
+
+    #[gpui_kit::test]
     fn undo_child_creation_closes_removed_tab_and_parent_can_redo(cx: &mut TestAppContext) {
         let parent_id = aero_core::identity::new_document_id();
         let original = format!("---\naero: {{id: {parent_id}}}\n---\n\nbefore\n\n/子文档\n\nafter\n");
@@ -3443,8 +3605,9 @@ mod tests {
         let ordered = sibling("Z", ", order: 2048");
         let legacy2 = sibling("Note 2", "");
         let legacy10 = sibling("Note 10", "");
+        std::fs::create_dir(dir.path().join("a")).unwrap();
         for (name, body) in [("ordered.md", &ordered), ("legacy2.md", &legacy2), ("legacy10.md", &legacy10)] {
-            std::fs::write(dir.path().join(name), body).unwrap();
+            std::fs::write(dir.path().join("a").join(name), body).unwrap();
         }
         std::fs::write(dir.path().join("b.md"), "unrelated\n").unwrap();
         workspace.update_in(cx, |w, window, cx| {
@@ -3477,24 +3640,24 @@ mod tests {
         let child_path = child.read_with(cx, |e, _| e.path().clone());
         let created_parent = std::fs::read(dir.path().join("a.md")).unwrap();
         let created_child = std::fs::read(dir.path().join(child_path.as_str())).unwrap();
-        let created_legacy2 = std::fs::read(dir.path().join("legacy2.md")).unwrap();
-        let created_legacy10 = std::fs::read(dir.path().join("legacy10.md")).unwrap();
+        let created_legacy2 = std::fs::read(dir.path().join("a/legacy2.md")).unwrap();
+        let created_legacy10 = std::fs::read(dir.path().join("a/legacy10.md")).unwrap();
         let relation_order = |bytes: &[u8]| {
             let doc = aero_core::Document::from_bytes(bytes).unwrap();
             aero_core::identity::read(&doc).unwrap().order.unwrap()
         };
-        assert_eq!(std::fs::read(dir.path().join("ordered.md")).unwrap(), ordered.as_bytes());
+        assert_eq!(std::fs::read(dir.path().join("a/ordered.md")).unwrap(), ordered.as_bytes());
         assert_eq!(relation_order(&created_legacy2), 3072);
         assert_eq!(relation_order(&created_legacy10), 4096);
         assert_eq!(relation_order(&created_child), 5120);
-        assert_eq!(child_path.as_str(), "未命名.md");
-        let selector = "file-tree-note:未命名.md";
+        assert_eq!(child_path.as_str(), "a/未命名.md");
+        let selector = "file-tree-note:a/未命名.md";
         wait_until(cx, |cx| {
             cx.update(|window, cx| window.draw(cx).clear(cx));
             cx.debug_bounds(selector).is_some()
         });
         let mut row = |name| cx.debug_bounds(name).unwrap();
-        assert!(row("file-tree-note:legacy10.md").bottom() <= row(selector).top());
+        assert!(row("file-tree-note:a/legacy10.md").bottom() <= row(selector).top());
         cx.update(|_, cx| {
             let open = workspace.read(cx).open.as_ref().unwrap();
             assert!(open.tree.read(cx).shows_documents());
@@ -3508,8 +3671,8 @@ mod tests {
         wait_until(cx, |cx| cx.update(|_, cx| !workspace.read(cx).session_busy()));
         assert!(!dir.path().join(child_path.as_str()).exists());
         assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), original);
-        assert_eq!(std::fs::read(dir.path().join("legacy2.md")).unwrap(), legacy2.as_bytes());
-        assert_eq!(std::fs::read(dir.path().join("legacy10.md")).unwrap(), legacy10.as_bytes());
+        assert_eq!(std::fs::read(dir.path().join("a/legacy2.md")).unwrap(), legacy2.as_bytes());
+        assert_eq!(std::fs::read(dir.path().join("a/legacy10.md")).unwrap(), legacy10.as_bytes());
         cx.update(|_, cx| {
             let open = workspace.read(cx).open.as_ref().unwrap();
             assert_eq!(open.tabs.len(), 2, "undo removes only the internally deleted child tab");
@@ -3524,8 +3687,8 @@ mod tests {
         wait_until(cx, |cx| cx.update(|_, cx| !workspace.read(cx).session_busy()));
         assert_eq!(std::fs::read(dir.path().join("a.md")).unwrap(), created_parent);
         assert_eq!(std::fs::read(dir.path().join(child_path.as_str())).unwrap(), created_child);
-        assert_eq!(std::fs::read(dir.path().join("legacy2.md")).unwrap(), created_legacy2);
-        assert_eq!(std::fs::read(dir.path().join("legacy10.md")).unwrap(), created_legacy10);
+        assert_eq!(std::fs::read(dir.path().join("a/legacy2.md")).unwrap(), created_legacy2);
+        assert_eq!(std::fs::read(dir.path().join("a/legacy10.md")).unwrap(), created_legacy10);
         assert_eq!(std::fs::read_to_string(dir.path().join("b.md")).unwrap(), "unrelated\n");
         cx.update(|_, cx| {
             let open = workspace.read(cx).open.as_ref().unwrap();

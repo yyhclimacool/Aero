@@ -132,7 +132,7 @@ impl RenamePlan {
             after.insert(relocated(&path, &from, &to, directory), after_title, &aliases);
             observed.push((path, stamp));
         }
-        let after_files = files.iter().map(|p| relocated(p, &from, &to, directory)).collect::<Vec<_>>();
+        let after_files = files.iter().map(|p| relocated_file(p, &from, &to, directory)).collect::<Vec<_>>();
         let context = RewriteContext {
             from: &from,
             to: &to,
@@ -144,6 +144,7 @@ impl RenamePlan {
             after_files: &after_files,
             attachments: crate::attachments::Catalog::new(files.clone()),
             after_attachments: crate::attachments::Catalog::new(after_files.clone()),
+            mapping: None,
         };
         let mut changes = Vec::new();
         let mut links_changed = 0;
@@ -279,7 +280,7 @@ impl RenamePlan {
                 let mut expected_files: Vec<_> = self
                     .files
                     .iter()
-                    .map(|path| relocated(path, &self.from, &self.to, self.directory))
+                    .map(|path| relocated_file(path, &self.from, &self.to, self.directory))
                     .collect();
                 expected_files.sort();
                 if self.workspace.notes()? != expected
@@ -357,6 +358,329 @@ impl RenamePlan {
     }
 }
 
+/// A staged path operation. Preparing it never changes the workspace.
+#[derive(Clone)]
+pub struct PathPlan {
+    changes: Vec<crate::transaction::FileChange>,
+    directories: Vec<crate::transaction::DirectoryChange>,
+    moves: std::collections::BTreeMap<WorkspacePath, WorkspacePath>,
+    notes_before: Vec<WorkspacePath>,
+    notes_after: Vec<WorkspacePath>,
+    folders_before: Vec<WorkspacePath>,
+    folders_after: Vec<WorkspacePath>,
+    files_before: Vec<WorkspacePath>,
+    files_after: Vec<WorkspacePath>,
+    inventories_before: Vec<(WorkspacePath, Vec<WorkspacePath>)>,
+    inventories_after: Vec<(WorkspacePath, Vec<WorkspacePath>)>,
+}
+
+fn inventory(workspace: &Workspace, root: &WorkspacePath) -> Result<Vec<WorkspacePath>, String> {
+    workspace.validate_local_path(root).map_err(|e| e.to_string())?;
+    if !workspace.fs_path(root).exists() {
+        return Ok(Vec::new());
+    }
+    let mut pending = vec![workspace.fs_path(root)];
+    let mut paths = Vec::new();
+    while let Some(path) = pending.pop() {
+        let relative = WorkspacePath::from_fs(workspace.root(), &path).map_err(|e| e.to_string())?;
+        workspace.validate_local_path(&relative).map_err(|e| e.to_string())?;
+        let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
+                pending.push(entry.map_err(|e| e.to_string())?.path());
+            }
+        } else if !metadata.is_file() {
+            return Err("子目录包含不支持的文件类型".into());
+        }
+        paths.push(relative);
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+pub fn map_path(
+    path: &WorkspacePath,
+    mapping: &std::collections::BTreeMap<WorkspacePath, WorkspacePath>,
+) -> WorkspacePath {
+    let mut rules: Vec<_> = mapping.iter().collect();
+    rules.sort_by_key(|(from, _)| std::cmp::Reverse(from.as_str().len()));
+    for (from, to) in rules {
+        let mapped = relocated(path, from, to, !from.is_note());
+        if &mapped != path {
+            return mapped;
+        }
+    }
+    path.clone()
+}
+
+impl PathPlan {
+    pub fn prepare(
+        workspace: &Workspace,
+        mapping: std::collections::BTreeMap<WorkspacePath, WorkspacePath>,
+        patches: Vec<crate::transaction::FileChange>,
+    ) -> Result<Self, String> {
+        use crate::transaction::{DirectoryChange, FileChange};
+        use std::collections::{BTreeMap, BTreeSet};
+        let notes_before = workspace.notes().map_err(|e| e.to_string())?;
+        let files_before = file_catalog(workspace).map_err(|e| e.to_string())?;
+        let mut files: BTreeSet<_> = files_before.iter().cloned().collect();
+        let mut roots = BTreeSet::new();
+        let folders_before = workspace.folders().map_err(|e| e.to_string())?;
+        let mut folders: BTreeSet<_> = folders_before.iter().cloned().collect();
+        for (from, to) in &mapping {
+            if from == to {
+                continue;
+            }
+            workspace.validate_local_path(from).map_err(|e| e.to_string())?;
+            workspace.validate_local_path(to).map_err(|e| e.to_string())?;
+            if to.as_str().split('/').any(|part| part.starts_with('.') || part.ends_with(".assets")) {
+                return Err("笔记不能移入隐藏或附件目录".into());
+            }
+            let companions = if from.is_note() {
+                if !notes_before.contains(from) || !to.is_note() {
+                    return Err("只能移动可见的 Markdown 笔记".into());
+                }
+                [from.children_dir(), from.assets_dir()].into_iter().flatten().collect::<Vec<_>>()
+            } else {
+                vec![from.clone()]
+            };
+            for root in companions {
+                roots.insert(root.clone());
+                roots.insert(map_path(&root, &mapping));
+                if to.as_str().starts_with(&format!("{root}/")) {
+                    return Err("不能把父笔记移入自己的子目录".into());
+                }
+                let absolute = workspace.fs_path(&root);
+                if !absolute.exists() {
+                    continue;
+                }
+                let mut pending = vec![absolute];
+                while let Some(path) = pending.pop() {
+                    let relative =
+                        WorkspacePath::from_fs(workspace.root(), &path).map_err(|e| e.to_string())?;
+                    workspace.validate_local_path(&relative).map_err(|e| e.to_string())?;
+                    let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+                    if meta.is_dir() {
+                        folders.insert(relative);
+                        for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
+                            pending.push(entry.map_err(|e| e.to_string())?.path());
+                        }
+                    } else if meta.is_file() {
+                        files.insert(relative);
+                    } else {
+                        return Err("子目录包含符号链接或不支持的文件，移动已拒绝".into());
+                    }
+                }
+            }
+        }
+        let before_files: Vec<_> = files.iter().cloned().collect();
+        let mut after_files: Vec<_> = files.iter().map(|path| map_file(path, &mapping)).collect();
+        after_files.sort();
+        let mut targets = BTreeSet::new();
+        for path in &after_files {
+            if !targets.insert(path.as_str().to_lowercase()) {
+                return Err("目标路径冲突，未覆盖已有文件".into());
+            }
+        }
+        for folder in &folders {
+            if !targets.insert(map_path(folder, &mapping).as_str().to_lowercase()) {
+                return Err("目录或文件目标路径冲突".into());
+            }
+        }
+        let mut before = Resolver::new();
+        let mut after = Resolver::new();
+        for path in &notes_before {
+            let (doc, _) = workspace.read(path).map_err(|e| e.to_string())?;
+            before.insert(path.clone(), Some(&doc.title_or(path.stem())), &doc.front_matter_aliases());
+            let mapped = map_path(path, &mapping);
+            after.insert(
+                mapped,
+                doc.front_matter_title().map(|(_, title)| title).as_deref(),
+                &doc.front_matter_aliases(),
+            );
+        }
+        let anchor = notes_before.first().cloned().unwrap_or(WorkspacePath::new("unused.md").unwrap());
+        let context = RewriteContext {
+            from: &anchor,
+            to: &anchor,
+            directory: false,
+            new_title: None,
+            before: &before,
+            after: &after,
+            files: &before_files,
+            after_files: &after_files,
+            attachments: crate::attachments::Catalog::new(before_files.clone()),
+            after_attachments: crate::attachments::Catalog::new(after_files.clone()),
+            mapping: Some(&mapping),
+        };
+        let patches: BTreeMap<_, _> = patches.into_iter().map(|patch| (patch.path.clone(), patch)).collect();
+        let mut changes: BTreeMap<WorkspacePath, FileChange> = BTreeMap::new();
+        let mut moves = BTreeMap::new();
+        for path in files {
+            let (bytes, _) = workspace.read_bytes(&path).map_err(|e| e.to_string())?;
+            let patched = if let Some(patch) = patches.get(&path) {
+                if patch.before.as_deref() != Some(bytes.as_slice()) {
+                    return Err(format!("文件版本已变化：{path}"));
+                }
+                patch.after.clone().ok_or("路径操作不能删除补丁中的笔记")?
+            } else {
+                bytes.clone()
+            };
+            let rewritten = if notes_before.contains(&path) {
+                context.rewrite(&patched, &path).map_err(|e| e.to_string())?.0
+            } else {
+                patched
+            };
+            let target = map_file(&path, &mapping);
+            workspace.validate_local_path(&target).map_err(|e| e.to_string())?;
+            if target != path {
+                if workspace.exists(&target) {
+                    return Err(format!("目标已存在：{target}"));
+                }
+                moves.insert(path.clone(), target.clone());
+                changes.insert(path.clone(), FileChange { path, before: Some(bytes), after: None });
+                if changes
+                    .insert(target.clone(), FileChange { path: target, before: None, after: Some(rewritten) })
+                    .is_some()
+                {
+                    return Err("路径相互覆盖，迁移已拒绝".into());
+                }
+            } else {
+                changes
+                    .insert(path.clone(), FileChange { path, before: Some(bytes), after: Some(rewritten) });
+            }
+        }
+        let mut directories = BTreeMap::new();
+        for folder in &folders {
+            let target = map_path(folder, &mapping);
+            if &target != folder {
+                if workspace.fs_path(&target).exists() {
+                    return Err(format!("目标子目录已存在：{target}"));
+                }
+                directories.insert(
+                    folder.clone(),
+                    DirectoryChange { path: folder.clone(), before: true, after: false },
+                );
+                directories
+                    .insert(target.clone(), DirectoryChange { path: target, before: false, after: true });
+            }
+        }
+        let final_paths: Vec<_> = changes
+            .values()
+            .filter(|change| change.after.is_some())
+            .map(|change| change.path.clone())
+            .chain(
+                directories
+                    .values()
+                    .filter(|directory| directory.after)
+                    .map(|directory| directory.path.clone()),
+            )
+            .collect();
+        for path in &final_paths {
+            let mut dir = path.parent();
+            while !dir.is_empty() {
+                let path = WorkspacePath::new(dir).map_err(|e| e.to_string())?;
+                if !workspace.fs_path(&path).exists() {
+                    directories.entry(path.clone()).or_insert(DirectoryChange {
+                        path,
+                        before: false,
+                        after: true,
+                    });
+                }
+                dir = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+        }
+        let mut notes_after: Vec<_> = notes_before.iter().map(|path| map_path(path, &mapping)).collect();
+        notes_after.sort();
+        let mut folders_after: BTreeSet<_> =
+            folders_before.iter().map(|path| map_path(path, &mapping)).collect();
+        for dir in directories.values() {
+            if !dir.after {
+                folders_after.remove(&dir.path);
+            } else if !dir
+                .path
+                .as_str()
+                .split('/')
+                .any(|part| part.starts_with('.') || part.ends_with(".assets"))
+                && (after_files.iter().any(|file| file.as_str().starts_with(&format!("{}/", dir.path)))
+                    || folders_after
+                        .iter()
+                        .any(|folder| folder.as_str().starts_with(&format!("{}/", dir.path))))
+            {
+                folders_after.insert(dir.path.clone());
+            }
+        }
+        let inventories_before = roots
+            .iter()
+            .map(|root| Ok((root.clone(), inventory(workspace, root)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut all_after: BTreeSet<_> =
+            after_files.iter().cloned().chain(folders.iter().map(|path| map_path(path, &mapping))).collect();
+        for dir in directories.values() {
+            if dir.after {
+                all_after.insert(dir.path.clone());
+            } else {
+                all_after.remove(&dir.path);
+            }
+        }
+        let inventories_after = roots
+            .into_iter()
+            .map(|root| {
+                let entries = all_after
+                    .iter()
+                    .filter(|path| *path == &root || path.as_str().starts_with(&format!("{root}/")))
+                    .cloned()
+                    .collect();
+                (root, entries)
+            })
+            .collect();
+        let mut files_after: Vec<_> = files_before.iter().map(|path| map_file(path, &mapping)).collect();
+        files_after.sort();
+        Ok(Self {
+            changes: changes.into_values().collect(),
+            directories: directories.into_values().collect(),
+            moves,
+            notes_before,
+            notes_after,
+            folders_before,
+            folders_after: folders_after.into_iter().collect(),
+            files_before,
+            files_after,
+            inventories_before,
+            inventories_after,
+        })
+    }
+
+    pub fn moves(&self) -> &std::collections::BTreeMap<WorkspacePath, WorkspacePath> {
+        &self.moves
+    }
+    pub fn changes(&self) -> &[crate::transaction::FileChange] {
+        &self.changes
+    }
+    pub fn directories(&self) -> &[crate::transaction::DirectoryChange] {
+        &self.directories
+    }
+    pub fn validate(&self, workspace: &Workspace, after: bool) -> Result<(), String> {
+        let notes = workspace.notes().map_err(|e| e.to_string())?;
+        let folders = workspace.folders().map_err(|e| e.to_string())?;
+        let files = file_catalog(workspace).map_err(|e| e.to_string())?;
+        if files != *if after { &self.files_after } else { &self.files_before } {
+            return Err("文件目录在预览后变化".into());
+        }
+        for (root, expected) in if after { &self.inventories_after } else { &self.inventories_before } {
+            if inventory(workspace, root)? != *expected {
+                return Err(format!("子目录在预览后变化：{root}"));
+            }
+        }
+        if notes != (if after { &self.notes_after } else { &self.notes_before }).clone()
+            || folders != (if after { &self.folders_after } else { &self.folders_before }).clone()
+        {
+            return Err("目录或忽略规则在准备后变化，操作已停止".into());
+        }
+        Ok(())
+    }
+}
+
 fn resolves_to(resolver: &Resolver, target: &str, dir: &str, path: &WorkspacePath) -> bool {
     matches!(resolver.resolve(target, None, dir), Resolution::Resolved { path: p, .. } if &p == path)
 }
@@ -415,6 +739,33 @@ fn retitled(bytes: &[u8], title: &str) -> Result<Vec<u8>, RenameError> {
     Ok(result)
 }
 
+fn relocated_file(
+    path: &WorkspacePath,
+    from: &WorkspacePath,
+    to: &WorkspacePath,
+    directory: bool,
+) -> WorkspacePath {
+    if !directory && from.children_dir().as_ref() == Some(path) {
+        return path.clone();
+    }
+    relocated(path, from, to, directory)
+}
+
+fn map_file(
+    path: &WorkspacePath,
+    mapping: &std::collections::BTreeMap<WorkspacePath, WorkspacePath>,
+) -> WorkspacePath {
+    let mut rules: Vec<_> = mapping.iter().collect();
+    rules.sort_by_key(|(from, _)| std::cmp::Reverse(from.as_str().len()));
+    for (from, to) in rules {
+        let target = relocated_file(path, from, to, !from.is_note());
+        if &target != path {
+            return target;
+        }
+    }
+    path.clone()
+}
+
 fn relocated(
     path: &WorkspacePath,
     from: &WorkspacePath,
@@ -424,12 +775,21 @@ fn relocated(
     if path == from {
         return to.clone();
     }
-    let roots =
-        if directory { Some((from.clone(), to.clone())) } else { from.assets_dir().zip(to.assets_dir()) };
-    if let Some((old, new)) = roots
-        && let Some(rest) = path.as_str().strip_prefix(&format!("{old}/"))
-    {
-        return WorkspacePath::new(&format!("{new}/{rest}")).expect("mapped workspace path");
+    let roots = if directory {
+        vec![(from.clone(), to.clone())]
+    } else {
+        [from.assets_dir().zip(to.assets_dir()), from.children_dir().zip(to.children_dir())]
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+    for (old, new) in roots {
+        if path == &old {
+            return new;
+        }
+        if let Some(rest) = path.as_str().strip_prefix(&format!("{old}/")) {
+            return WorkspacePath::new(&format!("{new}/{rest}")).expect("mapped workspace path");
+        }
     }
     path.clone()
 }
@@ -465,14 +825,22 @@ struct RewriteContext<'a> {
     after_files: &'a [WorkspacePath],
     attachments: crate::attachments::Catalog,
     after_attachments: crate::attachments::Catalog,
+    mapping: Option<&'a std::collections::BTreeMap<WorkspacePath, WorkspacePath>>,
 }
 
 impl RewriteContext<'_> {
+    fn relocated(&self, path: &WorkspacePath) -> WorkspacePath {
+        self.mapping.map_or_else(
+            || relocated_file(path, self.from, self.to, self.directory),
+            |map| map_file(path, map),
+        )
+    }
+
     fn rewrite(&self, bytes: &[u8], source: &WorkspacePath) -> Result<(Vec<u8>, usize), RenameError> {
         let bom = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
         let text = std::str::from_utf8(&bytes[bom..])
             .map_err(|_| RenameError::Invalid(format!("{source}: 非 UTF-8")))?;
-        let new_source = relocated(source, self.from, self.to, self.directory);
+        let new_source = self.relocated(source);
         let mut edits = Vec::new();
         for span in links::scan_for_rename(text) {
             if span.target.is_empty() {
@@ -486,7 +854,7 @@ impl RewriteContext<'_> {
                 self.before.resolve(&span.target, None, source.parent())
             };
             let Resolution::Resolved { path, .. } = resolved else { continue };
-            let desired = relocated(&path, self.from, self.to, self.directory);
+            let desired = self.relocated(&path);
             let replacement = if attachment {
                 if matches!(self.after_attachments.resolve(&span.target, &new_source), Resolution::Resolved { path, .. } if path == desired)
                 {
@@ -539,7 +907,7 @@ impl RewriteContext<'_> {
             let split = url.find(['#', '?']).unwrap_or(url.len());
             let Some(decoded) = decode_path(&url[..split]) else { return false };
             let Some(path) = resolve_file(&decoded, source.parent(), self.files) else { return false };
-            let desired = relocated(&path, self.from, self.to, self.directory);
+            let desired = self.relocated(&path);
             resolve_file(&decoded, new_source.parent(), self.after_files).as_ref() != Some(&desired)
         };
         let destinations = if crate::markdown_links::link_targets(text).iter().any(|url| needs_rewrite(url)) {
@@ -559,7 +927,7 @@ impl RewriteContext<'_> {
             let split = url.find(['#', '?']).unwrap_or(url.len());
             let Some(decoded) = decode_path(&url[..split]) else { continue };
             let Some(path) = resolve_file(&decoded, source.parent(), self.files) else { continue };
-            let desired = relocated(&path, self.from, self.to, self.directory);
+            let desired = self.relocated(&path);
             if resolve_file(&decoded, new_source.parent(), self.after_files).as_ref() == Some(&desired) {
                 continue;
             }
@@ -691,6 +1059,89 @@ mod tests {
         }
         let workspace = Workspace::open(dir.path()).unwrap();
         (dir, workspace)
+    }
+
+    #[test]
+    fn disk_hierarchy_rename_moves_the_paired_subtree_and_assets_and_rewrites_links() {
+        let (dir, workspace) = setup(&[
+            ("parent.md", "[child](parent/child.md)\n"),
+            ("parent/child.md", "[parent](../parent.md) ![image](child.assets/image.png)\n"),
+            ("parent/child.assets/image.png", "image"),
+            ("parent/child/grand.md", "[[parent/child]]\n"),
+            ("parent.assets/p.png", "parent image"),
+            ("source.md", "[grand](parent/child/grand.md)\n"),
+        ]);
+        std::fs::create_dir_all(dir.path().join("parent/empty")).unwrap();
+        RenamePlan::prepare(&workspace, path("parent.md"), path("new.md")).unwrap().execute().unwrap();
+        assert!(!dir.path().join("parent").exists());
+        assert!(dir.path().join("new/empty").is_dir());
+        assert!(dir.path().join("new/child.assets/image.png").is_file());
+        assert!(dir.path().join("new.assets/p.png").is_file());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("source.md")).unwrap(),
+            "[grand](new/child/grand.md)\n"
+        );
+        assert!(std::fs::read_to_string(dir.path().join("new/child.md")).unwrap().contains("../new.md"));
+    }
+
+    #[test]
+    fn path_plan_tracks_new_ancestors_of_empty_directory_moves() {
+        let (dir, workspace) = setup(&[("note.md", "body")]);
+        std::fs::create_dir(dir.path().join("empty")).unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let plan = PathPlan::prepare(
+            &workspace,
+            std::collections::BTreeMap::from([(path("empty"), path("new/empty"))]),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(plan.directories().iter().any(|dir| dir.path == path("new")));
+        crate::transaction::Transaction::prepare_paths(
+            &workspace,
+            journal.path(),
+            plan.changes().to_vec(),
+            plan.directories(),
+        )
+        .unwrap()
+        .commit(&workspace)
+        .unwrap();
+        plan.validate(&workspace, true).unwrap();
+        crate::transaction::Transaction::prepare_paths(
+            &workspace,
+            journal.path(),
+            plan.changes().iter().map(crate::transaction::FileChange::reverse).collect(),
+            &plan.directories().iter().map(crate::transaction::DirectoryChange::reverse).collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .commit(&workspace)
+        .unwrap();
+        assert!(!dir.path().join("new").exists());
+        assert!(dir.path().join("empty").is_dir());
+    }
+
+    #[test]
+    fn path_plan_rejects_new_hidden_resources_after_preview() {
+        let (dir, workspace) =
+            setup(&[("parent.md", "body"), ("parent/child.md", "child"), ("source.md", "unchanged")]);
+        let plan = PathPlan::prepare(
+            &workspace,
+            std::collections::BTreeMap::from([(path("parent.md"), path("new.md"))]),
+            Vec::new(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("parent/.external"), b"keep").unwrap();
+        assert!(plan.validate(&workspace, false).is_err());
+        assert_eq!(std::fs::read(dir.path().join("parent/.external")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn disk_hierarchy_rename_rejects_child_directory_collisions_and_self_descendants() {
+        let (dir, workspace) =
+            setup(&[("parent.md", "body"), ("parent/child.md", "child"), ("new/unrelated.md", "keep")]);
+        assert!(RenamePlan::prepare(&workspace, path("parent.md"), path("new.md")).is_err());
+        assert!(RenamePlan::prepare(&workspace, path("parent.md"), path("parent/nested.md")).is_err());
+        assert!(dir.path().join("parent/child.md").is_file());
+        assert!(dir.path().join("new/unrelated.md").is_file());
     }
 
     #[test]

@@ -71,6 +71,11 @@ impl WorkspacePath {
         self.0.rsplit_once('/').map_or("", |(d, _)| d)
     }
 
+    /// 与父笔记配对的子笔记目录，如 `foo.md` 对应 `foo/`。
+    pub fn children_dir(&self) -> Option<WorkspacePath> {
+        self.is_note().then(|| WorkspacePath(self.0.strip_suffix(".md").unwrap().to_owned()))
+    }
+
     /// 该笔记的附件目录 `<note>.assets/`（5.4）
     pub fn assets_dir(&self) -> Option<WorkspacePath> {
         self.is_note().then(|| WorkspacePath(format!("{}.assets", self.0.strip_suffix(".md").unwrap())))
@@ -407,20 +412,27 @@ impl Workspace {
         // create-only 发布新路径，目标在预检后被创建也不会被覆盖。
         // 同一文件系统用硬链接；跨设备（EXDEV）退回复制，调用方随后删掉源文件。
         publish_file(&src, &dst).map_err(io_err(&dst))?;
-        let assets = from
-            .assets_dir()
-            .zip(to.assets_dir())
-            .map(|(a, b)| (self.fs_path(&a), self.fs_path(&b)))
-            .filter(|(a, _)| a.is_dir());
-        if let Some((a, b)) = &assets
-            && let Err(error) = move_path(a, b, true)
-        {
-            let _ = fs::remove_file(&dst);
-            return Err(io_err(a)(error));
+        let companions: Vec<_> =
+            [from.assets_dir().zip(to.assets_dir()), from.children_dir().zip(to.children_dir())]
+                .into_iter()
+                .flatten()
+                .map(|(a, b)| (self.fs_path(&a), self.fs_path(&b)))
+                .filter(|(a, _)| a.is_dir())
+                .collect();
+        let mut moved = Vec::new();
+        for (a, b) in &companions {
+            if let Err(error) = move_path(a, b, true) {
+                for &(a, b) in moved.iter().rev() {
+                    move_path(b, a, true).map_err(io_err(b))?;
+                }
+                fs::remove_file(&dst).map_err(io_err(&dst))?;
+                return Err(io_err(a)(error));
+            }
+            moved.push((a, b));
         }
         if let Err(error) = fs::remove_file(&src) {
-            if let Some((a, b)) = assets {
-                move_path(&b, &a, true).map_err(io_err(&b))?;
+            for (a, b) in companions.iter().rev() {
+                move_path(b, a, true).map_err(io_err(b))?;
             }
             fs::remove_file(&dst).map_err(io_err(&dst))?;
             return Err(io_err(&src)(error));
@@ -443,16 +455,25 @@ impl Workspace {
             return Err(WorkspaceError::InvalidPath(from.to_string()));
         }
         let mut destinations = vec![to.clone()];
-        if meta.is_file()
-            && let Some((a, b)) = from.assets_dir().zip(to.assets_dir())
-        {
-            self.validate_local_path(&a)?;
-            if let Ok(meta) = fs::symlink_metadata(self.fs_path(&a)) {
-                if !meta.is_dir() {
-                    return Err(WorkspaceError::InvalidPath(a.to_string()));
+        if meta.is_file() {
+            for (a, b) in [from.assets_dir().zip(to.assets_dir()), from.children_dir().zip(to.children_dir())]
+                .into_iter()
+                .flatten()
+            {
+                self.validate_local_path(&a)?;
+                if let Ok(meta) = fs::symlink_metadata(self.fs_path(&a)) {
+                    if !meta.is_dir() {
+                        if from.children_dir().as_ref() == Some(&a) {
+                            continue;
+                        }
+                        return Err(WorkspaceError::InvalidPath(a.to_string()));
+                    }
+                    if to.as_str().starts_with(&format!("{a}/")) {
+                        return Err(WorkspaceError::InvalidPath(a.to_string()));
+                    }
+                    self.validate_local_path(&b)?;
+                    destinations.push(b);
                 }
-                self.validate_local_path(&b)?;
-                destinations.push(b);
             }
         }
         for destination in destinations {

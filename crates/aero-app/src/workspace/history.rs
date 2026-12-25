@@ -1,12 +1,20 @@
 //! Session-wide transaction history. File bytes remain the source of truth;
 //! records only connect document undo boundaries across tabs and windows.
 use super::*;
-use aero_core::transaction::FileChange;
+use aero_core::transaction::{DirectoryChange, FileChange};
+use std::collections::BTreeMap;
+
+#[derive(Clone)]
+struct Paths {
+    directories: Vec<DirectoryChange>,
+    moves: BTreeMap<WorkspacePath, WorkspacePath>,
+}
 
 #[derive(Default)]
 struct History {
     records: std::collections::HashMap<(String, String), Vec<FileChange>>,
     latest: std::collections::HashMap<(String, WorkspacePath), (String, bool)>,
+    paths: std::collections::HashMap<(String, String), Paths>,
 }
 impl Global for History {}
 
@@ -36,11 +44,42 @@ pub(super) fn record(
     });
 }
 
+pub(super) fn record_paths(
+    workspace: &str,
+    token: &str,
+    directories: &[DirectoryChange],
+    moves: &BTreeMap<WorkspacePath, WorkspacePath>,
+    direction: Option<bool>,
+    cx: &mut App,
+) {
+    if !cx.has_global::<History>() {
+        cx.set_global(History::default());
+    }
+    if direction.is_none() {
+        cx.update_global::<History, _>(|history, _| {
+            history.paths.insert(
+                (workspace.into(), token.into()),
+                Paths { directories: directories.to_vec(), moves: moves.clone() },
+            );
+        });
+    }
+}
+
 pub(crate) fn attach(workspace: &str, path: &WorkspacePath, doc: &mut aero_core::Document, cx: &App) {
     let Some(history) = cx.try_global::<History>() else { return };
     let Some((token, applied)) = history.latest.get(&(workspace.into(), path.clone())) else { return };
     let Some(changes) = history.records.get(&(workspace.into(), token.clone())) else { return };
     let Some(change) = changes.iter().find(|c| &c.path == path) else { return };
+    let relocated = history.paths.get(&(workspace.into(), token.clone())).and_then(|paths| {
+        let (from, to) =
+            paths.moves.iter().find(|(from, to)| if *applied { *to == path } else { *from == path })?;
+        Some(FileChange {
+            path: path.clone(),
+            before: changes.iter().find(|c| &c.path == from)?.before.clone(),
+            after: changes.iter().find(|c| &c.path == to)?.after.clone(),
+        })
+    });
+    let change = relocated.as_ref().unwrap_or(change);
     if (if *applied { &change.after } else { &change.before }).as_deref() == Some(doc.to_bytes().as_slice()) {
         let after = change
             .after
@@ -100,17 +139,39 @@ impl WorkspaceView {
                 return;
             }
         }
-        self.request_operation(
-            PendingOperation::File(files::Operation::Transaction {
+        let paths = cx
+            .try_global::<History>()
+            .and_then(|h| h.paths.get(&(open.workspace.id().into(), token.into())))
+            .cloned();
+        let changes = if redo { changes } else { changes.iter().map(FileChange::reverse).collect() };
+        let journal = self.data_dir.join("transactions").join(open.workspace.id());
+        let operation = match paths {
+            Some(paths) => files::Operation::PathTransaction {
                 token: token.into(),
-                changes: if redo { changes } else { changes.iter().map(FileChange::reverse).collect() },
+                changes,
+                directories: if redo {
+                    paths.directories
+                } else {
+                    paths.directories.iter().map(DirectoryChange::reverse).collect()
+                },
+                moves: if redo {
+                    paths.moves
+                } else {
+                    paths.moves.into_iter().map(|(from, to)| (to, from)).collect()
+                },
+                direction: Some(redo),
+                plan: None,
+                journal,
+            },
+            None => files::Operation::Transaction {
+                token: token.into(),
+                changes,
                 history_changes: None,
                 direction: Some(redo),
                 open: None,
-                journal: self.data_dir.join("transactions").join(open.workspace.id()),
-            }),
-            window,
-            cx,
-        );
+                journal,
+            },
+        };
+        self.request_operation(PendingOperation::File(operation), window, cx);
     }
 }

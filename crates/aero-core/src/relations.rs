@@ -31,7 +31,10 @@ pub fn rows(notes: &[Note]) -> Vec<Row> {
     let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
     let mut issues = HashMap::new();
     for (index, note) in notes.iter().enumerate() {
-        let mut parent = None;
+        let paired = (!note.path.parent().is_empty()).then(|| format!("{}.md", note.path.parent()));
+        let parent = paired
+            .as_ref()
+            .and_then(|path| notes.iter().position(|note| note.path.as_str().eq_ignore_ascii_case(path)));
         match &note.metadata {
             Err(error) => {
                 issues.insert(index, format!("元数据冲突：{error}"));
@@ -39,36 +42,11 @@ pub fn rows(notes: &[Note]) -> Vec<Row> {
             Ok(meta) => {
                 if meta.id.as_deref().is_some_and(|id| owners[id].len() > 1) {
                     issues.insert(index, "文档 ID 重复".into());
-                } else if let Some(id) = &meta.parent {
-                    match owners.get(id.as_str()).map(Vec::as_slice) {
-                        Some([owner]) => parent = Some(*owner),
-                        Some(_) => {
-                            issues.insert(index, "父文档 ID 重复".into());
-                        }
-                        None => {
-                            issues.insert(index, "父文档缺失".into());
-                        }
-                    }
+                }
+                if meta.parent.is_some() {
+                    issues.insert(index, "旧笔记层级可通过迁移预览整理".into());
                 }
             }
-        }
-        // Detect parent cycles without dropping any document.
-        let mut seen = HashSet::from([index]);
-        let mut ancestor = parent;
-        while let Some(next) = ancestor {
-            if !seen.insert(next) {
-                issues.insert(index, "父子关系成环".into());
-                parent = None;
-                break;
-            }
-            ancestor = notes[next]
-                .metadata
-                .as_ref()
-                .ok()
-                .and_then(|m| m.parent.as_deref())
-                .and_then(|id| owners.get(id))
-                .filter(|group| group.len() == 1)
-                .map(|group| group[0]);
         }
         children.entry(parent).or_default().push(index);
     }
@@ -161,6 +139,8 @@ pub fn child_at(
         return Err("父文档版本已变化，请重新执行".into());
     }
     let (parent_id, edits) = identity::ensure(parent)?;
+    let child_dir = parent_path.children_dir().ok_or("父文档不是 Markdown 笔记")?;
+    workspace.validate_local_path(&child_dir).map_err(|e| e.to_string())?;
     let mut parent = parent.clone();
     let mut observed = Vec::new();
     let mut siblings = Vec::new();
@@ -175,7 +155,7 @@ pub fn child_at(
             return Err("文档 ID 重复，请先解决冲突".into());
         }
         if &path != parent_path {
-            if meta.parent.as_deref() == Some(&parent_id) {
+            if path.parent().eq_ignore_ascii_case(child_dir.as_str()) {
                 siblings.push((observed.len(), meta.order, doc.title_or(path.stem()), path.clone()));
             }
             observed.push(FileChange { path, before: Some(bytes.clone()), after: Some(bytes) });
@@ -207,12 +187,7 @@ pub fn child_at(
     let path = (0..)
         .map(|i| {
             let name = if i == 0 { "未命名.md".to_owned() } else { format!("未命名 {i}.md") };
-            WorkspacePath::new(&if parent_path.parent().is_empty() {
-                name
-            } else {
-                format!("{}/{name}", parent_path.parent())
-            })
-            .unwrap()
+            WorkspacePath::new(&format!("{child_dir}/{name}")).unwrap()
         })
         .find(|path| !workspace.exists(path))
         .unwrap();
@@ -220,10 +195,8 @@ pub fn child_at(
     let id = std::iter::repeat_with(identity::new_document_id)
         .find(|id| id != &parent_id && !ids.contains(id))
         .expect("document ID space is not exhausted");
-    let child_edits = identity::prepare(
-        &child,
-        &Patch { id: Some(id.clone()), parent: Some(Some(parent_id)), order: Some(order) },
-    )?;
+    let child_edits =
+        identity::prepare(&child, &Patch { id: Some(id.clone()), parent: None, order: Some(order) })?;
     child.edit_group(child_edits).map_err(|e| e.to_string())?;
     let link = format!("[[id:{id}|{}]]", path.stem());
     let link = if range.is_empty() && range.start == parent.len() { format!("\n\n{link}\n") } else { link };
@@ -270,26 +243,31 @@ pub fn reparent(
     if parent == Some(path) {
         return Err("文档不能成为自己的子文档".into());
     }
-    let parent_id = if let Some(parent) = parent {
+    let target_dir = match parent {
+        Some(parent) if parent.is_note() => parent.children_dir().expect("note child directory").to_string(),
+        Some(folder) => {
+            workspace.validate_local_path(folder).map_err(|e| e.to_string())?;
+            if !workspace.fs_path(folder).is_dir() {
+                return Err("目标目录已不存在".into());
+            }
+            folder.to_string()
+        }
+        None => String::new(),
+    };
+    if path.children_dir().is_some_and(|children| {
+        children.as_str() == target_dir || target_dir.starts_with(&format!("{children}/"))
+    }) {
+        return Err("不能把笔记移入自己的子目录".into());
+    }
+    if let Some(parent) = parent.filter(|path| path.is_note()) {
         let doc = docs.get_mut(parent).ok_or("父文档已不存在")?;
-        let (id, edits) = identity::ensure(doc)?;
+        let (_, edits) = identity::ensure(doc)?;
         doc.edit_group(edits).map_err(|e| e.to_string())?;
         doc.reparse();
-        let mut cursor = Some(parent.clone());
-        let mut seen = HashSet::new();
-        while let Some(current) = cursor {
-            if &current == path || !seen.insert(current.clone()) {
-                return Err("此移动会形成父子关系循环".into());
-            }
-            cursor = metas.get(&current).and_then(|m| m.parent.as_ref()).and_then(|id| ids.get(id)).cloned();
-        }
-        Some(id)
-    } else {
-        None
-    };
+    }
     let mut siblings: Vec<_> = metas
         .iter()
-        .filter(|(p, m)| *p != path && m.parent == parent_id)
+        .filter(|(p, _)| *p != path && p.parent().eq_ignore_ascii_case(&target_dir))
         .map(|(p, m)| (p.clone(), m.order, docs[p].title_or(p.stem())))
         .collect();
     siblings.sort_by(|a, b| sibling_order((a.1, &a.2, &a.0), (b.1, &b.2, &b.0)));
@@ -323,7 +301,7 @@ pub fn reparent(
             } else {
                 None
             },
-            parent: (sibling == path).then(|| parent_id.clone()),
+            parent: (sibling == path).then_some(None),
             order: Some(match gap_order {
                 Some(order) => order,
                 None => numbered_order(index)?,
@@ -343,9 +321,240 @@ pub fn reparent(
         .collect())
 }
 
+pub fn reparent_plan(
+    workspace: &Workspace,
+    path: &WorkspacePath,
+    parent: Option<&WorkspacePath>,
+    before: Option<&WorkspacePath>,
+) -> Result<crate::rename::PathPlan, String> {
+    let changes = reparent(workspace, path, parent, before)?;
+    let target = match parent {
+        Some(parent) => WorkspacePath::new(&format!(
+            "{}/{}",
+            parent.children_dir().unwrap_or_else(|| parent.clone()),
+            path.file_name()
+        )),
+        None => WorkspacePath::new(path.file_name()),
+    }
+    .map_err(|e| e.to_string())?;
+    let mut map = std::collections::BTreeMap::new();
+    if &target != path {
+        map.insert(path.clone(), target);
+    }
+    crate::rename::PathPlan::prepare(workspace, map, changes)
+}
+
+pub fn migration(workspace: &Workspace) -> Result<crate::rename::PathPlan, String> {
+    use std::collections::BTreeMap;
+    let mut notes = BTreeMap::new();
+    let mut ids = HashMap::new();
+    for path in workspace.notes().map_err(|e| e.to_string())? {
+        let (bytes, _) = workspace.read_bytes(&path).map_err(|e| e.to_string())?;
+        let doc = Document::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        let meta = identity::read(&doc)?;
+        if let Some(id) = &meta.id
+            && ids.insert(id.clone(), path.clone()).is_some()
+        {
+            return Err("旧层级有重复文档 ID，请先整理".into());
+        }
+        notes.insert(path, (bytes, doc, meta));
+    }
+    fn target(
+        path: &WorkspacePath,
+        notes: &BTreeMap<WorkspacePath, (Vec<u8>, Document, Metadata)>,
+        ids: &HashMap<String, WorkspacePath>,
+        visiting: &mut HashSet<WorkspacePath>,
+        cache: &mut BTreeMap<WorkspacePath, WorkspacePath>,
+    ) -> Result<WorkspacePath, String> {
+        if let Some(path) = cache.get(path) {
+            return Ok(path.clone());
+        }
+        if !visiting.insert(path.clone()) {
+            return Err("旧笔记层级成环，未迁移".into());
+        }
+        let mapped = if let Some(id) = &notes[path].2.parent {
+            let parent = ids.get(id).ok_or("旧层级的父文档缺失，未迁移")?;
+            let parent = target(parent, notes, ids, visiting, cache)?;
+            WorkspacePath::new(&format!(
+                "{}/{}",
+                parent.children_dir().ok_or("父文档路径无效")?,
+                path.file_name()
+            ))
+            .map_err(|e| e.to_string())?
+        } else {
+            path.clone()
+        };
+        visiting.remove(path);
+        cache.insert(path.clone(), mapped.clone());
+        Ok(mapped)
+    }
+    let mut cache = BTreeMap::new();
+    let mut patches = Vec::new();
+    for (path, (bytes, doc, meta)) in &notes {
+        target(path, &notes, &ids, &mut HashSet::new(), &mut cache)?;
+        if meta.parent.is_some() {
+            let mut doc = doc.clone();
+            let edits = identity::prepare(&doc, &Patch { parent: Some(None), ..Default::default() })?;
+            doc.edit_group(edits).map_err(|e| e.to_string())?;
+            patches.push(FileChange {
+                path: path.clone(),
+                before: Some(bytes.clone()),
+                after: Some(doc.to_bytes()),
+            });
+        }
+    }
+    cache.retain(|from, to| from != to);
+    crate::rename::PathPlan::prepare(workspace, cache, patches)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disk_hierarchy_uses_paired_directories_without_parent_metadata() {
+        let notes =
+            ["project.md", "project/requirements.md", "project/requirements/design.md", "folder/plain.md"]
+                .into_iter()
+                .map(|path| Note {
+                    path: WorkspacePath::new(path).unwrap(),
+                    title: path.into(),
+                    metadata: Ok(Metadata::default()),
+                })
+                .collect::<Vec<_>>();
+        let rows = rows(&notes);
+        assert_eq!(
+            rows.iter().find(|row| row.path.as_str() == "project/requirements/design.md").unwrap().depth,
+            2
+        );
+        assert_eq!(rows.iter().find(|row| row.path.as_str() == "project/requirements.md").unwrap().depth, 1);
+        assert_eq!(rows.len(), 4);
+    }
+
+    #[test]
+    fn disk_hierarchy_ignores_legacy_parent_until_explicit_migration() {
+        let id = identity::new_document_id();
+        let notes = vec![
+            Note {
+                path: WorkspacePath::new("parent.md").unwrap(),
+                title: "parent".into(),
+                metadata: Ok(Metadata { id: Some(id.clone()), ..Default::default() }),
+            },
+            Note {
+                path: WorkspacePath::new("child.md").unwrap(),
+                title: "child".into(),
+                metadata: Ok(Metadata { parent: Some(id), ..Default::default() }),
+            },
+        ];
+        assert_eq!(rows(&notes).iter().find(|row| row.path.as_str() == "child.md").unwrap().depth, 0);
+    }
+
+    #[test]
+    fn migration_preview_preserves_bytes_and_commit_moves_nested_resources_with_undo() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(root.path()).unwrap();
+        let parent_id = identity::new_document_id();
+        let child_id = identity::new_document_id();
+        let parent = WorkspacePath::new("parent.md").unwrap();
+        let child = WorkspacePath::new("child.md").unwrap();
+        let grand = WorkspacePath::new("grand.md").unwrap();
+        let bytes = format!(
+            "---\naero: {{id: {child_id}, parent: {parent_id}, order: 1024}}\n---\n[parent](parent.md)\n"
+        );
+        workspace
+            .create_bytes(
+                &parent,
+                format!("---\naero: {{id: {parent_id}}}\n---\n[child](child.md)\n").as_bytes(),
+            )
+            .unwrap();
+        workspace.create_bytes(&child, bytes.as_bytes()).unwrap();
+        workspace
+            .create_bytes(&grand, format!("---\naero: {{parent: {child_id}}}\n---\ngrand\n").as_bytes())
+            .unwrap();
+        workspace.create_bytes(&WorkspacePath::new("child.assets/image.png").unwrap(), b"image").unwrap();
+        std::fs::create_dir_all(root.path().join("child/empty")).unwrap();
+        let plan = migration(&workspace).unwrap();
+        assert_eq!(workspace.read_bytes(&child).unwrap().0, bytes.as_bytes());
+        assert!(!root.path().join("parent").exists());
+        plan.validate(&workspace, false).unwrap();
+        crate::transaction::Transaction::prepare_paths(
+            &workspace,
+            journal.path(),
+            plan.changes().to_vec(),
+            plan.directories(),
+        )
+        .unwrap()
+        .commit(&workspace)
+        .unwrap();
+        plan.validate(&workspace, true).unwrap();
+        assert!(root.path().join("parent/child/empty").is_dir());
+        assert_eq!(std::fs::read(root.path().join("parent/child.assets/image.png")).unwrap(), b"image");
+        assert!(root.path().join("parent/child/grand.md").is_file());
+        let doc = workspace.read(&WorkspacePath::new("parent/child.md").unwrap()).unwrap().0;
+        assert_eq!(identity::read(&doc).unwrap().parent, None);
+        assert_eq!(identity::read(&doc).unwrap().id.as_deref(), Some(child_id.as_str()));
+        assert!(doc.to_string().contains("../parent.md"));
+        crate::transaction::Transaction::prepare_paths(
+            &workspace,
+            journal.path(),
+            plan.changes().iter().map(FileChange::reverse).collect(),
+            &plan.directories().iter().map(crate::transaction::DirectoryChange::reverse).collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .commit(&workspace)
+        .unwrap();
+        plan.validate(&workspace, false).unwrap();
+        assert_eq!(workspace.read_bytes(&child).unwrap().0, bytes.as_bytes());
+        assert!(!root.path().join("parent").exists());
+    }
+
+    #[test]
+    fn reparent_into_an_ordinary_directory_preserves_directory_placement() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(root.path()).unwrap();
+        let source = WorkspacePath::new("source.md").unwrap();
+        let folder = WorkspacePath::new("folder").unwrap();
+        workspace.create_bytes(&source, b"body").unwrap();
+        workspace.create_bytes(&WorkspacePath::new("folder/peer.md").unwrap(), b"peer").unwrap();
+        let plan = reparent_plan(
+            &workspace,
+            &source,
+            Some(&folder),
+            Some(&WorkspacePath::new("folder/peer.md").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(plan.moves().get(&source), Some(&WorkspacePath::new("folder/source.md").unwrap()));
+    }
+
+    #[test]
+    fn migration_rejects_missing_parents_cycles_and_collisions_without_writes() {
+        for kind in ["missing", "cycle", "collision"] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = Workspace::open(root.path()).unwrap();
+            let id = identity::new_document_id();
+            let path = WorkspacePath::new("child.md").unwrap();
+            let bytes = format!("---\naero: {{id: {id}, parent: {id}}}\n---\nbody");
+            workspace.create_bytes(&path, bytes.as_bytes()).unwrap();
+            if kind != "cycle" {
+                workspace
+                    .write_bytes(&path, format!("---\naero: {{parent: {id}}}\n---\nbody").as_bytes())
+                    .unwrap();
+            }
+            if kind == "collision" {
+                workspace
+                    .create_bytes(
+                        &WorkspacePath::new("parent.md").unwrap(),
+                        format!("---\naero: {{id: {id}}}\n---\n").as_bytes(),
+                    )
+                    .unwrap();
+                workspace.create_bytes(&WorkspacePath::new("parent/child.md").unwrap(), b"keep").unwrap();
+            }
+            let before = workspace.read_bytes(&path).unwrap().0;
+            assert!(migration(&workspace).is_err(), "{kind}");
+            assert_eq!(workspace.read_bytes(&path).unwrap().0, before);
+        }
+    }
+
     #[test]
     fn reorder_uses_existing_gap_without_writing_unaffected_siblings() {
         let root = tempfile::tempdir().unwrap();
@@ -388,7 +597,7 @@ mod tests {
         let start = original.find('/').unwrap();
         let (path, changes) =
             child_at(&workspace, &parent_path, &parent, start..start + "/子文档".len()).unwrap();
-        assert_eq!(path.as_str(), "folder/未命名.md");
+        assert_eq!(path.as_str(), "folder/parent/未命名.md");
         crate::transaction::Transaction::prepare(&workspace, journal.path(), changes.clone())
             .unwrap()
             .commit(&workspace)
@@ -396,7 +605,8 @@ mod tests {
         let (child, _) = workspace.read(&path).unwrap();
         let child = identity::read(&child).unwrap();
         let (parent, _) = workspace.read(&parent_path).unwrap();
-        assert_eq!(child.parent, identity::read(&parent).unwrap().id);
+        assert_eq!(child.parent, None);
+        assert!(identity::read(&parent).unwrap().id.is_some());
         assert!(parent.to_string().contains(&format!("before [[id:{}|未命名]] after", child.id.unwrap())));
         crate::transaction::Transaction::prepare(
             &workspace,
@@ -422,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_recovers_orphans_preserves_cycles_and_orders_naturally() {
+    fn legacy_parents_are_visible_without_controlling_disk_hierarchy() {
         let parent = identity::new_document_id();
         let note = |name: &str, id: Option<String>, parent: Option<String>, order| Note {
             path: WorkspacePath::new(&format!("{name}.md")).unwrap(),
@@ -435,11 +645,11 @@ mod tests {
             note("child", None, Some(parent.clone()), Some(1024)),
         ];
         let missing = rows(&notes);
-        assert!(missing.iter().any(|r| r.issue.as_deref() == Some("父文档缺失")));
+        assert!(missing.iter().any(|r| r.issue.as_deref().is_some_and(|issue| issue.contains("迁移"))));
         let mut restored = notes;
         restored.push(note("parent", Some(parent.clone()), None, None));
         let result = rows(&restored);
-        assert_eq!(result.iter().find(|r| r.path.stem() == "child").unwrap().depth, 1);
+        assert_eq!(result.iter().find(|r| r.path.stem() == "child").unwrap().depth, 0);
         assert!(
             result.iter().position(|r| r.path.stem() == "n2").unwrap()
                 < result.iter().position(|r| r.path.stem() == "n10").unwrap()

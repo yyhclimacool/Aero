@@ -258,6 +258,7 @@ impl Tab {
 
     /// 重命名 / 移动之后：还没加载的标签页也跟着换路径。
     pub(super) fn retarget(&mut self, map: &impl Fn(&WorkspacePath) -> WorkspacePath) {
+        self.history.retarget(map);
         if let Some(path) = &self.path {
             self.path = Some(map(path));
         }

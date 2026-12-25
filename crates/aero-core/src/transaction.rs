@@ -23,6 +23,19 @@ impl FileChange {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct DirectoryChange {
+    pub path: WorkspacePath,
+    pub before: bool,
+    pub after: bool,
+}
+
+impl DirectoryChange {
+    pub fn reverse(&self) -> Self {
+        Self { path: self.path.clone(), before: self.after, after: self.before }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Phase {
@@ -42,12 +55,21 @@ struct Record {
 }
 
 #[derive(Serialize, Deserialize)]
+struct DirectoryRecord {
+    path: String,
+    before: bool,
+    after: bool,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u8,
     #[serde(rename = "vault")]
     workspace: String,
     phase: Phase,
     files: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    directories: Vec<DirectoryRecord>,
 }
 
 /// A prepared journal with the byte images needed to commit or recover a multi-file operation.
@@ -57,6 +79,15 @@ pub struct Transaction {
     changes: Vec<FileChange>,
     observations: Vec<FileChange>,
     restorations: HashMap<WorkspacePath, Vec<u8>>,
+}
+
+fn directory_check(workspace: &Workspace, path: &WorkspacePath, exists: bool) -> Result<(), String> {
+    workspace.validate_local_path(path).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(workspace.fs_path(path)) {
+        Ok(metadata) if exists && metadata.is_dir() => Ok(()),
+        Err(error) if !exists && error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(format!("目录版本冲突：{path}")),
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -218,6 +249,7 @@ impl Transaction {
                 workspace: workspace.id().into(),
                 phase: Phase::Prepared,
                 files: records,
+                directories: Vec::new(),
             },
         };
         for (i, change) in transaction.changes.iter().enumerate() {
@@ -237,6 +269,62 @@ impl Transaction {
         sync_directory(root)?;
         checkpoint()?;
         Ok(transaction)
+    }
+
+    pub fn prepare_paths(
+        workspace: &Workspace,
+        root: &Path,
+        changes: Vec<FileChange>,
+        directories: &[DirectoryChange],
+    ) -> Result<Self, String> {
+        let mut seen = HashSet::new();
+        for directory in directories {
+            if !seen.insert(directory.path.clone()) {
+                return Err("目录事务含重复路径".into());
+            }
+            directory_check(workspace, &directory.path, directory.before)?;
+            if directory.before != directory.after {
+                check_writable(workspace, &directory.path)?;
+            }
+        }
+        let mut transaction = Self::prepare(workspace, root, changes)?;
+        transaction.manifest.directories = directories
+            .iter()
+            .map(|dir| DirectoryRecord { path: dir.path.to_string(), before: dir.before, after: dir.after })
+            .collect();
+        transaction.phase(Phase::Prepared)?;
+        Ok(transaction)
+    }
+
+    fn directory_phase(&self, workspace: &Workspace, after: bool, create: bool) -> Result<(), String> {
+        let mut directories: Vec<_> = self
+            .manifest
+            .directories
+            .iter()
+            .filter(|dir| (if after { dir.after } else { dir.before }) == create)
+            .collect();
+        directories.sort_by_key(|dir| dir.path.matches('/').count());
+        if !create {
+            directories.reverse();
+        }
+        for dir in directories {
+            let path = WorkspacePath::new(&dir.path).map_err(|e| e.to_string())?;
+            workspace.validate_local_path(&path).map_err(|e| e.to_string())?;
+            let absolute = workspace.fs_path(&path);
+            if create {
+                fs::create_dir_all(&absolute).map_err(|e| e.to_string())?;
+                sync_directory(&absolute)?;
+            } else if absolute.exists() {
+                fs::remove_dir(&absolute)
+                    .map_err(|e| format!("目录已变化或不为空，保留目录 {}：{e}", dir.path))?;
+            }
+            if let Some(parent) = absolute.parent()
+                && parent.exists()
+            {
+                sync_directory(parent)?;
+            }
+        }
+        Ok(())
     }
 
     /// Directory containing the durable manifest and the participant byte images.
@@ -298,8 +386,16 @@ impl Transaction {
             for change in self.changes.iter().chain(&self.observations) {
                 check(workspace, change, &change.before)?;
             }
+            for dir in &self.manifest.directories {
+                directory_check(
+                    workspace,
+                    &WorkspacePath::new(&dir.path).map_err(|e| e.to_string())?,
+                    dir.before,
+                )?;
+            }
             validate()?;
             self.phase(Phase::Committing)?;
+            self.directory_phase(workspace, true, true)?;
             for (i, change) in self.changes.iter().enumerate() {
                 apply(workspace, change, &change.before, &change.after)?;
                 hook(i)?;
@@ -312,6 +408,7 @@ impl Transaction {
             for change in &self.observations {
                 check(workspace, change, &change.before)?;
             }
+            self.directory_phase(workspace, true, false)?;
             validate()?;
             self.phase(Phase::Committed)
         })();
@@ -337,6 +434,9 @@ impl Transaction {
             self.phase(Phase::RollingBack)?;
         }
         let mut conflicts = Vec::new();
+        if !prepared && let Err(error) = self.directory_phase(workspace, false, true) {
+            conflicts.push(error);
+        }
         for change in self.changes.iter().rev() {
             let restoration = self.restorations.get(&change.path);
             if prepared && restoration.is_none() {
@@ -355,6 +455,9 @@ impl Transaction {
                 Err(error) => conflicts.push(error),
             }
         }
+        if !prepared && let Err(error) = self.directory_phase(workspace, false, false) {
+            conflicts.push(error);
+        }
         if conflicts.is_empty() {
             fs::remove_dir_all(&self.directory).map_err(|e| e.to_string())?;
             Ok(())
@@ -368,6 +471,14 @@ impl Transaction {
         let manifest: Manifest = toml::from_str(&source).map_err(|e| e.to_string())?;
         if manifest.version != 1 || manifest.workspace != workspace.id() {
             return Err("事务日志版本或 Workspace 不匹配".into());
+        }
+        let mut directory_paths = HashSet::new();
+        for dir in &manifest.directories {
+            let path = WorkspacePath::new(&dir.path).map_err(|e| e.to_string())?;
+            workspace.validate_local_path(&path).map_err(|e| e.to_string())?;
+            if !directory_paths.insert(path) {
+                return Err("事务日志含重复目录".into());
+            }
         }
         let mut paths = HashSet::new();
         let mut changes = Vec::new();
@@ -423,6 +534,13 @@ pub fn recover(workspace: &Workspace, root: &Path) -> Result<(), String> {
                         return Err(format!("已提交事务的 {} 有新版本，保留日志供恢复", change.path));
                     }
                 }
+                for dir in &transaction.manifest.directories {
+                    directory_check(
+                        workspace,
+                        &WorkspacePath::new(&dir.path).map_err(|e| e.to_string())?,
+                        dir.after,
+                    )?;
+                }
                 fs::remove_dir_all(&directory).map_err(|e| e.to_string())
             } else {
                 transaction.rollback(workspace)
@@ -438,6 +556,72 @@ pub fn recover(workspace: &Workspace, root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_path_recovery_checks_directory_versions() {
+        let (_temp, workspace, root, changes) = fixture();
+        let path = WorkspacePath::new("new-empty").unwrap();
+        let mut tx = Transaction::prepare_paths(
+            &workspace,
+            &root,
+            changes,
+            &[DirectoryChange { path: path.clone(), before: false, after: true }],
+        )
+        .unwrap();
+        for change in &tx.changes {
+            apply(&workspace, change, &change.before, &change.after).unwrap();
+        }
+        tx.phase(Phase::Committed).unwrap();
+        assert!(
+            recover(&workspace, &root).is_err(),
+            "a committed empty directory must not disappear unnoticed"
+        );
+        fs::create_dir(workspace.fs_path(&path)).unwrap();
+        recover(&workspace, &root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_path_transaction_restores_empty_directories_and_bytes() {
+        for committed_files in 0..=2 {
+            let (_temp, workspace, root, _) = fixture();
+            let from = WorkspacePath::new("old/file.bin").unwrap();
+            let to = WorkspacePath::new("new/file.bin").unwrap();
+            workspace.create_bytes(&from, b"resource").unwrap();
+            fs::create_dir(workspace.root().join("old/empty")).unwrap();
+            let changes = vec![
+                FileChange { path: to.clone(), before: None, after: Some(b"resource".to_vec()) },
+                FileChange { path: from.clone(), before: Some(b"resource".to_vec()), after: None },
+            ];
+            let dirs = [
+                DirectoryChange { path: WorkspacePath::new("old").unwrap(), before: true, after: false },
+                DirectoryChange {
+                    path: WorkspacePath::new("old/empty").unwrap(),
+                    before: true,
+                    after: false,
+                },
+                DirectoryChange { path: WorkspacePath::new("new").unwrap(), before: false, after: true },
+                DirectoryChange {
+                    path: WorkspacePath::new("new/empty").unwrap(),
+                    before: false,
+                    after: true,
+                },
+            ];
+            let mut tx = Transaction::prepare_paths(&workspace, &root, changes, &dirs).unwrap();
+            tx.phase(Phase::Committing).unwrap();
+            tx.directory_phase(&workspace, true, true).unwrap();
+            for change in tx.changes.iter().take(committed_files) {
+                apply(&workspace, change, &change.before, &change.after).unwrap();
+            }
+            if committed_files == 2 {
+                tx.directory_phase(&workspace, true, false).unwrap();
+            }
+            drop(tx);
+            recover(&workspace, &root).unwrap();
+            assert_eq!(workspace.read_bytes(&from).unwrap().0, b"resource");
+            assert!(workspace.root().join("old/empty").is_dir());
+            assert!(!workspace.root().join("new").exists());
+        }
+    }
 
     #[test]
     fn observations_are_checked_without_journaling_or_requiring_write_access() {

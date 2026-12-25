@@ -24,6 +24,12 @@ pub(super) struct NavHistory {
 const LIMIT: usize = 100;
 
 impl NavHistory {
+    pub(super) fn retarget(&mut self, map: &impl Fn(&WorkspacePath) -> WorkspacePath) {
+        for entry in &mut self.entries {
+            entry.path = map(&entry.path);
+        }
+    }
+
     /// 从 `from` 走到 `to`：当前条目更新成离开时的实际位置，前进方向上的旧条目作废，再压入目的地。
     pub(super) fn record(&mut self, from: Entry, to: Entry) {
         if self.entries.is_empty() {
@@ -68,5 +74,22 @@ impl NavHistory {
         {
             entry.ordinal = ordinal;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, NavHistory};
+    use aero_core::WorkspacePath;
+
+    #[test]
+    fn retargeted_tabs_keep_navigation_paths_and_block_positions() {
+        let old = WorkspacePath::new("parent/child.md").unwrap();
+        let new = WorkspacePath::new("new/child.md").unwrap();
+        let other = WorkspacePath::new("other.md").unwrap();
+        let mut history = NavHistory::default();
+        history.record(Entry { path: old.clone(), ordinal: Some(3) }, Entry { path: other, ordinal: None });
+        history.retarget(&|path| if path == &old { new.clone() } else { path.clone() });
+        assert_eq!(history.back(), Some(&Entry { path: new, ordinal: Some(3) }));
     }
 }

@@ -89,18 +89,15 @@ struct DocumentDrop {
 
 fn document_locations(rows: &[aero_core::relations::Row]) -> BTreeMap<WorkspacePath, DocumentLocation> {
     let mut locations = BTreeMap::new();
-    let mut ancestors = Vec::new();
-    for row in rows {
-        ancestors.truncate(row.depth);
-        locations
-            .insert(row.path.clone(), DocumentLocation { parent: ancestors.last().cloned(), next: None });
-        ancestors.push(row.path.clone());
-    }
-    let mut siblings = Vec::new();
+    let paths: HashSet<_> = rows.iter().map(|row| &row.path).collect();
+    let mut siblings = BTreeMap::new();
     for row in rows.iter().rev() {
-        siblings.truncate(row.depth + 1);
-        siblings.resize(row.depth + 1, None);
-        locations.get_mut(&row.path).unwrap().next = siblings[row.depth].replace(row.path.clone());
+        let parent = WorkspacePath::new(&format!("{}.md", row.path.parent()))
+            .ok()
+            .filter(|path| paths.contains(path))
+            .or_else(|| WorkspacePath::new(row.path.parent()).ok());
+        let next = siblings.insert(row.path.parent().to_owned(), row.path.clone());
+        locations.insert(row.path.clone(), DocumentLocation { parent, next });
     }
     locations
 }
@@ -251,9 +248,6 @@ impl Scan {
 
 #[derive(Clone, Debug)]
 enum Row {
-    ProblemGroup {
-        label: String,
-    },
     /// 「收藏」分区标题，可折叠
     FavoritesHeader {
         expanded: bool,
@@ -625,15 +619,31 @@ impl FileTree {
         cx.notify();
     }
 
+    fn root_contains_folder(&self, path: &str) -> bool {
+        fn contains(folder: &Folder, path: &str) -> bool {
+            folder.path == path || folder.folders.iter().any(|child| contains(child, path))
+        }
+        contains(&self.root, path)
+    }
+
     fn rebuild_rows(&mut self) {
         fn walk(
             f: &Folder,
             depth: usize,
             expanded: &HashSet<String>,
             attachments: &BTreeMap<WorkspacePath, Vec<WorkspacePath>>,
+            documents: bool,
+            ordering: &BTreeMap<WorkspacePath, usize>,
             out: &mut Vec<Row>,
         ) {
             for sub in &f.folders {
+                if documents
+                    && f.notes.iter().any(|note| {
+                        note.children_dir().is_some_and(|dir| dir.as_str().eq_ignore_ascii_case(&sub.path))
+                    })
+                {
+                    continue;
+                }
                 let is_open = expanded.contains(&sub.path);
                 out.push(Row::Folder {
                     path: sub.path.clone(),
@@ -642,11 +652,23 @@ impl FileTree {
                     expanded: is_open,
                 });
                 if is_open {
-                    walk(sub, depth + 1, expanded, attachments, out);
+                    walk(sub, depth + 1, expanded, attachments, documents, ordering, out);
                 }
             }
-            for n in &f.notes {
+            let mut notes: Vec<_> = f.notes.iter().collect();
+            if documents {
+                notes.sort_by_key(|note| ordering.get(*note).copied().unwrap_or(usize::MAX));
+            }
+            for n in notes {
                 out.push(Row::Note { path: n.clone(), depth });
+                if documents
+                    && let Some(sub) = f.folders.iter().find(|sub| {
+                        n.children_dir().is_some_and(|dir| dir.as_str().eq_ignore_ascii_case(&sub.path))
+                    })
+                    && expanded.contains(&sub.path)
+                {
+                    walk(sub, depth + 1, expanded, attachments, documents, ordering, out);
+                }
                 if expanded.contains(n.as_str()) {
                     for file in attachments.get(n).into_iter().flatten() {
                         out.push(Row::Attachment { path: file.clone(), depth: depth + 1 });
@@ -670,38 +692,11 @@ impl FileTree {
                     .iter()
                     .filter_map(|r| r.issue.as_ref().map(|s| (r.path.clone(), s.clone())))
                     .collect();
-                let mut groups = std::collections::BTreeMap::<String, Vec<aero_core::relations::Row>>::new();
-                let mut issue = None;
-                let mut regular = Vec::new();
-                for row in relations {
-                    if row.depth == 0 {
-                        issue = row.issue.clone();
-                    }
-                    if let Some(issue) = &issue {
-                        groups.entry(issue.clone()).or_default().push(row);
-                    } else {
-                        regular.push(row);
-                    }
-                }
-                let ordered = regular.into_iter().map(|r| (None, Some(r))).chain(
-                    groups.into_iter().flat_map(|(label, rows)| {
-                        std::iter::once((Some(label), None)).chain(rows.into_iter().map(|r| (None, Some(r))))
-                    }),
-                );
-                for (label, row) in ordered {
-                    if let Some(label) = label {
-                        rows.push(Row::ProblemGroup { label });
-                    }
-                    let Some(row) = row else { continue };
-                    rows.push(Row::Note { path: row.path.clone(), depth: row.depth });
-                    if self.expanded.contains(row.path.as_str()) {
-                        for path in self.attachments.get(&row.path).into_iter().flatten() {
-                            rows.push(Row::Attachment { path: path.clone(), depth: row.depth + 1 });
-                        }
-                    }
-                }
+                let ordering =
+                    relations.iter().enumerate().map(|(index, row)| (row.path.clone(), index)).collect();
+                walk(&self.root, 0, &self.expanded, &self.attachments, true, &ordering, &mut rows);
             } else {
-                walk(&self.root, 0, &self.expanded, &self.attachments, &mut rows);
+                walk(&self.root, 0, &self.expanded, &self.attachments, false, &BTreeMap::new(), &mut rows);
             }
             if rows.len() == before {
                 rows.push(if self.loading { Row::WorkspaceLoading } else { Row::WorkspaceEmpty });
@@ -970,7 +965,7 @@ impl FileTree {
                             .debug_selector(|| "tree-view-toggle".into())
                             .px_2()
                             .text_xs()
-                            .child(if self.documents { "文档 ▾" } else { "文件 ▾" })
+                            .child(if self.documents { "笔记层级" } else { "目录" })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -1021,13 +1016,6 @@ impl FileTree {
                     }))
                     .into_any_element()
             }
-            Row::ProblemGroup { label } => div()
-                .h(px(ROW_HEIGHT))
-                .px_3()
-                .text_xs()
-                .text_color(muted)
-                .child(label.clone())
-                .into_any_element(),
             Row::WorkspaceEmpty | Row::WorkspaceLoading => div()
                 .w_full()
                 .h(px(ROW_HEIGHT))
@@ -1126,6 +1114,9 @@ impl FileTree {
                 let opened = self.opened.contains(&path);
                 let favorite = self.favorites.contains(&path);
                 let rel = path.as_str().to_owned();
+                let child_dir = path
+                    .children_dir()
+                    .filter(|dir| self.documents && self.root_contains_folder(dir.as_str()));
                 let drop_position = self
                     .document_drop
                     .as_ref()
@@ -1150,6 +1141,23 @@ impl FileTree {
                     .when(selected, |s| s.bg(active))
                     .when(!selected, |s| s.hover(move |s| s.bg(hover)))
                     .text_sm()
+                    .when_some(child_dir, |row, dir| {
+                        let selector = format!("file-tree-children:{path}");
+                        row.child(
+                            div()
+                                .id(SharedString::from(selector.clone()))
+                                .debug_selector(move || selector.clone())
+                                .child(chevron(self.expanded.contains(dir.as_str())))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        this.toggle_folder(dir.as_str(), cx);
+                                    }),
+                                ),
+                        )
+                    })
                     // 与文件夹的箭头同宽的一格：打开在某个标签页里的笔记画一个点（4.1 的 ●）
                     .child(div().w(px(14.)).flex_none().flex().justify_center().when(opened, |el| {
                         el.child(
@@ -1180,7 +1188,20 @@ impl FileTree {
                     .when(self.documents, |el| {
                         let issue = self.relation_issues.get(&path).cloned();
                         el.when_some(issue, |el, issue| {
-                            el.child(div().text_xs().text_color(theme.warning).child(issue))
+                            el.child(
+                                div()
+                                    .id(("relation-issue", ix))
+                                    .flex_none()
+                                    .child(
+                                        Icon::new(IconName::CircleAlert)
+                                            .size(px(14.))
+                                            .text_color(theme.warning),
+                                    )
+                                    .tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(issue.clone())
+                                            .build(window, cx)
+                                    }),
+                            )
                         })
                     })
                     .child(self.star_button(ix, &path, favorite, cx))
@@ -1955,12 +1976,14 @@ mod tests {
         let first_id = aero_core::identity::new_document_id();
         for (name, id, parent, order) in [
             ("p", parent_id.clone(), None, 0),
-            ("a", first_id.clone(), Some(parent_id.clone()), 1024),
-            ("a-child", aero_core::identity::new_document_id(), Some(first_id), 1024),
-            ("b", aero_core::identity::new_document_id(), Some(parent_id), 2048),
+            ("p/a", first_id.clone(), Some(parent_id.clone()), 1024),
+            ("p/a/a-child", aero_core::identity::new_document_id(), Some(first_id), 1024),
+            ("p/b", aero_core::identity::new_document_id(), Some(parent_id), 2048),
             ("r", aero_core::identity::new_document_id(), None, 4096),
         ] {
             let parent = parent.map(|id| format!("  parent: {id}\n")).unwrap_or_default();
+            let path = dir.path().join(format!("{name}.md"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(
                 dir.path().join(format!("{name}.md")),
                 format!("---\naero:\n  id: {id}\n{parent}  order: {order}\n---\n# {name}\n"),
@@ -1969,6 +1992,7 @@ mod tests {
         }
         tree.update(cx, |tree, _| {
             tree.documents = true;
+            tree.expanded.extend(["p".to_owned(), "p/a".to_owned()]);
             tree.apply(tree.scan_generation, super::Scan::read(&workspace));
         });
         let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -1985,20 +2009,24 @@ mod tests {
         let drag = |cx: &mut VisualTestContext, y: gpui_kit::Pixels| {
             draw(cx);
             let from = cx.debug_bounds("file-tree-note:r.md").unwrap().center();
-            let bounds = cx.debug_bounds("file-tree-note:a.md").unwrap();
+            let bounds = cx.debug_bounds("file-tree-note:p/a.md").unwrap();
             let to = point(bounds.center().x, bounds.top() + y);
             cx.simulate_mouse_move(from, None, Modifiers::default());
             cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
             cx.simulate_mouse_move(from + point(px(10.), px(0.)), MouseButton::Left, Modifiers::default());
             cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
             draw(cx);
-            assert_eq!(cx.debug_bounds("file-tree-note:a.md").unwrap(), bounds, "preview must not move rows");
+            assert_eq!(
+                cx.debug_bounds("file-tree-note:p/a.md").unwrap(),
+                bounds,
+                "preview must not move rows"
+            );
             to
         };
         let path = |s| aero_core::WorkspacePath::new(s).unwrap();
         for (y, indicator, before) in [
-            (px(2.), "document-drop-before", Some(path("a.md"))),
-            (px(super::ROW_HEIGHT - 2.), "document-drop-after", Some(path("b.md"))),
+            (px(2.), "document-drop-before", Some(path("p/a.md"))),
+            (px(super::ROW_HEIGHT - 2.), "document-drop-after", Some(path("p/b.md"))),
         ] {
             let to = drag(cx, y);
             assert!(cx.debug_bounds(indicator).is_some());

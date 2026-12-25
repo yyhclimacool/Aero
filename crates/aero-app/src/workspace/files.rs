@@ -3,8 +3,23 @@
 use super::*;
 use aero_core::WorkspaceError;
 use aero_core::transaction::{FileChange, Transaction};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc;
+
+#[derive(Default)]
+struct Views(Vec<WeakEntity<WorkspaceView>>);
+impl Global for Views {}
+
+pub(super) fn register_view(cx: &mut Context<WorkspaceView>) {
+    if !cx.has_global::<Views>() {
+        cx.set_global(Views::default());
+    }
+    let view = cx.entity().downgrade();
+    cx.update_global::<Views, _>(|views, _| {
+        views.0.retain(|weak| weak.upgrade().is_some());
+        views.0.push(view);
+    });
+}
 
 #[derive(Default)]
 struct Busy(std::collections::HashSet<String>);
@@ -166,6 +181,23 @@ pub(crate) enum Operation {
         before: Option<WorkspacePath>,
         journal: PathBuf,
     },
+    MovePath {
+        from: WorkspacePath,
+        to: WorkspacePath,
+        journal: PathBuf,
+    },
+    PreviewHierarchy {
+        journal: PathBuf,
+    },
+    PathTransaction {
+        token: String,
+        changes: Vec<FileChange>,
+        directories: Vec<aero_core::transaction::DirectoryChange>,
+        moves: BTreeMap<WorkspacePath, WorkspacePath>,
+        direction: Option<bool>,
+        plan: Option<Box<aero_core::rename::PathPlan>>,
+        journal: PathBuf,
+    },
     SyncReference {
         request: Box<SyncReference>,
         journal: PathBuf,
@@ -217,7 +249,12 @@ pub(crate) enum Operation {
 
 impl Operation {
     pub(super) fn uses_editor_snapshots(&self) -> bool {
-        matches!(self, Self::Paste { .. } | Self::Transaction { direction: Some(_), .. })
+        matches!(
+            self,
+            Self::Paste { .. }
+                | Self::Transaction { direction: Some(_), .. }
+                | Self::PathTransaction { direction: Some(_), .. }
+        )
     }
 
     pub(super) fn cancel(&self, cx: &mut App) {
@@ -233,7 +270,10 @@ impl Operation {
             | Self::TagRename { journal, .. }
             | Self::ApplyMcpReview { journal, .. }
             | Self::CreateChild { journal, .. }
-            | Self::Reparent { journal, .. } => *journal = path,
+            | Self::Reparent { journal, .. }
+            | Self::PreviewHierarchy { journal }
+            | Self::MovePath { journal, .. }
+            | Self::PathTransaction { journal, .. } => *journal = path,
             _ => {}
         }
     }
@@ -242,6 +282,9 @@ impl Operation {
             Self::Paste { .. } => "block_paste",
             Self::CreateChild { .. } => "document_child_create",
             Self::Reparent { .. } => "document_reparent",
+            Self::MovePath { .. } => "path_move",
+            Self::PreviewHierarchy { .. } => "hierarchy_preview",
+            Self::PathTransaction { .. } => "hierarchy_transaction",
             Self::SyncReference { .. } => "sync_reference",
             Self::Transaction { .. } => "workspace_transaction",
             Self::TagRename { .. } => "tag_rename",
@@ -255,9 +298,19 @@ impl Operation {
     }
 }
 
+struct PathHistory {
+    token: String,
+    directories: Vec<aero_core::transaction::DirectoryChange>,
+    moves: BTreeMap<WorkspacePath, WorkspacePath>,
+    direction: Option<bool>,
+}
+
 #[derive(Default)]
 struct Outcome {
     history: Vec<(String, Vec<FileChange>, Option<bool>)>,
+    path_history: Option<PathHistory>,
+    moves: BTreeMap<WorkspacePath, WorkspacePath>,
+    preview: Option<(aero_core::rename::PathPlan, PathBuf, String)>,
     open: Option<(WorkspacePath, bool)>,
     show_documents: bool,
     trashed: Option<WorkspacePath>,
@@ -372,6 +425,18 @@ pub(super) fn finish_on_shutdown(
             }
         }
     }))))
+}
+
+fn path_operation(plan: aero_core::rename::PathPlan, journal: PathBuf) -> Operation {
+    Operation::PathTransaction {
+        token: aero_core::identity::new_block_id(),
+        changes: plan.changes().to_vec(),
+        directories: plan.directories().to_vec(),
+        moves: plan.moves().clone(),
+        direction: None,
+        plan: Some(Box::new(plan)),
+        journal,
+    }
 }
 
 fn collision(error: &WorkspaceError) -> bool {
@@ -548,39 +613,55 @@ fn execute_with_paste_snapshot(
                 .map(|change| change.path.clone())
                 .collect();
             observed.sort();
-            let changes = prepare_transaction(workspace, &journal, changes, control, Default::default())?
-                .commit_checked(workspace, || {
-                    let mut notes = workspace.notes().map_err(|e| e.to_string())?;
-                    let included = notes.binary_search(&child);
-                    if let Ok(index) = included {
-                        notes.remove(index);
-                    } else if workspace.exists(&child) {
-                        return Err("新建子文档被 Workspace 忽略规则排除".into());
-                    }
-                    if notes != observed {
-                        return Err("Workspace 文件列表已变化，请重新创建子文档".into());
-                    }
-                    Ok(())
-                })?;
+            let mut directories = Vec::new();
+            let mut directory = child.parent();
+            while !directory.is_empty() {
+                let path = WorkspacePath::new(directory).map_err(|e| e.to_string())?;
+                if !workspace.exists(&path) {
+                    directories.push(aero_core::transaction::DirectoryChange {
+                        path,
+                        before: false,
+                        after: true,
+                    });
+                }
+                directory = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+            let transaction = Transaction::prepare_paths(workspace, &journal, changes, &directories)?;
+            if let Some(control) = control
+                && let Err(error) = control.begin_commit()
+            {
+                transaction.cancel(workspace)?;
+                return Err(error);
+            }
+            let changes = transaction.commit_checked(workspace, || {
+                let mut notes = workspace.notes().map_err(|e| e.to_string())?;
+                let included = notes.binary_search(&child);
+                if let Ok(index) = included {
+                    notes.remove(index);
+                } else if workspace.exists(&child) {
+                    return Err("新建子文档被 Workspace 忽略规则排除".into());
+                }
+                if notes != observed {
+                    return Err("Workspace 文件列表已变化，请重新创建子文档".into());
+                }
+                Ok(())
+            })?;
             outcome.touched = changes.iter().map(|change| change.path.clone()).collect();
-            outcome.history.push((aero_core::identity::new_block_id(), changes, None));
+            let token = aero_core::identity::new_block_id();
+            outcome.path_history = Some(PathHistory {
+                token: token.clone(),
+                directories,
+                moves: BTreeMap::new(),
+                direction: None,
+            });
+            outcome.history.push((token, changes, None));
             outcome.open = Some((child, true));
             outcome.show_documents = true;
         }
         Operation::Reparent { path, parent, before, journal } => {
-            let changes = aero_core::relations::reparent(workspace, &path, parent.as_ref(), before.as_ref())?;
-            return execute_controlled(
-                workspace,
-                Operation::Transaction {
-                    token: aero_core::identity::new_block_id(),
-                    changes,
-                    history_changes: None,
-                    direction: None,
-                    open: None,
-                    journal,
-                },
-                control,
-            );
+            let plan =
+                aero_core::relations::reparent_plan(workspace, &path, parent.as_ref(), before.as_ref())?;
+            return execute_controlled(workspace, path_operation(plan, journal), control);
         }
         Operation::SyncReference { request, journal } => {
             return insert_sync(workspace, *request, &journal, control);
@@ -640,6 +721,70 @@ fn execute_with_paste_snapshot(
                     .unwrap_or_else(|| changes.into_iter().filter(|c| c.before != c.after).collect()),
                 direction,
             ));
+        }
+        Operation::MovePath { from, to, journal } => {
+            let plan = aero_core::rename::PathPlan::prepare(
+                workspace,
+                BTreeMap::from([(from.clone(), to.clone())]),
+                Vec::new(),
+            )?;
+            return execute_controlled(workspace, path_operation(plan, journal), control);
+        }
+        Operation::PreviewHierarchy { journal } => {
+            let plan = aero_core::relations::migration(workspace)?;
+            outcome.preview = Some((plan, journal, "保留文档 ID 与同级顺序，并移除旧 aero.parent。".into()));
+        }
+        Operation::PathTransaction { token, changes, directories, moves, direction, plan, journal } => {
+            if let Some(plan) = &plan {
+                plan.validate(workspace, false)?;
+            }
+            let mut changes = changes;
+            if direction.is_some() {
+                for change in &mut changes {
+                    let Some(editor) = editors.get(&change.path) else { continue };
+                    if editor.has_other_cut(None)
+                        || change.before.as_deref() != Some(editor.bytes(None)?.as_slice())
+                    {
+                        return Err(format!("{} 的编辑内容已变化，请重试关联操作", change.path));
+                    }
+                    let (bytes, stamp) = workspace.read_bytes(&change.path).map_err(|e| e.to_string())?;
+                    if stamp.hash != editor.known.hash {
+                        return Err(format!("文件版本冲突：{}", change.path));
+                    }
+                    change.before = Some(bytes);
+                }
+            }
+            changes.sort_by_key(|change| change.after.is_none());
+            let tx = Transaction::prepare_paths(workspace, &journal, changes, &directories)?;
+            if let Some(control) = control
+                && let Err(error) = control.begin_commit()
+            {
+                tx.cancel(workspace)?;
+                return Err(error);
+            }
+            let mut written = false;
+            let changes = tx.commit_checked(workspace, || {
+                if let Some(plan) = &plan {
+                    plan.validate(workspace, written)?;
+                }
+                written = true;
+                Ok(())
+            })?;
+            outcome.touched = changes.iter().map(|change| change.path.clone()).collect();
+            outcome.removed = changes
+                .iter()
+                .filter(|change| change.after.is_none() && !moves.contains_key(&change.path))
+                .map(|change| {
+                    let parent = WorkspacePath::new(&format!("{}.md", change.path.parent()))
+                        .ok()
+                        .filter(|path| workspace.exists(path));
+                    (change.path.clone(), parent)
+                })
+                .collect();
+            outcome.moves = moves.clone();
+            outcome.path_history = Some(PathHistory { token: token.clone(), directories, moves, direction });
+            outcome.history.push((token, changes, direction));
+            outcome.show_documents = true;
         }
         Operation::TagRename { token, old, new, journal } => {
             let mut changes = Vec::new();
@@ -792,6 +937,104 @@ pub(crate) fn execute_test(workspace: &Workspace, operation: Operation) -> Resul
 }
 
 impl WorkspaceView {
+    fn retarget_path_operation(
+        &mut self,
+        workspace: &str,
+        moves: &BTreeMap<WorkspacePath, WorkspacePath>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open.as_ref().is_none_or(|open| open.workspace.id() != workspace) {
+            return;
+        }
+        let map = |path: &WorkspacePath| moves.get(path).cloned().unwrap_or_else(|| path.clone());
+        if let Some(open) = self.open.as_mut() {
+            for tab in &mut open.tabs {
+                tab.retarget(&map);
+            }
+            for path in open.recent.iter_mut().chain(open.closed.iter_mut()) {
+                *path = map(path);
+            }
+            open.search.update(cx, |s, cx| s.resync(cx));
+            open.semantic.update(cx, |s, cx| s.rescan(cx));
+            let current = open.editor().map(|editor| editor.read(cx).path().clone());
+            open.backlinks.update(cx, |view, cx| view.set_note(current.clone(), cx));
+            open.shared_backlinks.update(cx, |view, cx| view.set_note(current.clone(), cx));
+            open.tree.update(cx, |tree, cx| {
+                tree.rescan_in_background(cx);
+                tree.select(current, cx);
+            });
+        }
+        self.set_favorites(self.favorites().iter().map(map).collect(), cx);
+        self.tabs_changed(cx);
+        cx.notify();
+    }
+
+    fn show_hierarchy_preview(
+        &mut self,
+        plan: aero_core::rename::PathPlan,
+        journal: PathBuf,
+        description: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = plan.changes().iter().filter(|change| change.before != change.after).count();
+        if changed == 0 {
+            window.push_notification(Notification::info("没有需要迁移的旧笔记层级。"), cx);
+            return;
+        }
+        let Some(open) = &self.open else { return };
+        let workspace_id = open.workspace.id().to_owned();
+        let paths = plan.moves().iter().map(|(from, to)| format!("{from} → {to}")).collect::<Vec<_>>();
+        let confirm = std::rc::Rc::new(cx.listener(move |this, _, window, cx| {
+            window.close_dialog(cx);
+            if this.open.as_ref().is_none_or(|open| open.workspace.id() != workspace_id) {
+                return;
+            }
+            this.request_operation(
+                PendingOperation::File(path_operation(plan.clone(), journal.clone())),
+                window,
+                cx,
+            );
+        }));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("迁移笔记层级")
+                .width(px(640.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(format!(
+                            "移动 {} 个文件，修改 {changed} 个文件记录。{description} 确认前不会改动磁盘。",
+                            paths.len()
+                        ))
+                        .child(
+                            div().id("hierarchy-preview-paths").max_h(px(320.)).overflow_y_scroll().child(
+                                v_flex()
+                                    .gap_1()
+                                    .children(paths.iter().cloned().map(|path| div().text_sm().child(path))),
+                            ),
+                        ),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div().debug_selector(|| "hierarchy-cancel".into()).child(
+                                Button::new("hierarchy-cancel")
+                                    .label("取消")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            ),
+                        )
+                        .child(div().debug_selector(|| "hierarchy-confirm".into()).child(
+                            Button::new("hierarchy-confirm").primary().label("确认迁移").on_click({
+                                let confirm = confirm.clone();
+                                move |event, window, cx| confirm(event, window, cx)
+                            }),
+                        )),
+                )
+        });
+    }
+
     pub(super) fn execute_file_operation(
         &mut self,
         operation: Operation,
@@ -807,7 +1050,8 @@ impl WorkspaceView {
         };
         let protected = operation.uses_editor_snapshots();
         let editors = Editor::live_editors(workspace.id(), cx);
-        if let Operation::Transaction { token, direction: Some(redo), changes, .. } = &operation
+        if let Operation::Transaction { token, direction: Some(redo), changes, .. }
+        | Operation::PathTransaction { token, direction: Some(redo), changes, .. } = &operation
             && editors.iter().any(|editor| {
                 let e = editor.read(cx);
                 changes.iter().any(|c| &c.path == e.path())
@@ -867,6 +1111,7 @@ impl WorkspaceView {
                 tab.retarget(&Clone::clone);
             }
         }
+        self.rename_pending = matches!(operation, Operation::MovePath { .. });
         self.session_closing = true;
         self.quick_open = None;
         self.focus_handle.focus(window, cx);
@@ -874,11 +1119,40 @@ impl WorkspaceView {
         let control = Arc::new(Control::default());
         self.file_control = Some(control.clone());
         let worker_diagnostic = diagnostic.clone();
+        let recovery_move = match &operation {
+            Operation::MovePath { from, to, .. } => {
+                Some((from.clone(), to.clone(), workspace.fs_path(from).is_dir()))
+            }
+            _ => None,
+        };
         let thread = std::thread::spawn(move || {
             worker_diagnostic.stage("disk_work", Default::default());
             let result = worker_diagnostic.scope(|| {
                 execute_with_paste_snapshot(&workspace, operation, Some(&control), &snapshots, || {})
             });
+            let result = match (result, recovery_move) {
+                (Err(error), Some((from, to, directory))) => {
+                    let moves = paths
+                        .iter()
+                        .filter_map(|path| {
+                            let mapped = super::moved_path(path, &from, &to, directory);
+                            (!workspace.exists(path) && workspace.exists(&mapped))
+                                .then_some((path.clone(), mapped))
+                        })
+                        .collect::<BTreeMap<_, _>>();
+                    if moves.is_empty() {
+                        Err(error)
+                    } else {
+                        Ok(Outcome {
+                            touched: moves.keys().cloned().collect(),
+                            moves,
+                            error: Some(error),
+                            ..Default::default()
+                        })
+                    }
+                }
+                (result, _) => result,
+            };
             worker_diagnostic.stage("disk_finished", Default::default());
             let loaded = paths
                 .into_iter()
@@ -888,7 +1162,9 @@ impl WorkspaceView {
                     })
                 })
                 .map(|path| {
-                    let document = workspace.read(&path);
+                    let mapped =
+                        result.as_ref().ok().and_then(|outcome| outcome.moves.get(&path)).unwrap_or(&path);
+                    let document = workspace.read(mapped);
                     (path, document)
                 })
                 .collect::<Vec<_>>();
@@ -902,6 +1178,7 @@ impl WorkspaceView {
                 this.file_control = None;
                 this.io_task = None;
                 this.session_closing = false;
+                this.rename_pending = false;
                 let Some(open) = &this.open else {
                     this.file_guard = None;
                     return;
@@ -912,6 +1189,17 @@ impl WorkspaceView {
                     Err(error) => (Err(error.to_string()), Vec::new()),
                 };
                 if let Ok(outcome) = &outcome {
+                    if let Some(PathHistory { token, directories, moves, direction }) = &outcome.path_history
+                    {
+                        super::history::record_paths(
+                            open.workspace.id(),
+                            token,
+                            directories,
+                            moves,
+                            *direction,
+                            cx,
+                        );
+                    }
                     for (token, changes, direction) in &outcome.history {
                         super::history::record(open.workspace.id(), token, changes, *direction, cx);
                     }
@@ -930,6 +1218,33 @@ impl WorkspaceView {
                         && editor.update(cx, |e, _| e.protect_unsaved_transaction_state())
                     {
                         editor.update(cx, |e, cx| e.resume_io(cx));
+                        continue;
+                    }
+                    if let Ok(outcome) = &outcome
+                        && let Some(mapped) = outcome.moves.get(&path)
+                        && let Some((token, changes, direction)) = outcome.history.first()
+                        && let Some(destination) = changes.iter().find(|change| &change.path == mapped)
+                        && let Some((_, Ok((_, stamp)))) = loaded.iter().find(|(p, _)| p == &path)
+                    {
+                        let source = changes.iter().find(|change| change.path == path);
+                        let change = FileChange {
+                            path: mapped.clone(),
+                            before: source.and_then(|change| change.before.clone()),
+                            after: destination.after.clone(),
+                        };
+                        editor.update(cx, |e, cx| {
+                            e.set_path(mapped.clone(), cx);
+                            e.finish_transaction(token, &change, *direction, Some(*stamp), cx);
+                        });
+                        continue;
+                    }
+                    if let Ok(outcome) = &outcome
+                        && let Some(mapped) = outcome.moves.get(&path)
+                        && let Some((_, Ok((document, stamp)))) = loaded.iter().find(|(p, _)| p == &path)
+                    {
+                        editor.update(cx, |e, cx| {
+                            e.finish_file_operation(mapped.clone(), Ok((document.clone(), *stamp)), cx)
+                        });
                         continue;
                     }
                     if let Ok(outcome) = &outcome
@@ -973,6 +1288,22 @@ impl WorkspaceView {
                 if let Some(token) = &cut_token {
                     Editor::complete_cut(token, outcome.error.is_none(), cx);
                 }
+                if !outcome.moves.is_empty() {
+                    this.retarget_path_operation(&workspace_id, &outcome.moves, cx);
+                    let views: Vec<_> = cx
+                        .try_global::<Views>()
+                        .into_iter()
+                        .flat_map(|views| &views.0)
+                        .filter(|view| view.entity_id() != cx.entity_id())
+                        .filter_map(WeakEntity::upgrade)
+                        .collect();
+                    for view in views {
+                        view.update(cx, |view, cx| {
+                            view.retarget_path_operation(&workspace_id, &outcome.moves, cx)
+                        });
+                    }
+                }
+                let Some(open) = &this.open else { return };
                 diagnostic.finish(if outcome.error.is_some() {
                     crate::diagnostics::Outcome::Failed
                 } else {
@@ -1000,6 +1331,15 @@ impl WorkspaceView {
                         open.search.update(cx, |s, cx| s.note_removed(path.clone(), cx));
                     }
                     this.set_favorites(this.favorites().into_iter().filter(|p| p != &path).collect(), cx);
+                }
+                if outcome.show_documents {
+                    this.show_sidebar(SidebarTab::Files, cx);
+                    if let Some(open) = &this.open {
+                        open.tree.update(cx, |tree, cx| tree.set_documents(true, cx));
+                    }
+                }
+                if let Some((plan, journal, description)) = outcome.preview {
+                    this.show_hierarchy_preview(plan, journal, description, window, cx);
                 }
                 if let Some((path, created)) = outcome.open {
                     if outcome.show_documents {
