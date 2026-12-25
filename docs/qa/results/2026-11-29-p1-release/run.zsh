@@ -4,6 +4,7 @@ unsetopt bg_nice
 root=${1:A}
 binary=${2:A}
 theme=$3
+[[ "$theme" == light || "$theme" == dark ]]
 run_name=$4
 window_script=${5:A}
 count=${6:-200}
@@ -14,6 +15,8 @@ state="$root/$run_name-state"
 mkdir -p "$root"
 mkdir "$state"
 mkdir "$state/vault" "$state/application"
+mkdir -p "$state/application/Library/Application Support/Aero"
+print -r -- "theme = \"$theme\"" > "$state/application/Library/Application Support/Aero/state.toml"
 python3 "$here/fixture.py" "$state/vault" --scenario "$scenario"
 note="$state/vault/$scenario.md"
 cp "$note" "$state/original.md"

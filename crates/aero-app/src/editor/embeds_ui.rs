@@ -40,6 +40,8 @@ pub(super) struct Embeds {
     scan_count: usize,
     #[cfg(test)]
     pub(super) root_scan_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(super) root_materializations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -236,42 +238,76 @@ impl super::Editor {
             if debounce {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
             }
-            let Ok((revision, snapshot, workspace, directory, overlays, copies)) =
-                this.update(cx, |this, cx| {
-                    #[cfg(test)]
-                    {
-                        this.embeds.scan_count += 1;
+            let Ok((
+                revision,
+                snapshot,
+                root_metadata,
+                workspace,
+                directory,
+                overlays,
+                metadata,
+                stale,
+                copies,
+            )) = this.update(cx, |this, cx| {
+                #[cfg(test)]
+                {
+                    this.embeds.scan_count += 1;
+                }
+                let mut copies = HashSet::new();
+                let mut metadata = aero_core::links::Resolver::new();
+                let mut stale = HashSet::new();
+                let mut overlay = |editor: &super::Editor| {
+                    if let Some(super::Banner::Conflict { copy }) = &editor.banner {
+                        copies.insert(copy.clone());
                     }
-                    let mut copies = HashSet::new();
-                    let mut overlay = |editor: &super::Editor| {
-                        if let Some(super::Banner::Conflict { copy }) = &editor.banner {
-                            copies.insert(copy.clone());
-                        }
-                        (!editor.is_deleted()).then(|| (editor.path.clone(), editor.doc.clone()))
-                    };
-                    let mut overlays: HashMap<_, _> = super::Editor::live_editors(this.workspace.id(), cx)
-                        .into_iter()
-                        .filter(|editor| editor.entity_id() != cx.entity_id())
-                        .filter_map(|editor| overlay(editor.read(cx)))
-                        .collect();
-                    if let Some((path, doc)) = overlay(this) {
-                        overlays.insert(path, doc);
+                    if editor.is_deleted() {
+                        return None;
                     }
-                    (
-                        this.embed_revision(cx),
-                        this.doc.snapshot(),
-                        this.workspace.clone(),
-                        this.link_preview.catalog.clone(),
-                        overlays,
-                        copies,
-                    )
-                })
+                    if editor.doc.is_parse_stale() {
+                        stale.insert(editor.path.clone());
+                    } else {
+                        metadata.insert(
+                            editor.path.clone(),
+                            Some(&editor.title()),
+                            &editor.doc.front_matter_aliases(),
+                        );
+                        metadata.register_identity(&editor.path, &editor.doc);
+                    }
+                    Some((editor.path.clone(), editor.doc.snapshot()))
+                };
+                let mut overlays: HashMap<_, _> = super::Editor::live_editors(this.workspace.id(), cx)
+                    .into_iter()
+                    .filter(|editor| editor.entity_id() != cx.entity_id())
+                    .filter_map(|editor| overlay(editor.read(cx)))
+                    .collect();
+                if let Some((path, snapshot)) = overlay(this) {
+                    overlays.insert(path, snapshot);
+                }
+                let root_metadata = this
+                    .doc
+                    .parsed_embeds()
+                    .zip(this.doc.parsed_links())
+                    .map(|(embeds, links)| (embeds.to_vec(), links.to_vec()));
+                (
+                    this.embed_revision(cx),
+                    this.doc.snapshot(),
+                    root_metadata,
+                    this.workspace.clone(),
+                    this.link_preview.catalog.clone(),
+                    overlays,
+                    metadata,
+                    stale,
+                    copies,
+                )
+            })
             else {
                 return;
             };
             let origin = revision.path.clone();
             #[cfg(test)]
-            let Ok(root_scan_bytes) = this.update(cx, |this, _| this.embeds.root_scan_bytes.clone()) else {
+            let Ok((root_scan_bytes, root_materializations)) = this.update(cx, |this, _| {
+                (this.embeds.root_scan_bytes.clone(), this.embeds.root_materializations.clone())
+            }) else {
                 return;
             };
             let (targets, resolver, resolved, navigation) = cx
@@ -279,25 +315,35 @@ impl super::Editor {
                     let directory =
                         directory.unwrap_or_else(|| crate::catalog::Catalog::new(workspace.clone()));
                     let mut resolver = directory.snapshot().map(|s| s.resolver.clone()).unwrap_or_default();
-                    let mut overlays = overlays;
-                    for (path, doc) in &mut overlays {
-                        if doc.is_parse_stale() {
-                            doc.reparse();
+                    let mut documents = HashMap::new();
+                    for (path, snapshot) in &overlays {
+                        if stale.contains(path) {
+                            #[cfg(test)]
+                            if path == &origin {
+                                root_materializations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let doc = Document::from_text(&snapshot.text().to_string());
+                            resolver.insert(
+                                path.clone(),
+                                Some(&doc.title_or(path.stem())),
+                                &doc.front_matter_aliases(),
+                            );
+                            resolver.register_identity(path, &doc);
+                            documents.insert(path.clone(), doc);
+                        } else {
+                            resolver.overlay_note(path, &metadata);
                         }
-                        resolver.insert(
-                            path.clone(),
-                            Some(&doc.title_or(path.stem())),
-                            &doc.front_matter_aliases(),
-                        );
-                        resolver.register_identity(path, doc);
                     }
                     // A conflict backup is a second version of its open source until the user resolves it.
                     for copy in copies {
                         resolver.remove_identity(&copy);
                     }
-                    let root_metadata = overlays
-                        .get(&origin)
-                        .and_then(|doc| Some((doc.parsed_embeds()?.to_vec(), doc.parsed_links()?.to_vec())))
+                    let root_metadata = root_metadata
+                        .or_else(|| {
+                            documents.get(&origin).and_then(|doc| {
+                                Some((doc.parsed_embeds()?.to_vec(), doc.parsed_links()?.to_vec()))
+                            })
+                        })
                         .unwrap_or_else(|| {
                             #[cfg(test)]
                             root_scan_bytes
@@ -308,7 +354,9 @@ impl super::Editor {
                     let mut targets = HashSet::new();
                     let mut resolved = HashMap::new();
                     let mut navigation = HashMap::new();
-                    let mut queue = std::collections::VecDeque::from([(origin, 0u8, root_metadata)]);
+                    let mut queue = std::collections::VecDeque::from([(origin.clone(), 0u8, root_metadata)]);
+                    #[cfg(test)]
+                    let root = origin;
                     while let Some((origin, depth, (embeds, links))) = queue.pop_front() {
                         let embeds = embeds
                             .into_iter()
@@ -336,8 +384,15 @@ impl super::Editor {
                                 continue;
                             }
                             let disk;
-                            let doc = if let Some(doc) = overlays.get(&path) {
-                                Ok(doc)
+                            let doc = if let Some(snapshot) = overlays.get(&path) {
+                                Ok(&*documents.entry(path.clone()).or_insert_with(|| {
+                                    #[cfg(test)]
+                                    if path == root {
+                                        root_materializations
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    Document::from_text(&snapshot.text().to_string())
+                                }))
                             } else {
                                 disk = super::source_cache::read(&workspace, &path);
                                 disk.as_deref().map_err(|e| format!("无法读取笔记：{e}"))

@@ -46,7 +46,7 @@ mod property_bar;
 mod rich_ui;
 mod selected_input;
 mod slash;
-mod source_cache;
+pub(crate) mod source_cache;
 mod sync_picker;
 mod table;
 mod tags;
@@ -413,10 +413,10 @@ impl Editor {
                 "read_done",
                 crate::diagnostics::Facts { bytes: bytes.len() as u64, ..Default::default() },
             );
-            let doc = Document::from_bytes(&bytes)
+            let doc = source_cache::parse(&workspace, &path, bytes, stamp)
                 .map_err(|_| WorkspaceError::Utf8 { path: workspace.fs_path(&path) })?;
             operation.stage("parse_done", Default::default());
-            Ok((doc, stamp))
+            Ok((doc.as_ref().clone(), stamp))
         });
         operation.finish(if result.is_ok() {
             crate::diagnostics::Outcome::Ok

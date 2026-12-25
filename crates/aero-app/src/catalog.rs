@@ -124,7 +124,7 @@ impl Catalog {
                 if let Some(stamp) = stamp {
                     stamps.insert(path.clone(), stamp);
                 }
-                let note = match self.workspace.read(&path) {
+                let note = match crate::editor::source_cache::load(&self.workspace, &path) {
                     Ok((doc, _)) => {
                         let note = NoteSummary::from_document(path.clone(), &doc);
                         resolver.insert(path.clone(), Some(&note.title), &note.aliases);

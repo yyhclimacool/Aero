@@ -118,6 +118,27 @@ impl Resolver {
         self.by_path.insert(key, path);
     }
 
+    /// Apply one note's registered metadata without retaining its document.
+    pub fn overlay_note(&mut self, path: &WorkspacePath, metadata: &Self) {
+        self.remove(path);
+        let key = fold(path.as_str());
+        let Some(registered) = metadata.by_path.get(&key) else { return };
+        self.insert(registered.clone(), None, &metadata.names_of[&key]);
+        let Some((document, blocks)) = metadata.identities_of.get(registered) else { return };
+        if let Some(id) = document {
+            insert_sorted(self.by_document_id.entry(id.clone()).or_default(), registered.clone());
+        }
+        let mut copied = std::collections::HashSet::new();
+        for id in blocks {
+            if copied.insert(id) {
+                self.by_block_id.entry(id.clone()).or_default().extend(
+                    metadata.by_block_id[id].iter().filter(|(owner, _)| owner == registered).cloned(),
+                );
+            }
+        }
+        self.identities_of.insert(registered.clone(), (document.clone(), blocks.clone()));
+    }
+
     pub fn remove(&mut self, path: &WorkspacePath) {
         self.remove_identity(path);
         let key = fold(path.as_str());
@@ -1287,6 +1308,41 @@ mod tests {
         r.insert(note("a.md"), None, &[]);
         assert_eq!(r.neighbors(&note("target.md"), None, &[]), [note("target.md")]);
         assert!(r.contested().is_empty());
+    }
+
+    #[test]
+    fn metadata_overlay_replaces_one_note_and_preserves_identity_ambiguity() {
+        let path = note("root.md");
+        let old = crate::Document::from_text(
+            "---\naero:\n  id: d-01arz3ndektsv4rrffq69g5faz\ntitle: Old\n---\n\nold ^b-01arz3ndektsv4rrffq69g5faz\n",
+        );
+        let new = crate::Document::from_text(
+            "---\naero:\n  id: d-01arz3ndektsv4rrffq69g5fav\ntitle: New\naliases: [Fresh]\n---\n\none ^b-01arz3ndektsv4rrffq69g5fav\n\ntwo ^b-01arz3ndektsv4rrffq69g5fav\n",
+        );
+        let mut resolver = Resolver::new();
+        resolver.insert(path.clone(), Some("Old"), &[]);
+        resolver.register_identity(&path, &old);
+        resolver.insert(note("peer.md"), Some("Peer"), &[]);
+        let mut metadata = Resolver::new();
+        metadata.insert(path.clone(), Some("New"), &new.front_matter_aliases());
+        metadata.register_identity(&path, &new);
+        let mut expected = resolver.clone();
+        expected.insert(path.clone(), Some("New"), &new.front_matter_aliases());
+        expected.register_identity(&path, &new);
+        resolver.overlay_note(&path, &metadata);
+        assert_eq!(resolver.resolve("Old", None, ""), Resolution::Unresolved);
+        assert_eq!(
+            resolver.resolve("Fresh", None, ""),
+            Resolution::Resolved { path: path.clone(), fragment: None }
+        );
+        assert_eq!(resolver.resolve("Peer", None, ""), expected.resolve("Peer", None, ""));
+        assert!(resolver.by_document_id.contains_key("d-01arz3ndektsv4rrffq69g5fav"));
+        assert_eq!(resolver.by_document_id, expected.by_document_id);
+        assert_eq!(resolver.by_block_id, expected.by_block_id);
+        assert_eq!(resolver.identities_of, expected.identities_of);
+        resolver.overlay_note(&path, &Resolver::new());
+        assert_eq!(resolver.len(), 1);
+        assert!(!resolver.identities_of.contains_key(&path));
     }
 
     #[test]

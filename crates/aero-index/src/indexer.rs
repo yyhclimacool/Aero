@@ -521,6 +521,22 @@ impl Indexer {
         })
     }
 
+    /// Update an indexed revision's stamp; return false when its content hash or size differs.
+    pub fn refresh_unchanged_stamp(
+        &mut self,
+        path: &WorkspacePath,
+        stamp: FileStamp,
+    ) -> Result<bool, IndexerError> {
+        let Some(row) = self.meta.note_by_path(path.as_str())? else { return Ok(false) };
+        if row.stamp.hash != stamp.hash || row.stamp.size != stamp.size {
+            return Ok(false);
+        }
+        if row.stamp != stamp {
+            self.meta.upsert_note(&NoteRow { stamp, ..row })?;
+        }
+        Ok(true)
+    }
+
     /// 用刚落盘的源文本索引（编辑器保存后调用，省一次读盘；解析在这里做）。
     pub fn index_text(
         &mut self,
@@ -1025,6 +1041,28 @@ mod tests {
 
     fn paths(hits: &[SearchHit]) -> Vec<(String, u32)> {
         hits.iter().map(|h| (h.path.as_str().to_owned(), h.block_ord)).collect()
+    }
+
+    #[test]
+    fn unchanged_stamp_refresh_preserves_indexed_content_and_links() {
+        let (_dir, mut ix) = setup(&[("a.md", "same body #rust\n\n[[b]]\n"), ("b.md", "target\n")]);
+        assert!(ix.sync_all(|_, _| {}).errors.is_empty());
+        let path = WorkspacePath::new("a.md").unwrap();
+        let old = ix.meta.note_by_path(path.as_str()).unwrap().unwrap();
+        let links = ix.meta.links_rows().unwrap();
+        let blocks = ix.fts.fetch(&[IndexBlock::pk_of(&old.note_id, 0)]).unwrap();
+        let stamp = FileStamp { mtime: old.stamp.mtime + std::time::Duration::from_secs(1), ..old.stamp };
+        assert!(ix.refresh_unchanged_stamp(&path, stamp).unwrap());
+        let updated = ix.meta.note_by_path(path.as_str()).unwrap().unwrap();
+        assert_eq!(updated.stamp, stamp);
+        assert_eq!(updated.note_id, old.note_id);
+        assert_eq!(updated.block_count, old.block_count);
+        assert_eq!(ix.meta.links_rows().unwrap(), links);
+        assert_eq!(ix.fts.fetch(&[IndexBlock::pk_of(&old.note_id, 0)]).unwrap(), blocks);
+        assert!(!ix.refresh_unchanged_stamp(&path, FileStamp { hash: stamp.hash ^ 1, ..stamp }).unwrap());
+        assert!(!ix.refresh_unchanged_stamp(&path, FileStamp { size: stamp.size + 1, ..stamp }).unwrap());
+        assert!(!ix.refresh_unchanged_stamp(&WorkspacePath::new("missing.md").unwrap(), stamp).unwrap());
+        assert_eq!(ix.meta.note_by_path(path.as_str()).unwrap().unwrap().stamp, stamp);
     }
 
     #[test]

@@ -356,6 +356,7 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
         }
         let reset = try input.key(resetKey, flags: resetFlags)
         _ = try awaitGlyph(from: reset, matching: blank, stage: "Reset warm-up glyph")
+        let inputStarted = Date().timeIntervalSince1970
         var keyRows: [[String: Any]] = []
         for trial in 0 ..< count + 15 {
             // Vary the event phase against the 60 Hz compositor clock.
@@ -377,6 +378,7 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
         try input.mouse(.mouseMoved, 790, 590)
         try await sleep(0.25)
         let scrollWarmup = 60
+        let scrollStarted = Date().timeIntervalSince1970
         let wheelStart = mach_absolute_time()
         var sent: [UInt64] = []
         for tick in 0 ... scrollWarmup + scrollSeconds * 60 {
@@ -398,6 +400,9 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
                                 displayed.last.map { ms($0.display, end) } ?? ms(scrollStart, end)]
         var result: [String: Any] = [
             "theme": theme, "display_hz": actual.refreshRate, "window_width": window.frame.width,
+            "low_power_mode": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "thermal_state": ProcessInfo.processInfo.thermalState.rawValue,
+            "input_started_unix_seconds": inputStarted, "scroll_started_unix_seconds": scrollStarted,
             "window_height": window.frame.height, "retina_scale": filter.pointPixelScale,
             "probe_background_luma": background,
             "glyph_probe_mask_pixels": mask.count, "calibrated_glyph": "M", "input_samples": keyRows,
@@ -415,6 +420,7 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
                 && blankFrames.allSatisfy { abs(Int($0.probe[index]) - Int(blank.probe[index])) <= 20 }
         }
         guard textMask.count >= 20 else { throw Failure("No stable text mask for note-open frames.") }
+        result["reopen_started_unix_seconds"] = Date().timeIntervalSince1970
         try input.click(90, 191)
         try await sleep(0.6)
         try input.key(18, flags: .maskCommand)

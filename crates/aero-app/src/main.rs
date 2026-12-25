@@ -59,6 +59,16 @@ fn sync_window_theme(window: &mut Window, cx: &mut App) {
     appearance::apply_theme(appearance::appearance(cx).theme, Some(window), cx);
 }
 
+fn application_window_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
+        window_min_size: Some(size(px(760.), px(480.))),
+        // Native pacing keeps interaction responsive; inactivity and thermal limits still apply.
+        low_power_frame_interval: None,
+        ..TitleBar::window_options()
+    }
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = updates::apply_from_args(&args) {
@@ -93,11 +103,7 @@ fn main() {
         }
 
         #[cfg_attr(not(debug_assertions), allow(unused_mut))]
-        let mut options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
-            window_min_size: Some(size(px(760.), px(480.))),
-            ..TitleBar::window_options()
-        };
+        let mut options = application_window_options(cx);
         #[cfg(debug_assertions)]
         ui_channel::prepare_window(&mut options, cx);
 
@@ -131,4 +137,17 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::application_window_options;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn active_window_keeps_native_cadence_in_low_power_mode(cx: &mut TestAppContext) {
+        let options = cx.update(|cx| application_window_options(cx));
+        assert_eq!(options.low_power_frame_interval, None);
+        assert_eq!(options.inactive_frame_interval, Some(std::time::Duration::from_micros(33_333)));
+    }
 }

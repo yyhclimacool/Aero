@@ -40,5 +40,95 @@
     "Memory has not met the complete GUI budget",
     "Cold startup, P3 shared sources and nightly regression budget remain unverified",
     "A preceding complete P2 run had a 106.76425 ms scroll gap; the final rerun passed the existing 100 ms requirement"
-  ]
+  ],
+  "continuation": {
+    "base_commit": "cb152b3",
+    "after_binary_sha256": "5527a1f6a82c40101ebccc7ef4928e7f342c8985b4fa8251fbf558338c782e8d",
+    "before_binary_sha256": "981f313a1a887dc942d58d6a4bfa5b99183023452d519f28bb1baef4d4dd5c32",
+    "low_power_mode": false,
+    "thermal_state": 0,
+    "input_trials_per_run": 200,
+    "scroll_seconds_per_run": 30,
+    "reopen_trials_per_run": 10,
+    "input_scroll_reopen_gate": "passed for P1 and P2 in both themes; P1 reopen checked against 100 ms",
+    "cache_limit_entries": 128,
+    "cache_limit_estimated_bytes": 33554432,
+    "cache_limit_scope": "Cache-owned estimated Rope, block tree, attributes, links and parse report storage; active readers, layout and native indexes are not included",
+    "full_test_passed": 1379,
+    "full_test_ignored": 4,
+    "strict_clippy": "passed",
+    "library_docs": "passed for core, index and embedding",
+    "debug_release_build": "passed",
+    "fixture_byte_comparison": "passed",
+    "debug_ui": "Both themes: no body pixel movement after excluding save-time status; Unicode save/undo and structural Enter/undo restore bytes; all visible external source references update from S0 to S1",
+    "runs": {
+      "p1_light": {
+        "file": "noop-p1-light.json",
+        "input_p95_ms": 36.682125,
+        "input_p99_ms": 40.1455,
+        "scroll_p95_ms": 17.344375,
+        "scroll_max_gap_ms": 81.84949999999999,
+        "reopen_p95_ms": 57.70633333333333,
+        "peak_rss_mib": 382.390625,
+        "tail_rss_mib": 380.6015625
+      },
+      "p1_dark": {
+        "file": "noop-p1-dark.json",
+        "input_p95_ms": 40.21883333333333,
+        "input_p99_ms": 40.707,
+        "scroll_p95_ms": 17.341791666666666,
+        "scroll_max_gap_ms": 21.508541666666666,
+        "reopen_p95_ms": 63.250375,
+        "peak_rss_mib": 350.140625,
+        "tail_rss_mib": 349.75
+      },
+      "p2_light": {
+        "file": "noop-p2-light.json",
+        "input_p95_ms": 40.31816666666666,
+        "input_p99_ms": 48.85516666666666,
+        "scroll_p95_ms": 17.311791666666664,
+        "scroll_max_gap_ms": 33.997625,
+        "reopen_p95_ms": 56.50370833333333,
+        "peak_rss_mib": 1439.609375,
+        "tail_rss_mib": 1244.1875,
+        "index_write_count": 2,
+        "index_noop_count": 11,
+        "malloc_allocated_vmmap": "162.6M",
+        "malloc_fragmentation_vmmap": "382.3M",
+        "physical_footprint_vmmap": "933.5M"
+      },
+      "p2_dark": {
+        "file": "noop-p2-dark.json",
+        "input_p95_ms": 41.144124999999995,
+        "input_p99_ms": 50.9355,
+        "scroll_p95_ms": 17.242708333333333,
+        "scroll_max_gap_ms": 34.01054166666667,
+        "reopen_p95_ms": 70.97604166666666,
+        "peak_rss_mib": 1658.1875,
+        "tail_rss_mib": 1314.984375
+      }
+    },
+    "matched_light_baseline": {
+      "p1_file": "current-before-p1-light.json",
+      "p1_input_p95_ms": 32.154125,
+      "p1_scroll_p95_ms": 17.241958333333333,
+      "p1_reopen_p95_ms": 73.01391666666666,
+      "p1_peak_rss_mib": 638.296875,
+      "p1_tail_rss_mib": 501.96875,
+      "p2_file": "current-before-p2-light.json",
+      "p2_input_p95_ms": 34.34795833333333,
+      "p2_scroll_p95_ms": 17.296916666666664,
+      "p2_reopen_p95_ms": 162.927125,
+      "p2_peak_rss_mib": 1548.71875,
+      "p2_tail_rss_mib": 1382.53125,
+      "p2_malloc_allocated_vmmap": "539.3M"
+    },
+    "limitations": [
+      "Early P1 low-power samples are not a matched baseline for the final normal-power runs",
+      "Real low-power mode, cold startup, P3 and complete GUI or large-library matrices remain open",
+      "P2 remains memory-intensive; lower allocator live bytes do not mean RSS or the full memory budget is solved",
+      "The matched memory comparison is light-theme only; nightly and dark-theme 20% regression gates are not closed",
+      "RSS peaks use one-second samples; vmmap snapshots and physical footprint have different timing and accounting"
+    ]
+  }
 }

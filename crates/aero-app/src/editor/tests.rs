@@ -7368,6 +7368,86 @@ fn large_source() -> String {
 }
 
 #[gpui_kit::test]
+fn cached_disk_parse_keeps_editing_and_history_independent(cx: &mut TestAppContext) {
+    let source = "---\ntitle: Original\n---\n\nbody é 😀\n";
+    let (_dir, workspace, path, editor) = open(cx, source);
+    let snapshot = super::source_cache::read(&workspace, &path).unwrap();
+    let (mut document, stamp) = Editor::load(workspace.clone(), path.clone()).unwrap();
+    assert_eq!(snapshot.to_string(), source);
+    assert_eq!(stamp.hash, aero_core::hash_bytes(source.as_bytes()));
+    document.edit(aero_core::Edit::insert(document.len(), "new")).unwrap();
+    document.reparse();
+    assert_eq!(snapshot.to_string(), source, "the disk snapshot must remain immutable");
+    assert!(!snapshot.can_undo());
+    assert!(document.can_undo());
+    assert_eq!(editor.read_with(cx, |e, _| e.doc.to_string()), source);
+    workspace.write_bytes(&path, b"replacement\n").unwrap();
+    let (updated, _) = Editor::load(workspace, path).unwrap();
+    assert_eq!(updated.to_string(), "replacement\n");
+}
+
+#[gpui_kit::test]
+fn external_reference_prefetch_does_not_clone_the_large_origin(cx: &mut TestAppContext) {
+    let source = format!("intro\n\n![[source]]\n\n{}", "paragraph {.red}\n\n".repeat(4000));
+    let (_dir, workspace, _, editor) = open(cx, &source);
+    workspace.create_bytes(&WorkspacePath::new("source.md").unwrap(), b"external body\n").unwrap();
+    editor.update(cx, |e, cx| e.refresh_embeds(cx));
+    cx.run_until_parked();
+    editor.read_with(cx, |e, _| {
+        assert!(e.embeds.revision.is_some());
+        assert_eq!(
+            e.embeds.root_materializations.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "unreferenced origin content should remain in the editor"
+        );
+        match e.embed_view_from("source", None, None) {
+            super::embeds_ui::EmbedView::Ready { source, .. } => assert_eq!(source, "external body"),
+            _ => panic!("external reference did not finish loading"),
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn reference_snapshots_preserve_unsaved_sources_and_cycles(cx: &mut TestAppContext) {
+    let (_dir, workspace, _, editor) = open(cx, "root disk ^target\n\n![[Live]]\n");
+    let path = WorkspacePath::new("b.md").unwrap();
+    workspace.create_bytes(&path, b"---\ntitle: Disk\n---\n\ndisk body\n").unwrap();
+    let (mut doc, stamp) = Editor::load(workspace.clone(), path.clone()).unwrap();
+    doc.edit(aero_core::Edit::replace(
+        0..doc.len(),
+        "---\ntitle: Live\n---\n\nlive body\n\n![[a#^target]]\n",
+    ))
+    .unwrap();
+    doc.reparse();
+    let source = cx.new(|cx| Editor::new(workspace.clone(), path, doc, stamp, cx));
+    editor.update(cx, |e, cx| {
+        e.doc.edit(aero_core::Edit::replace(5..9, "unsaved")).unwrap();
+        e.after_doc_change(cx);
+        e.refresh_embeds(cx);
+    });
+    cx.run_until_parked();
+    editor.read_with(cx, |e, _| {
+        match e.embed_view_from("Live", None, None) {
+            super::embeds_ui::EmbedView::Ready { source, .. } => assert!(source.contains("live body")),
+            _ => panic!("unsaved source title was not overlaid"),
+        }
+        let target = WorkspacePath::new("b.md").unwrap();
+        match e.embed_view_from("a", Some("^target"), Some(&target)) {
+            super::embeds_ui::EmbedView::Ready { source, .. } => assert_eq!(source, "root unsaved ^target"),
+            _ => panic!("cycle lost the unsaved origin"),
+        }
+        assert!(e.navigation_label("a", "^target", Some(&target)).unwrap().contains("root unsaved"));
+        assert!(e.embeds.root_materializations.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    });
+    assert_eq!(source.read_with(cx, |e, _| e.doc.to_string()).matches("live body").count(), 1);
+    assert!(
+        std::fs::read_to_string(workspace.fs_path(&WorkspacePath::new("a.md").unwrap()))
+            .unwrap()
+            .contains("root disk")
+    );
+}
+
+#[gpui_kit::test]
 fn embed_prefetch_reuses_the_current_documents_parsed_links(cx: &mut TestAppContext) {
     let source = format!("intro\n\n[[#^target]]\n\n![[#^target]]\n\n{}", large_source());
     let (_dir, _workspace, _path, editor) = open(cx, &source);

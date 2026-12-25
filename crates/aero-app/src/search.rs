@@ -408,7 +408,7 @@ impl SearchService {
                     if path == current_path {
                         continue;
                     }
-                    let doc = match workspace.read(&path) {
+                    let doc = match crate::editor::source_cache::load(&workspace, &path) {
                         Ok((doc, _)) => doc,
                         Err(_) if !workspace.exists(&path) => continue,
                         Err(err) => return Err(err.to_string()),
@@ -444,7 +444,7 @@ impl SearchService {
             }
             let mut counts = std::collections::BTreeMap::<String, u64>::new();
             for path in workspace.notes().map_err(|e| e.to_string())? {
-                let doc = match workspace.read(&path) {
+                let doc = match crate::editor::source_cache::load(&workspace, &path) {
                     Ok((doc, _)) => doc,
                     Err(_) if !workspace.exists(&path) => continue,
                     Err(err) => return Err(err.to_string()),
@@ -493,8 +493,15 @@ impl SearchService {
     ) {
         self.catalog.touch([path.clone()]);
         cx.notify();
+        let workspace = self.workspace.clone();
         self.run(cx, false, move |ix| {
-            ix.index_text(&path, &text, stamp).map(|_| true).map_err(|e| e.to_string())
+            if ix.refresh_unchanged_stamp(&path, stamp).map_err(|error| error.to_string())? {
+                return Ok(false);
+            }
+            let doc = crate::editor::source_cache::parse(&workspace, &path, text.into_bytes(), stamp)
+                .map_err(|error| error.to_string())?;
+            ix.index_document(&path, &doc, stamp).map_err(|error| error.to_string())?;
+            ix.reconcile_links().map(|_| true).map_err(|error| error.to_string())
         });
     }
 
@@ -956,6 +963,73 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "index never became idle: {phase:?}");
             std::thread::sleep(Duration::from_millis(30));
         }
+    }
+
+    #[gpui_kit::test]
+    fn unchanged_saved_snapshots_do_not_repeat_indexing(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let path = WorkspacePath::new("a.md").unwrap();
+        let text = "samebody #rust\n";
+        let stamp = workspace.create_bytes(&path, text.as_bytes()).unwrap();
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
+        idle(cx, &service);
+        let before = service.read_with(cx, |s, _| s.writes_since_optimize());
+        service.update(cx, |s, cx| {
+            for _ in 0..10 {
+                s.note_saved(path.clone(), text.into(), stamp, cx);
+            }
+        });
+        let barrier = cx.update(|cx| service.read(cx).note_summaries(cx));
+        cx.foreground_executor().block_on(barrier);
+        cx.run_until_parked();
+        let writes = service.read_with(cx, |s, _| s.writes_since_optimize());
+        cx.update(|cx| service.read(cx).close_blocking());
+        assert_eq!(writes, before, "unchanged close/save snapshots must not rebuild the index");
+        assert!(
+            crate::editor::source_cache::cached(workspace.id(), &path).is_none(),
+            "an unchanged revision does not need another parse"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn saved_indexing_reuses_the_shared_disk_parse(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let path = WorkspacePath::new("a.md").unwrap();
+        workspace.create_bytes(&path, b"old body\n").unwrap();
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
+        idle(cx, &service);
+        let source = "newsharedbody #rust\n";
+        let stamp = workspace.write_bytes(&path, source.as_bytes()).unwrap();
+        service.update(cx, |s, cx| s.note_saved(path.clone(), source.into(), stamp, cx));
+        let barrier = cx.update(|cx| service.read(cx).note_summaries(cx));
+        cx.foreground_executor().block_on(barrier);
+        let parsed = crate::editor::source_cache::cached(workspace.id(), &path);
+        cx.update(|cx| service.read(cx).close_blocking());
+        let parsed = parsed.expect("saved indexing should prepare a reusable disk parse");
+        assert_eq!(parsed.to_string(), source);
+        assert!(!parsed.can_undo());
+    }
+
+    #[gpui_kit::test]
+    fn disk_tag_fallback_reuses_the_shared_parse(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let workspace = Arc::new(Workspace::open(dir.path()).unwrap());
+        let path = WorkspacePath::new("a.md").unwrap();
+        workspace.create_bytes(&path, b"body #rust\n").unwrap();
+        let service = cx.new(|cx| SearchService::new(workspace.clone(), data.path().into(), cx));
+        idle(cx, &service);
+        cx.update(|cx| service.read(cx).close_blocking());
+        let tags = cx.update(|cx| service.read(cx).workspace_tags(workspace.clone(), cx));
+        assert_eq!(cx.foreground_executor().block_on(tags).unwrap()[0].tag, "rust");
+        assert!(
+            crate::editor::source_cache::cached(workspace.id(), &path).is_some(),
+            "disk fallback should share its parse with the editor and catalog"
+        );
     }
 
     #[gpui_kit::test]
@@ -1530,8 +1604,9 @@ mod tests {
         idle(cx, &service);
 
         let a = WorkspacePath::new("a.md").unwrap();
-        let (_, stamp) = workspace.read(&a).unwrap();
+        let stamp = workspace.write_bytes(&a, b"one two\n").unwrap();
         service.update(cx, |s, cx| s.note_saved(a.clone(), "one two\n".into(), stamp, cx));
+        let stamp = workspace.write_bytes(&a, b"one two three\n").unwrap();
         service.update(cx, |s, cx| s.note_saved(a.clone(), "one two three\n".into(), stamp, cx));
         // 没变的路径：对齐指纹，不算写入
         service.update(cx, |s, cx| s.notes_touched(vec![WorkspacePath::new("missing.md").unwrap()], cx));
@@ -1544,6 +1619,7 @@ mod tests {
         assert_eq!(cx.update(|cx| service.read(cx).writes_since_optimize()), 2);
 
         // 到阈值：下一次空闲 flush 顺带 optimize，计数清零
+        let stamp = workspace.write_bytes(&a, b"one two three four\n").unwrap();
         service.update(cx, |s, cx| {
             s.pretend_optimize_due();
             s.note_saved(a.clone(), "one two three four\n".into(), stamp, cx);
