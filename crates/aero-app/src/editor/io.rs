@@ -399,6 +399,25 @@ mod tests {
     }
 
     #[test]
+    fn character_level_save_merges_same_line_and_preserves_remote_encoding() {
+        let (dir, mut request) = request();
+        let base = "first middle last\n";
+        request.known = request.workspace.write_bytes(&request.path, base.as_bytes()).unwrap();
+        request.base = aero_core::Rope::from_str(base);
+        request.snapshot = Document::from_text("FIRST middle last\n").snapshot();
+        std::fs::write(dir.path().join("a.md"), "\u{feff}first middle LAST\r\n").unwrap();
+        let outcome = request.save();
+        assert!(outcome.conflict.is_none());
+        assert!(!outcome.protected_conflict);
+        assert!(outcome.result.unwrap().unwrap().merge_base.is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.md")).unwrap(),
+            "\u{feff}FIRST middle LAST\r\n"
+        );
+        assert!(!dir.path().join("a.conflict-test.md").exists());
+    }
+
+    #[test]
     fn merged_save_preserves_the_remote_bom_and_line_endings() {
         let (dir, mut request) = request();
         let base = "first\n\nmiddle\n\nlast\n";
@@ -480,6 +499,32 @@ mod tests {
             std::fs::read_to_string(dir.path().join("a.md")).unwrap(),
             "first local\n\nmiddle remote\n\nlast newest\n"
         );
+    }
+
+    #[test]
+    fn native_barrier_rebases_same_line_changes_and_newer_input() {
+        let (dir, mut first) = request();
+        let base = "first middle last\n";
+        let local = "FIRST middle last\n";
+        first.known = first.workspace.write_bytes(&first.path, base.as_bytes()).unwrap();
+        first.base = aero_core::Rope::from_str(base);
+        first.snapshot = Document::from_text(local).snapshot();
+        let mut newest = first.clone();
+        let mut doc = Document::from_text(local);
+        doc.edit(Edit::insert(local.find("last").unwrap() + 4, " newest")).unwrap();
+        newest.snapshot = doc.snapshot();
+        std::fs::write(dir.path().join("a.md"), "first MIDDLE last\n").unwrap();
+        let (release, gate) = mpsc::channel();
+        let pending = WriteJob::spawn(first.path.clone(), first.epoch, first.snapshot.version(), move || {
+            gate.recv().unwrap();
+            first.save()
+        });
+        let guard = newest.finish(Some(pending), true, None);
+        release.send(()).unwrap();
+        let outcome = guard.wait();
+        assert!(outcome.result.unwrap().is_some());
+        assert!(outcome.conflict.is_none());
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), "FIRST MIDDLE last newest\n");
     }
 
     #[test]

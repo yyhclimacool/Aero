@@ -5528,6 +5528,35 @@ fn external_change_reloads_when_clean(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn same_line_external_changes_merge_and_remap_the_live_cursor_with_undo(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    let original = "alpha beta gamma\n";
+    let (dir, _workspace, _path, editor) = open(cx, original);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    cx.simulate_input(" local");
+    std::fs::write(dir.path().join("a.md"), "ALPHA beta gamma\n").unwrap();
+    editor.update(cx, |e, cx| e.check_external(cx));
+    cx.run_until_parked();
+    assert_eq!(text(&editor, cx), "ALPHA beta gamma local\n");
+    assert_eq!(std::fs::read_to_string(dir.path().join("a.md")).unwrap(), "ALPHA beta gamma local\n");
+    assert!(conflict_copies(dir.path()).is_empty());
+    cx.update(|window, cx| {
+        let e = editor.read(cx);
+        assert_eq!(e.banner(), Some(&super::Banner::Merged));
+        let focused = e.focused.as_ref().unwrap();
+        assert!(focused.textarea.focus_handle(cx).is_focused(window));
+        let cursor = focused.textarea.read(cx).selected_range();
+        assert_eq!(cursor.start, "ALPHA beta gamma local".len());
+        assert!(cursor.is_empty());
+    });
+    editor.update_in(cx, |e, window, cx| e.on_undo(&crate::actions::DocUndo, window, cx));
+    assert_eq!(text(&editor, cx), "alpha beta gamma local\n");
+    editor.update_in(cx, |e, window, cx| e.on_undo(&crate::actions::DocUndo, window, cx));
+    assert_eq!(text(&editor, cx), original);
+}
+
+#[gpui_kit::test]
 fn disjoint_external_changes_merge_with_local_edits_and_keep_undo(cx: &mut TestAppContext) {
     use gpui_kit::Focusable as _;
     let original = "first\n\nmiddle\n\nlast\n";
