@@ -158,6 +158,7 @@ pub struct Document {
     anchors: MarkerTable,
     blocks: BlockTree,
     embeds: Vec<crate::links::EmbedSpan>,
+    links: Vec<crate::links::LinkSpan>,
     /// 每次编辑 +1
     version: u64,
     /// 当前块树对应的文本版本
@@ -202,6 +203,7 @@ impl Document {
             anchors: MarkerTable::new(),
             blocks: BlockTree::default(),
             embeds: Vec::new(),
+            links: Vec::new(),
             version: 0,
             parsed_version: u64::MAX,
             pending_paragraph: None,
@@ -273,6 +275,11 @@ impl Document {
     /// 返回当前文本版本的嵌入元数据；解析尚未追上编辑时返回 None。
     pub fn parsed_embeds(&self) -> Option<&[crate::links::EmbedSpan]> {
         (!self.is_parse_stale()).then_some(self.embeds.as_slice())
+    }
+
+    /// 当前文本版本的 Wikilink 元数据，与 [`crate::links::scan`] 的口径一致。
+    pub fn parsed_links(&self) -> Option<&[crate::links::LinkSpan]> {
+        (!self.is_parse_stale()).then_some(self.links.as_slice())
     }
 
     /// 块树是否落后于文本（有编辑尚未解析）。
@@ -611,6 +618,15 @@ impl Document {
                 edit.range.start >= span.range.end
             }
         });
+        self.links.retain_mut(|span| {
+            if edit.range.end <= span.range.start {
+                span.range.start = span.range.start.saturating_add_signed(edit.delta());
+                span.range.end = span.range.end.saturating_add_signed(edit.delta());
+                true
+            } else {
+                edit.range.start >= span.range.end
+            }
+        });
         self.version += 1;
         inverse
     }
@@ -635,8 +651,11 @@ impl Document {
         };
         let block = &self.blocks.roots[index];
         let content = self.content_range(block);
-        // Leave both ends (and all suffix bytes) untouched, including on undo/rollback.
-        if edit.range.start <= content.start || edit.range.end >= content.end {
+        // Keep prefixes and suffixes intact; an unstyled paragraph may grow at its end.
+        if edit.range.start <= content.start
+            || edit.range.end > content.end
+            || (block.suffix_len != 0 && edit.range.end == content.end)
+        {
             return None;
         }
         if !self.is_parse_stale() {
@@ -716,6 +735,7 @@ impl Document {
         }
         self.report = out.report;
         self.embeds = out.embeds;
+        self.links = out.links;
         self.rebuild(out.blocks);
         self.parsed_version = version;
         self.pending_paragraph = None;
@@ -809,6 +829,7 @@ impl Document {
 
 fn plain_paragraph_char(c: char) -> bool {
     c.is_alphanumeric()
+        || (!c.is_ascii() && !c.is_control())
         || matches!(c, ' ' | '.' | ',' | ':' | ';' | '!' | '?' | '*' | '_')
         || matches!(c, '，' | '。' | '：' | '；' | '！' | '？' | '、' | '…')
 }
@@ -928,6 +949,8 @@ impl Candidates {
 
 impl fmt::Display for Document {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(test)]
+        tests::MATERIALIZED_BYTES.with(|bytes| bytes.borrow_mut().push(self.len()));
         for chunk in self.text.chunks() {
             f.write_str(chunk)?;
         }
@@ -985,10 +1008,13 @@ pub fn front_matter_title(src: &str) -> Option<(Range<usize>, String)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     thread_local! {
+        pub(crate) static MATERIALIZED_BYTES: std::cell::RefCell<Vec<usize>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
         pub(super) static PARSED_BYTES: std::cell::RefCell<Vec<usize>> = const {
             std::cell::RefCell::new(Vec::new())
         };
@@ -1018,6 +1044,38 @@ mod tests {
         assert!(doc.redo().is_some());
         doc.reparse();
         assert_eq!(doc.parsed_embeds().unwrap()[0].target, "b.png");
+    }
+
+    #[test]
+    fn parsed_links_match_scanning_across_local_full_and_undo_updates() {
+        let source = format!(
+            "intro é 😀 end\n\n{}\n\n[[note#^target]] and [[#heading]]\n\n![[embed#^id]]\n\n`[[code]]`\n\n[[label]](note.md)\n",
+            "paragraph end\n\n".repeat(7000)
+        );
+        let mut doc = Document::from_text(&source);
+        assert_eq!(doc.parsed_links().unwrap(), crate::links::scan(&source));
+        let stale = doc.snapshot();
+        let end = "intro é 😀 end".len();
+        doc.edit(Edit::insert(end, "中")).unwrap();
+        assert!(doc.parsed_links().is_none());
+        assert!(doc.try_reparse_local(64 * 1024));
+        assert_eq!(doc.parsed_links().unwrap(), crate::links::scan(&doc.to_string()));
+        assert!(!doc.apply_parse(stale.version(), stale.parse()));
+        let link = doc.parsed_links().unwrap()[0].range.clone();
+        doc.edit(Edit::replace(link, "[[other#^new]]")).unwrap();
+        assert!(doc.parsed_links().is_none());
+        doc.reparse();
+        assert_eq!(doc.parsed_links().unwrap(), crate::links::scan(&doc.to_string()));
+        assert_eq!(doc.parsed_links().unwrap()[0].target, "other");
+        for undo in [true, false] {
+            if undo {
+                doc.undo().unwrap();
+            } else {
+                doc.redo().unwrap();
+            }
+            doc.reparse();
+            assert_eq!(doc.parsed_links().unwrap(), crate::links::scan(&doc.to_string()));
+        }
     }
 
     #[test]
@@ -1086,6 +1144,7 @@ mod tests {
         assert_eq!(blocks(doc, &doc.blocks.roots), blocks(full, &full.blocks.roots));
         assert_eq!(doc.report, full.report);
         assert_eq!(doc.parsed_embeds(), full.parsed_embeds());
+        assert_eq!(doc.parsed_links(), full.parsed_links());
     }
 
     fn assert_matches_full(doc: &Document) {
@@ -1288,6 +1347,65 @@ mod tests {
     }
 
     #[test]
+    fn incremental_reparse_unicode_paragraph_end_is_bounded() {
+        let paragraph = "输入延迟 probe · Render 中文 é 👨‍👩‍👧‍👦 · END";
+        let source = format!("{paragraph}\n\n{}", "ordinary paragraph end\n\n".repeat(4096));
+        for inserted in ["M", "中", "😀", "\u{301}"] {
+            let mut doc = Document::from_text(&source);
+            let mut full = doc.clone();
+            let id = doc.blocks.roots[0].id;
+            let edit = Edit::insert(paragraph.len(), inserted);
+            doc.edit(edit.clone()).unwrap();
+            full.edit(edit).unwrap();
+            take_parse_work();
+            assert!(doc.try_reparse_local(64 * 1024), "{inserted:?}");
+            assert_eq!(take_parse_work(), [paragraph.len() + inserted.len()]);
+            assert_eq!(doc.blocks.roots[0].id, id);
+            assert_matches_forced_full(&doc, &mut full);
+            for undo in [true, false] {
+                if undo {
+                    assert_eq!(doc.undo(), full.undo());
+                } else {
+                    assert_eq!(doc.redo(), full.redo());
+                }
+                take_parse_work();
+                assert!(doc.try_reparse_local(64 * 1024), "{inserted:?}, undo={undo}");
+                assert_eq!(take_parse_work().len(), 1);
+                assert_eq!(doc.blocks.roots[0].id, id);
+                assert_matches_forced_full(&doc, &mut full);
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_reparse_unicode_edges_preserve_structure_and_suffixes() {
+        for body in ["中文 é 😀 end", "中文 👨‍👩‍👧‍👦 end", "alpha\u{a0}beta end", "中文 （标点） end"]
+        {
+            for suffix in ["", " {.red} ^stable-id"] {
+                let source = format!("{body}{suffix}\n\n# Tail\n");
+                let boundaries: Vec<_> = body.char_indices().map(|(at, _)| at).chain([body.len()]).collect();
+                for pair in boundaries.windows(2).skip(1) {
+                    for edit in [Edit::insert(pair[0], "雪́😀"), Edit::delete(pair[0]..pair[1])] {
+                        let mut doc = Document::from_text(&source);
+                        let mut full = doc.clone();
+                        doc.edit(edit.clone()).unwrap();
+                        full.edit(edit.clone()).unwrap();
+                        doc.reparse();
+                        assert_matches_forced_full(&doc, &mut full);
+                        assert_eq!(doc.undo(), full.undo());
+                        doc.reparse();
+                        assert_eq!(doc.to_string(), source, "{edit:?}");
+                        assert_matches_forced_full(&doc, &mut full);
+                        assert_eq!(doc.redo(), full.redo());
+                        doc.reparse();
+                        assert_matches_forced_full(&doc, &mut full);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn incremental_reparse_work_is_one_paragraph_not_document_size() {
         for root_count in [8, 4096] {
             let mut source = "ordinary paragraph end\n\n".repeat(root_count / 2);
@@ -1447,8 +1565,8 @@ mod tests {
             Edit::insert(0, "- "),
             Edit::insert(0, "> "),
             Edit::delete(0..1),
-            Edit::insert(17, "x"),
-            Edit::delete(16..17),
+            Edit::insert(18, "x"),
+            Edit::delete(16..18),
             Edit::insert(3, "\n"),
             Edit::insert(3, "\r"),
             Edit::insert(3, "\t"),

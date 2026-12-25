@@ -28,10 +28,10 @@ pub fn is_editable(kind: &BlockKind) -> bool {
 /// Source prefix for another line in the same direct container (quote/list nesting).
 pub fn continuation(doc: &Document, id: BlockId) -> String {
     let Some(block) = doc.blocks().find(id) else { return String::new() };
-    let source = doc.to_string();
     let start = doc.range_of(block).start;
-    let line = source[..start].rfind('\n').map_or(0, |i| i + 1);
-    source[line..start].chars().map(|c| if c == '>' || c == '\t' { c } else { ' ' }).collect()
+    let text = doc.text();
+    let line = text.line_to_byte_idx(text.byte_to_line_idx(start, ropey::LineType::LF), ropey::LineType::LF);
+    text.slice(line..start).chars().map(|c| if c == '>' || c == '\t' { c } else { ' ' }).collect()
 }
 
 pub fn placeholder(doc: &Document, block: &Block) -> usize {
@@ -300,6 +300,26 @@ pub fn wrap(doc: &Document, id: BlockId, highlight: bool) -> Result<Edit, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuation_reads_only_the_line_prefix_in_a_large_document() {
+        let source = format!("{}> - first\n>   continued\n\nlast\n", "中文 paragraph end\n\n".repeat(4096));
+        let doc = Document::from_text(&source);
+        let blocks: Vec<_> = doc.blocks().iter().map(|(_, block)| block.id).collect();
+        crate::document::tests::MATERIALIZED_BYTES.with(|bytes| bytes.borrow_mut().clear());
+        for id in blocks.into_iter().rev().take(5) {
+            let block = doc.blocks().find(id).unwrap();
+            let start = doc.range_of(block).start;
+            let line = source[..start].rfind('\n').map_or(0, |at| at + 1);
+            let expected: String =
+                source[line..start].chars().map(|c| if c == '>' || c == '\t' { c } else { ' ' }).collect();
+            assert_eq!(continuation(&doc, id), expected);
+        }
+        crate::document::tests::MATERIALIZED_BYTES.with(|bytes| {
+            assert!(bytes.borrow().is_empty(), "prefix lookup must not copy the whole document");
+        });
+    }
+
     #[test]
     fn exported_children_and_native_multiline_edits_keep_ancestor_syntax_separate() {
         let doc = Document::from_text("> first\n> second\n>\n> third\n");

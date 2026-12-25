@@ -7368,6 +7368,53 @@ fn large_source() -> String {
 }
 
 #[gpui_kit::test]
+fn embed_prefetch_reuses_the_current_documents_parsed_links(cx: &mut TestAppContext) {
+    let source = format!("intro\n\n[[#^target]]\n\n![[#^target]]\n\n{}", large_source());
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    editor.update(cx, |e, cx| e.refresh_embeds(cx));
+    cx.run_until_parked();
+    editor.read_with(cx, |e, _| {
+        assert!(e.embeds.revision.is_some(), "the prefetch completed");
+        assert_eq!(
+            e.embeds.root_scan_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "prefetch must not parse the root Markdown a second time"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn large_unicode_typing_keeps_the_parse_current_and_reuses_input(cx: &mut TestAppContext) {
+    let paragraph = "输入延迟 probe · Render 中文 é 👨‍👩‍👧‍👦 · END";
+    let source = format!("{paragraph}\n\n{}", large_source());
+    let (_dir, _workspace, _path, editor) = open(cx, &source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+    let input = editor.read_with(cx, |e, _| e.focused.as_ref().unwrap().textarea.clone());
+    cx.simulate_keystrokes("cmd-right");
+    cx.simulate_input("M");
+    editor.read_with(cx, |e, _| {
+        assert!(!e.doc.is_parse_stale(), "ordinary input finishes with a bounded parse");
+        assert!(e.parse_task.is_none(), "ordinary input does not start a full-document worker");
+        assert_eq!(e.focused.as_ref().unwrap().textarea, input);
+        assert_eq!(e.units, super::units::units(&e.doc));
+    });
+    cx.simulate_keystrokes("backspace");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+    cx.simulate_input("中");
+    settle(cx);
+    assert!(text(&editor, cx).starts_with(&format!("{paragraph}中\n")));
+    cx.simulate_keystrokes("cmd-z");
+    settle(cx);
+    assert_eq!(text(&editor, cx), source);
+    cx.simulate_keystrokes("cmd-shift-z");
+    settle(cx);
+    assert!(text(&editor, cx).starts_with(&format!("{paragraph}中\n")));
+}
+
+#[gpui_kit::test]
 fn large_syntax_edits_coalesce_and_keep_the_input_entity(cx: &mut TestAppContext) {
     let (_dir, _workspace, _path, editor) = open(cx, &large_source());
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);

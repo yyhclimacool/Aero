@@ -38,6 +38,8 @@ pub(super) struct Embeds {
     next_request: u64,
     #[cfg(test)]
     scan_count: usize,
+    #[cfg(test)]
+    pub(super) root_scan_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -268,9 +270,12 @@ impl super::Editor {
                 return;
             };
             let origin = revision.path.clone();
+            #[cfg(test)]
+            let Ok(root_scan_bytes) = this.update(cx, |this, _| this.embeds.root_scan_bytes.clone()) else {
+                return;
+            };
             let (targets, resolver, resolved, navigation) = cx
                 .background_spawn(async move {
-                    let source = snapshot.text().to_string();
                     let directory =
                         directory.unwrap_or_else(|| crate::catalog::Catalog::new(workspace.clone()));
                     let mut resolver = directory.snapshot().map(|s| s.resolver.clone()).unwrap_or_default();
@@ -290,23 +295,26 @@ impl super::Editor {
                     for copy in copies {
                         resolver.remove_identity(&copy);
                     }
-                    let root_embeds = overlays
+                    let root_metadata = overlays
                         .get(&origin)
-                        .and_then(|doc| doc.parsed_embeds())
-                        .map(|embeds| embeds.to_vec())
-                        .unwrap_or_else(|| snapshot.parse().embeds);
+                        .and_then(|doc| Some((doc.parsed_embeds()?.to_vec(), doc.parsed_links()?.to_vec())))
+                        .unwrap_or_else(|| {
+                            #[cfg(test)]
+                            root_scan_bytes
+                                .fetch_add(snapshot.text().len(), std::sync::atomic::Ordering::Relaxed);
+                            let parsed = snapshot.parse();
+                            (parsed.embeds, parsed.links)
+                        });
                     let mut targets = HashSet::new();
                     let mut resolved = HashMap::new();
                     let mut navigation = HashMap::new();
-                    let mut queue =
-                        std::collections::VecDeque::from([(origin, source, 0u8, Some(root_embeds))]);
-                    while let Some((origin, source, depth, parsed_embeds)) = queue.pop_front() {
-                        let embeds = parsed_embeds
-                            .unwrap_or_else(|| aero_core::links::scan_embeds(&source))
+                    let mut queue = std::collections::VecDeque::from([(origin, 0u8, root_metadata)]);
+                    while let Some((origin, depth, (embeds, links))) = queue.pop_front() {
+                        let embeds = embeds
                             .into_iter()
                             .filter(|e| aero_core::attachments::Kind::for_path(&e.target).is_none())
                             .map(|e| (e.target, e.fragment, true));
-                        let links = aero_core::links::scan(&source)
+                        let links = links
                             .into_iter()
                             .filter(|link| link.fragment.as_deref().is_some_and(|f| f.starts_with('^')))
                             .map(|link| (link.target, link.fragment, false));
@@ -349,7 +357,11 @@ impl super::Editor {
                                 })
                             });
                             if let Ok(source) = &result {
-                                queue.push_back((path, source.markdown.clone(), depth + 1, None));
+                                let metadata = (
+                                    aero_core::links::scan_embeds(&source.markdown),
+                                    aero_core::links::scan(&source.markdown),
+                                );
+                                queue.push_back((path, depth + 1, metadata));
                             }
                             resolved.insert(key, result);
                         }

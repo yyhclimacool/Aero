@@ -23,6 +23,9 @@ aero_pid=$!
 rss_pid=''
 cleanup() {
     [[ -z "$rss_pid" ]] || kill "$rss_pid" 2>/dev/null || true
+    if kill -0 "$aero_pid" 2>/dev/null; then
+        vmmap -summary "$aero_pid" > "$root/$run_name-memory.txt" 2>&1 || true
+    fi
     kill "$aero_pid" 2>/dev/null || true
     wait "$aero_pid" 2>/dev/null || true
 }

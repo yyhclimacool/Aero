@@ -74,6 +74,7 @@ pub struct ParseOutput {
     pub blocks: Vec<ParsedBlock>,
     pub report: ParseReport,
     pub embeds: Vec<crate::links::EmbedSpan>,
+    pub links: Vec<crate::links::LinkSpan>,
 }
 
 /// comrak 选项：与 ADR 0002 一致。`alerts` 关闭——callout 由 [`markers::callout_header`]
@@ -108,7 +109,15 @@ pub fn parse(text: &str) -> ParseOutput {
     let mut cx = Cx { text, line_starts: line_starts(text), report: ParseReport::default() };
     let mut roots = cx.convert_children(root, 0..text.len());
     cx.fill_gaps(&mut roots);
-    ParseOutput { blocks: roots, report: cx.report, embeds: crate::links::scan_embeds_tree(root, text) }
+    ParseOutput {
+        blocks: roots,
+        report: cx.report,
+        embeds: crate::links::scan_embeds_tree(root, text),
+        links: crate::links::scan_tree(root, text)
+            .into_iter()
+            .filter(|span| span.pointer.is_none())
+            .collect(),
+    }
 }
 
 /// 一次 comrak 解析同时得到：可能含 `#tag` 的文本片段（标题、图片 alt、链接 URL、wikilink 目标、

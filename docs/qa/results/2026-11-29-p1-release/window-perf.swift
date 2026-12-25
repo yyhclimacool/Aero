@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -168,10 +169,13 @@ final class Input {
         event.post(tap: .cghidEventTap)
     }
 
-    func click(_ x: Int, _ y: Int) throws {
+    @discardableResult
+    func click(_ x: Int, _ y: Int) throws -> UInt64 {
         try mouse(.mouseMoved, x, y)
+        let tick = mach_absolute_time()
         try mouse(.leftMouseDown, x, y)
         try mouse(.leftMouseUp, x, y)
+        return tick
     }
 
     @discardableResult
@@ -236,7 +240,7 @@ func sleep(_ seconds: Double) async throws {
 }
 
 func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: Box,
-            _ count: Int, _ scrollSeconds: Int) async throws -> [String: Any] {
+            _ count: Int, _ scrollSeconds: Int, destination: URL) async throws -> [String: Any] {
     guard CGPreflightScreenCaptureAccess(), CGPreflightPostEventAccess(), AXIsProcessTrusted() else {
         throw Failure("Screen Recording, Post Event, and Accessibility permissions are required.")
     }
@@ -259,6 +263,14 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
     _ = running.activate()
     try await sleep(0.4)
     let geometry = try resize(pid)
+    let previousInput = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+    let inputs = TISCreateInputSourceList(
+        [kTISPropertyInputSourceID as String: "com.apple.keylayout.ABC"] as CFDictionary, false
+    ).takeRetainedValue()
+    guard CFArrayGetCount(inputs) == 1 else { throw Failure("ABC input source is unavailable.") }
+    let abc = Unmanaged<TISInputSource>.fromOpaque(CFArrayGetValueAtIndex(inputs, 0)).takeUnretainedValue()
+    guard TISSelectInputSource(abc) == noErr else { throw Failure("Could not select ABC input source.") }
+    defer { TISSelectInputSource(previousInput) }
     try await sleep(0.4)
     let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
     guard let window = content.windows.first(where: {
@@ -294,6 +306,7 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
     try await stream.startCapture()
     do {
         try input.click(clickX, clickY)
+        try await sleep(0.15)
         let cursorEnd = try input.key(124, flags: .maskCommand)
         try await sleep(0.7)
         let blankFrames = frames.snapshot().filter { ms(cursorEnd, $0.display) >= 100 }
@@ -383,8 +396,7 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
         let intervals = zip(displayed, displayed.dropFirst()).map { ms($0.display, $1.display) }
         let gaps = intervals + [displayed.first.map { ms(scrollStart, $0.display) } ?? ms(scrollStart, end),
                                 displayed.last.map { ms($0.display, end) } ?? ms(scrollStart, end)]
-        try await stream.stopCapture()
-        return [
+        var result: [String: Any] = [
             "theme": theme, "display_hz": actual.refreshRate, "window_width": window.frame.width,
             "window_height": window.frame.height, "retina_scale": filter.pointPixelScale,
             "probe_background_luma": background,
@@ -396,24 +408,92 @@ func sample(_ pid: pid_t, _ theme: String, _ clickX: Int, _ clickY: Int, _ box: 
             "scroll_summary": summary(intervals), "scroll_max_gap_ms": gaps.max() as Any,
             "tick_ms": clockRate, "probe": [box.x, box.y, box.width, box.height],
         ]
+        try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
+            .write(to: destination, options: .atomic)
+        let textMask = blank.probe.indices.filter { index in
+            abs(Int(blank.probe[index]) - Int(background)) > 50
+                && blankFrames.allSatisfy { abs(Int($0.probe[index]) - Int(blank.probe[index])) <= 20 }
+        }
+        guard textMask.count >= 20 else { throw Failure("No stable text mask for note-open frames.") }
+        try input.click(90, 191)
+        try await sleep(0.6)
+        try input.key(18, flags: .maskCommand)
+        try input.key(13, flags: .maskCommand)
+        try await sleep(0.3)
+        var openRows: [[String: Any]] = []
+        for _ in 0 ..< 10 {
+            let posted = try input.click(90, 164)
+            let appeared = try frames.awaitFrame(from: posted, timeout: 2) { frame in
+                textMask.filter { abs(Int(frame.probe[$0]) - Int(blank.probe[$0])) <= 20 }.count * 10
+                    >= textMask.count * 9
+            }
+            openRows.append(["event_ticks": posted, "display_ticks": appeared.display,
+                             "latency_ms": ms(posted, appeared.display)])
+            try await sleep(0.3)
+            try input.key(13, flags: .maskCommand)
+            try await sleep(0.2)
+        }
+        try await stream.stopCapture()
+        result["note_reopen_samples"] = openRows
+        result["note_reopen_summary"] = summary(openRows.map { $0["latency_ms"] as! Double })
+        return result
     } catch {
+        if let setup = ProcessInfo.processInfo.environment["AERO_P1_SETUP_IMAGE"] {
+            let capture = Process()
+            capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            capture.arguments = ["-x", "-o", "-l", String(window.windowID), setup + ".failed.png"]
+            try? capture.run()
+            capture.waitUntilExit()
+        }
         try? await stream.stopCapture()
         throw error
     }
 }
 
+func check(_ result: [String: Any]) throws {
+    guard let input = result["input_summary"] as? [String: Any],
+          let count = input["count"] as? Int, count >= 200,
+          let p95 = input["p95_ms"] as? Double, p95.isFinite,
+          let p99 = input["p99_ms"] as? Double, p99.isFinite,
+          let seconds = result["scroll_seconds"] as? Double, seconds >= 29,
+          let scroll = result["scroll_summary"] as? [String: Any],
+          let scrollP95 = scroll["p95_ms"] as? Double, scrollP95.isFinite,
+          let gap = result["scroll_max_gap_ms"] as? Double, gap.isFinite else {
+        throw Failure("Performance gate requires 200 valid inputs and 30 seconds of compositor scroll samples.")
+    }
+    guard p95 <= 50 && p99 <= 100 else {
+        throw Failure("Input p95 \(p95) ms or p99 \(p99) ms exceeds its budget.")
+    }
+    guard scrollP95 <= 20 && gap < 100 else {
+        throw Failure("Scroll p95 \(scrollP95) ms or maximum gap \(gap) ms exceeds its budget.")
+    }
+    guard let reopen = result["note_reopen_summary"] as? [String: Any],
+          let reopenCount = reopen["count"] as? Int, reopenCount >= 10,
+          let reopenP95 = reopen["p95_ms"] as? Double, reopenP95.isFinite, reopenP95 <= 1000 else {
+        throw Failure("Performance gate requires 10 note-reopen frames with p95 at most 1000 ms.")
+    }
+    print("PASS: input p95 \(p95) ms, scroll p95 \(scrollP95) ms, maximum gap \(gap) ms, reopen p95 \(reopenP95) ms")
+}
+
 let args = CommandLine.arguments
 do {
-    if args.count == 3 && args[1] == "resize", let pid = pid_t(args[2]) {
+    if args.count == 3 && args[1] == "check" {
+        let data = try Data(contentsOf: URL(fileURLWithPath: args[2]))
+        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw Failure("Performance result must be a JSON object.")
+        }
+        try check(result)
+    } else if args.count == 3 && args[1] == "resize", let pid = pid_t(args[2]) {
         print(try resize(pid))
     } else if args.count == 13 && args[1] == "sample", let pid = pid_t(args[2]) {
         let point = args[4...9].map { Int($0)! }
         let box = Box(x: point[2], y: point[3], width: point[4], height: point[5])
-        let result = try await sample(pid, args[3], point[0], point[1], box, Int(args[10])!, Int(args[11])!)
+        let result = try await sample(pid, args[3], point[0], point[1], box, Int(args[10])!, Int(args[11])!,
+                                      destination: URL(fileURLWithPath: args[12]))
         let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: URL(fileURLWithPath: args[12]), options: .atomic)
     } else {
-        throw Failure("Usage: window-perf resize PID | sample PID THEME CLICK_X CLICK_Y PROBE_X PROBE_Y PROBE_W PROBE_H COUNT SCROLL_SECONDS OUTPUT")
+        throw Failure("Usage: window-perf check RESULT | resize PID | sample PID THEME CLICK_X CLICK_Y PROBE_X PROBE_Y PROBE_W PROBE_H COUNT SCROLL_SECONDS OUTPUT")
     }
 } catch {
     fputs("P1: \(error)\n", stderr)
