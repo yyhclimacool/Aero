@@ -1,0 +1,110 @@
+{
+  "date": "2026-12-25",
+  "base_commit": "20609c4",
+  "platform": "macOS 27.2.1 (26B131)",
+  "build": "debug aero-app; locked offline",
+  "vault_scope": "211 generated notes in an independent temporary Workspace; no personal notes or clipboard",
+  "verification_method": "Real Aero windows, injected GPUI pointer/keyboard commands, native HID events for IME, on-device Vision OCR, persisted-state and byte checks, pixel translation comparison",
+  "image_review_limitation": "The original run used native OCR and pixel measurements because image preparation was unavailable; the 2026-12-26 follow-up visually reviewed all 16 retained PNGs",
+  "backlinks": {
+    "target_references": 206,
+    "first_page": 200,
+    "remaining": 6,
+    "last_page_no_load_more": true,
+    "source_navigation": "来源-205.md; SRC-205 visible",
+    "history_back_forward": "target -> source -> target -> source"
+  },
+  "tags": {
+    "body_click_query": "tag:#qa",
+    "body_click_results": 4,
+    "property_tag_click": "same tag search",
+    "rename": "qa -> verified through native right-click menu",
+    "rename_changed_notes": ["00-首页.md", "Alpha.md", "目标.md"],
+    "protected_content": "Alpha code #qa and Beta child tag #qa/tools unchanged",
+    "cancel": "all 211 Markdown hashes unchanged",
+    "one_undo": "all 211 Markdown hashes restored"
+  },
+  "navigation": {
+    "heading_filter_and_confirm": "Final matched; selected heading visible; document end constrained scrolling",
+    "middle_heading_y_points": 345.71038896746614,
+    "no_heading": "这篇笔记没有标题",
+    "no_match_enter": "popup stays open with no matching heading",
+    "focus_mode": "sidebar, tab strip, status and breadcrumb hidden; Escape restores; body best translation dx=0 dy=0"
+  },
+  "personalization": {
+    "themes": "dark, light, system selected through settings; screenshots reflect effective colors",
+    "font": "Menlo persisted; Middle glyph width changed from 75.23 to 87.16 points",
+    "font_size_step": "16 -> 17; clamps at 12 and 28",
+    "column_width_step": "720 -> 760; clamps at 480 and 1200",
+    "recorded_shortcut": "quick-open = alt-cmd-p; old cmd-p no longer opens, new binding opens",
+    "conflict": "command palette recording alt-cmd-p rejected; binding map unchanged",
+    "restart": "dark, Menlo, size 18, width 760 and recorded shortcut restored",
+    "restored_defaults": "system theme, default font, size 16, width 720, no shortcut overrides"
+  },
+  "recursive_panes": {
+    "layout": "Alpha left, Beta upper right, Gamma lower right",
+    "pane_ids": [0, 2, 4],
+    "independent_input": "ALPHAQATEST, BETAQATEST, GAMMAQATEST written only to respective notes",
+    "independent_undo": "Beta restored without touching Alpha or Gamma; subsequent undo restores all notes",
+    "clean_focus_clicks": "0 -> 4 -> 2 repeated twice, active pane matches clicks",
+    "divider": "outer fraction 0.5 -> 0.625 -> 0.5",
+    "restart": "three-leaf mixed directions and active Beta restored",
+    "narrow_window": [760, 560],
+    "narrow_before": "side minima leave pane titles and text truncated",
+    "narrow_fix": "derive required editor width from recursive layout, ratios and divider; yield right panel then sidebar without changing requested preferences",
+    "narrow_after": "all three labels and editable paragraphs readable; requested side visibility remains true",
+    "close_pane": "only one view removed, all Alpha/Beta/Gamma tabs remain and Beta can be reopened"
+  },
+  "native_ime": {
+    "approved_temporary_parents": ["com.apple.inputmethod.SCIM", "com.apple.inputmethod.Kotoeri.RomajiTyping"],
+    "parents_restored_disabled": true,
+    "original_and_restored_input": "com.tencent.inputmethod.wetype.pinyin",
+    "cold_start_investigation": "newly enabled parents require initialization wait; native NSTextView reference composes correctly; two-second settling prevents early ASCII fallthrough",
+    "modes": ["com.apple.inputmethod.SCIM.ITABC", "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"],
+    "minimum_window_three_panes": "both modes tested across Alpha, Beta and Gamma; preedit leaves saved notes unchanged; commits produce 你好 or 日本語; undo restores notes",
+    "standard_window_light": "Pinyin Alpha and Japanese Gamma commit with saved preedit unchanged",
+    "cancel": "Pinyin Gamma saved bytes unchanged",
+    "switch_during_preedit": "Alpha -> Beta cancels composition and never writes into destination Beta",
+    "candidate_scope": "one Japanese candidate-window capture retained; complete per-mode per-pane candidate geometry and rich-control matrix not closed",
+    "early_record_note": "some exploratory source_at_marked fields were sampled after source restoration; not used as mode-selection evidence"
+  },
+  "followup_2026_12_26": {
+    "base_commit": "20609c4 with the same uncommitted responsive-pane changes",
+    "retained_png_human_review": "16 of 16 retained PNGs visually reviewed after image reading became available; no additional visual defect found in those captured scenarios",
+    "recursive_layout": "Alpha top, Gamma bottom left, Beta bottom right before tab drop; a different mixed-direction tree from the original three-pane run",
+    "independent_input": "ALPHA/BETA/GAMMA markers verified in only their own Markdown files; undoing Beta preserved Alpha and Gamma",
+    "tab_drop": "首页 tab dragged to the lower-right pane; only that view changed and all four tabs remained",
+    "rich_controls": "Callout body and table cell click plus editing exit reported no pixel differences",
+    "narrow_window": [760, 560],
+    "narrow_result": "Both side columns yielded and all three panes remained readable in the follow-up orientation",
+    "restart": "A single restart preserved the three-leaf layout, tab assignment and active lower-right pane 4",
+    "pane_32": "Not accepted: persisted layout reached 32 leaves, but the window kept presenting the old three-pane frame; after merging to one pane, a native resize was still required to present the new frame",
+    "final_markdown_byte_check": "all 211 generated Markdown files again match initial SHA-256",
+    "test_application": "stopped",
+    "verification": {
+      "parallel_tests": "1382 passed, 4 ignored, 0 failed",
+      "sequential_tests": "1382 passed, 4 ignored, 0 failed",
+      "strict_clippy": "passed with --locked --offline --all-targets --all-features -D warnings",
+      "library_docs": "passed for core, index and embedding",
+      "debug_build": "passed with --locked --offline",
+      "rustfmt_and_diff_check": "passed"
+    }
+  },
+  "gates": {
+    "full_test_passed": 1382,
+    "full_test_ignored": 4,
+    "parallel_and_sequential": "passed",
+    "strict_clippy": "passed",
+    "library_docs": "passed for core, index and embedding",
+    "debug_build": "passed",
+    "native_teardown_log_limitation": "zvec temporary-directory cleanup messages remain in test output; not treated as a closed lifecycle audit"
+  },
+  "final_markdown_byte_check": "all 211 generated Markdown files match initial SHA-256",
+  "test_applications": "stopped",
+  "remaining": [
+    "Full native candidate-window geometry across both themes, each pane and all rich controls",
+    "Focus permutations and complex rich-content combinations beyond tested scenarios",
+    "32-pane frame presentation stalls until a native resize; extreme layouts remain open",
+    "Linux and Windows native input methods"
+  ]
+}

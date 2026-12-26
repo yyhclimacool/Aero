@@ -1,0 +1,19 @@
+{
+  "after_document_unchanged" : true,
+  "cancel" : false,
+  "candidates" : [
+
+  ],
+  "marked_document_unchanged" : true,
+  "source" : "com.apple.inputmethod.SCIM.ITABC",
+  "source_at_marked" : "com.apple.inputmethod.SCIM.ITABC",
+  "source_at_typing" : "com.apple.inputmethod.SCIM.ITABC",
+  "switch_target_unchanged" : true,
+  "switched_pane" : true,
+  "window" : {
+    "height" : 820,
+    "width" : 1280,
+    "x" : 116,
+    "y" : 72
+  }
+}

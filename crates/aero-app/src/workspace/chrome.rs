@@ -50,6 +50,25 @@ impl WorkspaceView {
         let total = window.viewport_size().width;
         let mut sidebar = if self.sidebar_visible { self.sidebar_width } else { px(0.) };
         let mut panel = if self.panel_visible { self.panel_width } else { px(0.) };
+        let minimum = self
+            .open
+            .as_ref()
+            .and_then(|open| open.panes.as_ref())
+            .map_or(EDITOR_MIN, |panes| panes.layout.minimum_width(EDITOR_MIN));
+        if minimum > EDITOR_MIN {
+            let minimum = px(minimum).min(total);
+            let over = (sidebar + panel + minimum - total).max(px(0.));
+            panel -= over.min(panel);
+            if panel < px(PANEL_RANGE.0) {
+                panel = px(0.);
+            }
+            let over = (sidebar + panel + minimum - total).max(px(0.));
+            sidebar -= over.min(sidebar);
+            if sidebar < px(SIDEBAR_RANGE.0) {
+                sidebar = px(0.);
+            }
+            return (sidebar, panel);
+        }
         let mut over = sidebar + panel + px(EDITOR_MIN) - total;
         if over > px(0.) && self.panel_visible {
             let give = over.min(panel - px(PANEL_RANGE.0)).max(px(0.));
@@ -304,7 +323,7 @@ impl WorkspaceView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .when(self.sidebar_visible && panels, |el| {
+            .when(sidebar > px(0.) && panels, |el| {
                 el.child(
                     div()
                         .debug_selector(|| "sidebar".into())
@@ -322,7 +341,7 @@ impl WorkspaceView {
                     .h_full()
                     .child(self.render_editor_area(open, cx)),
             )
-            .when(self.panel_visible && panels, |el| {
+            .when(panel > px(0.) && panels, |el| {
                 el.child(
                     div()
                         .debug_selector(|| "context-panel".into())
@@ -332,10 +351,10 @@ impl WorkspaceView {
                         .child(self.render_context(open, cx)),
                 )
             })
-            .when(self.sidebar_visible && panels, |el| {
+            .when(sidebar > px(0.) && panels, |el| {
                 el.child(self.render_split_handle(Side::Sidebar, sidebar, cx))
             })
-            .when(self.panel_visible && panels, |el| {
+            .when(panel > px(0.) && panels, |el| {
                 el.child(self.render_split_handle(Side::Panel, total - panel, cx))
             })
             .when(panels, |el| el.children(self.render_split_overlay(cx)))
@@ -364,7 +383,13 @@ impl WorkspaceView {
                 .xsmall()
                 .icon(IconName::PanelLeft)
                 .tooltip_with_action(
-                    if self.sidebar_visible { "收起左侧栏" } else { "展开左侧栏" },
+                    if !self.sidebar_visible {
+                        "展开左侧栏"
+                    } else if sidebar == px(0.) {
+                        "左侧栏因窗口过窄暂时隐藏"
+                    } else {
+                        "收起左侧栏"
+                    },
                     &ToggleSidebar,
                     None,
                 )
@@ -376,14 +401,20 @@ impl WorkspaceView {
                 .xsmall()
                 .icon(IconName::PanelRight)
                 .tooltip_with_action(
-                    if self.panel_visible { "收起右侧面板" } else { "展开右侧面板" },
+                    if !self.panel_visible {
+                        "展开右侧面板"
+                    } else if panel == px(0.) {
+                        "右侧面板因窗口过窄暂时隐藏"
+                    } else {
+                        "收起右侧面板"
+                    },
                     &TogglePanel,
                     None,
                 )
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(TogglePanel), cx)),
         )
         .debug_selector(|| "panel-toggle-button".into());
-        let left = if self.sidebar_visible {
+        let left = if sidebar > px(0.) {
             let view = |id: &'static str,
                         icon: IconName,
                         label: &'static str,
@@ -425,7 +456,7 @@ impl WorkspaceView {
         } else {
             h_flex().flex_none().h_full().pl(lights).pr_1().items_center().child(sidebar_toggle)
         };
-        let right = if self.panel_visible {
+        let right = if panel > px(0.) {
             h_flex()
                 .flex_none()
                 .w(panel)

@@ -2478,8 +2478,8 @@ impl WorkspaceView {
                             })
                             .flex_none()
                             .bg(cx.theme().border)
-                            .when(vertical, |el| el.h(px(4.)).w_full().cursor_row_resize())
-                            .when(!vertical, |el| el.w(px(4.)).h_full().cursor_col_resize())
+                            .when(vertical, |el| el.h(px(tabs::PANE_DIVIDER_WIDTH)).w_full().cursor_row_resize())
+                            .when(!vertical, |el| el.w(px(tabs::PANE_DIVIDER_WIDTH)).h_full().cursor_col_resize())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {

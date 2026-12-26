@@ -31,7 +31,24 @@ pub(super) struct EditorPanes {
     pub active: EditorPane,
 }
 
+pub(super) const PANE_DIVIDER_WIDTH: f32 = 4.;
+
 impl EditorLayout {
+    pub(super) fn minimum_width(&self, pane_width: f32) -> f32 {
+        match self {
+            Self::Leaf { .. } => pane_width,
+            Self::Split { vertical, fraction, first, second, .. } => {
+                let first = first.minimum_width(pane_width);
+                let second = second.minimum_width(pane_width);
+                if *vertical {
+                    first.max(second)
+                } else {
+                    (first / fraction).max(second / (1. - fraction)) + PANE_DIVIDER_WIDTH
+                }
+            }
+        }
+    }
+
     fn valid(&self) -> bool {
         fn walk(layout: &EditorLayout, depth: usize, seen: &mut std::collections::HashSet<u64>) -> bool {
             if depth > 32 || seen.len() >= 63 {

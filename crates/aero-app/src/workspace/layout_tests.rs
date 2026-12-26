@@ -174,6 +174,83 @@ fn dragging_a_tab_into_an_editor_pane_reassigns_without_closing_documents(cx: &m
 }
 
 #[gpui_kit::test]
+fn recursive_panes_temporarily_yield_side_columns_at_minimum_window(cx: &mut TestAppContext) {
+    let (_dir, data, workspace) = open(cx, Some("# Readable heading\n\nbody\n"));
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    cx.simulate_resize(size(px(1280.), px(820.)));
+    for action in [
+        Box::new(crate::actions::SplitActiveHorizontal) as Box<dyn gpui_kit::Action>,
+        Box::new(crate::actions::SplitActiveVertical),
+    ] {
+        cx.update(|window, cx| window.dispatch_action(action, cx));
+        draw(cx);
+    }
+    let before = cx.update(|window, cx| {
+        let w = workspace.read(cx);
+        (w.column_widths(window), w.sidebar_width, w.panel_width, w.sidebar_visible, w.panel_visible)
+    });
+    let saved = crate::paths::PersistedState::load(data.path());
+    cx.simulate_resize(size(px(760.), px(560.)));
+    draw(cx);
+    let narrow = cx.update(|window, cx| workspace.read(cx).column_widths(window));
+    let panes =
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().panes.as_ref().unwrap().layout.leaves());
+    let widths: Vec<_> = panes
+        .iter()
+        .map(|(pane, _)| {
+            cx.debug_bounds(Box::leak(format!("editor-pane:{pane}").into_boxed_str())).unwrap().size.width
+        })
+        .collect();
+    cx.simulate_resize(size(px(1280.), px(820.)));
+    draw(cx);
+    let restored = cx.update(|window, cx| {
+        let w = workspace.read(cx);
+        (w.column_widths(window), w.sidebar_width, w.panel_width, w.sidebar_visible, w.panel_visible)
+    });
+    let after = crate::paths::PersistedState::load(data.path());
+    close_index(cx, &workspace);
+    assert_eq!(narrow, (px(0.), px(0.)), "side columns should yield to readable split editors");
+    assert!(widths.iter().all(|width| *width >= px(360.)), "narrow pane widths: {widths:?}");
+    assert_eq!(restored, before, "widening restores the requested side columns");
+    assert_eq!(saved.sidebar_width, after.sidebar_width);
+    assert_eq!(saved.panel_width, after.panel_width);
+    assert_eq!(saved.sidebar_visible, after.sidebar_visible);
+    assert_eq!(saved.panel_visible, after.panel_visible);
+}
+
+#[gpui_kit::test]
+fn asymmetric_panes_reserve_content_width_before_side_columns(cx: &mut TestAppContext) {
+    let (_dir, _data, workspace) = open(cx, Some("# Readable heading\n\nbody\n"));
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    cx.simulate_resize(size(px(1280.), px(820.)));
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::SplitActiveHorizontal), cx));
+    draw(cx);
+    workspace.update(cx, |w, cx| {
+        if let super::tabs::EditorLayout::Split { fraction, .. } =
+            &mut w.open.as_mut().unwrap().panes.as_mut().unwrap().layout
+        {
+            *fraction = 0.625;
+        }
+        cx.notify();
+    });
+    draw(cx);
+    let sides = cx.update(|window, cx| workspace.read(cx).column_widths(window));
+    let panes =
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().panes.as_ref().unwrap().layout.leaves());
+    let widths: Vec<_> = panes
+        .iter()
+        .map(|(pane, _)| {
+            cx.debug_bounds(Box::leak(format!("editor-pane:{pane}").into_boxed_str())).unwrap().size.width
+        })
+        .collect();
+    close_index(cx, &workspace);
+    assert_eq!(sides.1, px(0.), "the right panel yields before the sidebar");
+    assert!(widths.iter().all(|width| *width >= px(360.)), "asymmetric pane widths: {widths:?}");
+}
+
+#[gpui_kit::test]
 fn editor_layout_splits_active_panes_recursively_and_closes_only_the_view(cx: &mut TestAppContext) {
     let (_dir, _data, workspace) = open(cx, Some("body\n"));
     let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
@@ -428,6 +505,39 @@ fn editor_split_shows_distinct_documents_and_keeps_one_buffer_per_path(cx: &mut 
         "合并视图不关闭笔记"
     );
     close_index(cx, &workspace);
+}
+
+#[gpui_kit::test]
+fn clicking_an_inactive_pane_leaves_native_text_input_on_its_textarea(cx: &mut TestAppContext) {
+    use gpui_kit::{EntityInputHandler as _, Focusable as _};
+    let (dir, _data, workspace) = open(cx, Some("left body\n"));
+    std::fs::write(dir.path().join("b.md"), "right body\n").unwrap();
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    with_root(cx, &workspace);
+    cx.simulate_resize(size(px(1280.), px(820.)));
+    workspace.update_in(cx, |w, window, cx| w.open_note(note("b.md"), window, cx));
+    cx.run_until_parked();
+    workspace.update_in(cx, |w, window, cx| w.activate_tab(0, window, cx));
+    let editors =
+        cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editors().cloned().collect::<Vec<_>>());
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::actions::SplitEditor), cx));
+    draw(cx);
+    let input = editors[1].read_with(cx, |editor, _| editor.test_unit_input(0)).unwrap();
+    let at = input.read_with(cx, |input, _| input.input_bounds()).center();
+    cx.simulate_click(at, Modifiers::default());
+    for _ in 0..3 {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+    let active = cx.update(|_, cx| workspace.read(cx).open.as_ref().unwrap().editor().cloned());
+    let focused = cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window));
+    let accepts = cx.update(|window, cx| input.update(cx, |input, cx| input.accepts_text_input(window, cx)));
+    close_index(cx, &workspace);
+    assert_eq!(active, Some(editors[1].clone()));
+    assert!(focused && accepts, "pane activation must not steal the native text input client's focus");
 }
 
 #[gpui_kit::test]

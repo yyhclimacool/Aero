@@ -1046,6 +1046,13 @@ impl Editor {
         self.focus_unit(index, self.units[index].range.len(), window, cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_unit_input(&self, index: usize) -> Option<Entity<TextareaState>> {
+        self.presenters
+            .get(&presenter::Key { id: self.units[index].id, part: presenter::Part::Unit })
+            .map(|presenter| presenter.textarea.clone())
+    }
+
     /// 大纲点击：把该块置为编辑态（光标在块尾），并滚到可见位置。
     pub fn focus_block(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.units.iter().position(|u| u.id == id) {

@@ -141,6 +141,17 @@ cargo test -p aero-app -- local_graph
 
 临时证据：[浅色两跳](file:///tmp/aero-ui-graph/shots/view/graph-two-hops-light~3.png)、[三跳](file:///tmp/aero-ui-graph/shots/view/graph-three-hops-light~6.png)、[拖动](file:///tmp/aero-ui-graph/shots/view/graph-drag-light~7.png)、[深色缩放](file:///tmp/aero-ui-graph/shots/view/graph-zoom-dark~9.png)、[重置](file:///tmp/aero-ui-graph/shots/view/graph-reset-dark~10.png)、[点击重中心](file:///tmp/aero-ui-graph/shots/view/graph-recentered-dark~11.png)、[外部删链刷新](file:///tmp/aero-ui-graph/shots/view/graph-external-refresh-dark~12.png)。
 
+## 反链分页与标签真实操作（2026-12-25）
+
+使用独立生成的 211 篇笔记，目标有 206 条引用。真实窗口第一页末尾显示来源 199 与「加载更多（还有6条）」；点击后继续滚动，来源 200–205 齐全且入口消失。点击来源 205 后 SRC-205 出现在编辑区，后退回目标、前进回来源。由原生截图和本机 OCR 定位控件，不以自动测试的每页两条夹具替代生产页大小 200 的验收。
+
+首页正文及属性的 #qa 点击进入侧栏 `tag:#qa` 搜索，显示 4 条结果（含子标签）。原生右键菜单把 qa 改为 verified，首页、Alpha、目标的 front matter／行内标签正确改写；Alpha 的代码 #qa 和 Beta 的 #qa/tools 不变。Escape 取消保持全部原件，提交后在编辑器一次撤销恢复全部 211 篇的 SHA-256。未操作个人文件、系统剪贴板或个人 Workspace；只操作本轮生成的测试文件。
+
+本轮完整回归为 1,382 项通过、4 项忽略，严格 Clippy／文档／构建通过。原图读取服务不可用，截图已保留；功能和几何证据不关闭完整人工视觉复核、候选窗或跨平台矩阵。范围与日志注意事项见 [壳层验收](m2-workspace-chrome.md)。
+
+[第一页末尾](results/2026-12-25-workspace-chrome/backlinks-first-bottom.png) · [末页](results/2026-12-25-workspace-chrome/backlinks-final-bottom.png) · [标签改名](results/2026-12-25-workspace-chrome/tag-renamed.png) · [本轮范围](results/2026-12-25-workspace-chrome/evidence.json)
+
+
 ```sh
 cargo test --locked --offline -p aero-core -- markdown_note_paths
 cargo test --locked --offline -p aero-app -- local_graph
