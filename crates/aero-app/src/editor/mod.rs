@@ -327,6 +327,7 @@ pub struct Editor {
     text_drag_pointer: Option<Point<Pixels>>,
     text_drag_scroll_task: Option<Task<()>>,
     text_selection: Option<selected_input::TextSelection>,
+    select_all_progress: Option<selected_input::SelectAllProgress>,
     sync_picker: Option<sync_picker::SyncPicker>,
     /// 点在图片上：`(块, 这一段里的第几张)`。只给这张图画选中框，不给整块上底色
     selected_image: Option<(BlockId, usize)>,
@@ -500,6 +501,7 @@ impl Editor {
             text_drag_pointer: None,
             text_drag_scroll_task: None,
             text_selection: None,
+            select_all_progress: None,
             sync_picker: None,
             selected_image: None,
             picker_open: false,
@@ -5406,6 +5408,7 @@ impl Render for Editor {
             .capture_action(
                 cx.listener(|this, _: &Delete, window, cx| this.capture_deletion(true, window, cx)),
             )
+            .capture_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_convert_block))
             .on_action(cx.listener(Self::on_menu_confirm))
             .on_action(cx.listener(Self::on_list_outdent))

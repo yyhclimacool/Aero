@@ -867,6 +867,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-enter", LinkAlias, Some("Input")),
         KeyBinding::new("cmd-k", EditLink, Some("Editor > Input")),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-a", gpui_kit::base::input::SelectAll, Some("Editor")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-a", gpui_kit::base::input::SelectAll, Some("Editor")),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-cmd-space", OpenCharacterPalette, Some("Editor > Input")),
         KeyBinding::new("cmd-b", FormatInline(Format::Bold), Some("Editor")),
         KeyBinding::new("cmd-i", FormatInline(Format::Italic), Some("Editor")),

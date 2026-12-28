@@ -2,6 +2,22 @@
 
 use super::*;
 
+const SELECT_ALL_WINDOW: Duration = Duration::from_millis(800);
+
+#[derive(Clone, Copy)]
+pub(super) enum SelectAllProgress {
+    Block { id: BlockId, at: Instant },
+    Document { at: Instant },
+}
+
+impl SelectAllProgress {
+    fn at(self) -> Instant {
+        match self {
+            Self::Block { at, .. } | Self::Document { at } => at,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct TextSelection {
     pub anchor: usize,
@@ -15,6 +31,74 @@ impl TextSelection {
 }
 
 impl Editor {
+    pub(super) fn on_select_all(
+        &mut self,
+        _: &gpui_kit::base::input::SelectAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editing =
+            self.focused.as_ref().is_some_and(|focused| focused.textarea.focus_handle(cx).is_focused(window));
+        if (!editing && !self.focus_handle.is_focused(window)) || self.input_composing(window, cx) {
+            cx.propagate();
+            return;
+        }
+
+        let now = Instant::now();
+        if let Some(progress) =
+            self.select_all_progress.filter(|progress| now.duration_since(progress.at()) <= SELECT_ALL_WINDOW)
+        {
+            match progress {
+                SelectAllProgress::Block { id, .. }
+                    if self.selection.is_some_and(|selection| {
+                        selection.anchor == selection.head
+                            && self.units.get(selection.head).is_some_and(|unit| unit.id == id)
+                    }) =>
+                {
+                    let last = self.units.len() - 1;
+                    self.select_blocks(0, last, window, cx);
+                    self.select_all_progress = Some(SelectAllProgress::Document { at: now });
+                    cx.stop_propagation();
+                    return;
+                }
+                SelectAllProgress::Document { .. }
+                    if self.selection.is_some_and(|selection| {
+                        selection.first() == 0 && selection.last() + 1 == self.units.len()
+                    }) =>
+                {
+                    self.select_all_progress = Some(SelectAllProgress::Document { at: now });
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let current = self
+            .focused
+            .as_ref()
+            .and_then(|focused| focused.id)
+            .and_then(|id| self.unit_index(id))
+            .or_else(|| self.focused_unit())
+            .or_else(|| self.selection.map(|selection| selection.head))
+            .or_else(|| {
+                self.text_selection.and_then(|selection| {
+                    self.units.iter().position(|unit| {
+                        unit.range.start <= selection.head && selection.head <= unit.range.end
+                    })
+                })
+            });
+        let Some(current) = current else {
+            self.select_all_progress = None;
+            cx.propagate();
+            return;
+        };
+        let id = self.units[current].id;
+        self.select_blocks(current, current, window, cx);
+        self.select_all_progress = Some(SelectAllProgress::Block { id, at: now });
+        cx.stop_propagation();
+    }
+
     pub(super) fn text_position_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
         let id = self.unit_under_pointer(position)?;
         let unit = &self.units[self.unit_index(id)?];

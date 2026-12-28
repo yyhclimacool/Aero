@@ -3,7 +3,7 @@
 //! 这里不 `use gpui_kit::*`：它会把 GPUI 的 `test` 属性宏带进作用域，遮住标准 `#[test]`。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aero_core::{Workspace, WorkspacePath};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
@@ -6121,6 +6121,78 @@ fn reveal_indexed_block_scrolls_and_highlights(cx: &mut TestAppContext) {
 
 fn selected(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Option<std::ops::Range<usize>> {
     cx.update(|_, cx| editor.read(cx).selected_blocks())
+}
+
+fn expire_select_all_progress(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, _| {
+            let progress = editor.select_all_progress.as_mut().unwrap();
+            match progress {
+                super::selected_input::SelectAllProgress::Block { at, .. }
+                | super::selected_input::SelectAllProgress::Document { at } => {
+                    *at = Instant::now() - Duration::from_millis(801);
+                }
+            }
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn select_all_progresses_from_block_to_document(cx: &mut TestAppContext) {
+    let source = "# Title\n\n```text\nfirst\nsecond 你\nthird\n```\n\nlast\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 1, cx);
+
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(selected(&editor, cx), Some(1..2), "first ⌘A selects the current block");
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(selected(&editor, cx), Some(0..3), "second ⌘A selects every block");
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(selected(&editor, cx), Some(0..3), "further ⌘A keeps the document selected");
+}
+
+#[gpui_kit::test]
+fn select_all_timeout_and_selection_change_restart_at_the_block(cx: &mut TestAppContext) {
+    let source = "```text\nfirst\nsecond\n```\n\nlast\n";
+    let (_dir, _workspace, _path, editor) = open(cx, source);
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    focus_unit(&editor, 0, cx);
+
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(selected(&editor, cx), Some(0..1));
+    expire_select_all_progress(&editor, cx);
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(selected(&editor, cx), Some(0..1), "a slow repeat selects the block again");
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(selected(&editor, cx), Some(0..2), "a quick repeat then selects the document");
+
+    focus_unit(&editor, 0, cx);
+    cx.simulate_keystrokes("cmd-a down");
+    assert_eq!(selected(&editor, cx), Some(1..2));
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(selected(&editor, cx), Some(1..2), "changing the block restarts the progression");
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(selected(&editor, cx), Some(0..2));
+}
+
+#[gpui_kit::test]
+fn select_all_does_not_take_over_the_find_input(cx: &mut TestAppContext) {
+    let (_dir, _workspace, _path, editor) = open(cx, "body\n");
+    let cx = &mut VisualTestContext::from_window(cx.windows()[0], cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |e, cx| {
+            e.open_find(false, window, cx);
+            e.set_find_query("needle", window, cx);
+        })
+    });
+    settle(cx);
+    cx.simulate_keystrokes("cmd-a cmd-c");
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some("needle".into()));
+    cx.update(|_, cx| {
+        assert!(editor.read(cx).focused.is_none());
+        assert_eq!(editor.read(cx).selected_blocks(), None);
+    });
 }
 
 /// 块选中态（`ui_design.md` 6）：Esc 两段式退出、↑↓ / ⇧↑↓ 移动与扩展、⏎ 回编辑、⌫ 删除可撤销、⌘C / ⌘X。
