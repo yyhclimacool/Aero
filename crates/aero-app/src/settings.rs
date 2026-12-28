@@ -46,7 +46,7 @@ pub fn open_about(window: &mut Window, cx: &mut App) {
             .width(px(360.))
             .child(info_panel(
                 "about-panel",
-                vec![format!("Aero {}", env!("CARGO_PKG_VERSION")), "本地 Markdown 笔记。".into()],
+                vec![format!("Aero {}", env!("AERO_BUILD_VERSION")), "本地 Markdown 笔记。".into()],
             ))
             .footer(Button::new("close-about").label("好").on_click(|_, window, cx| window.close_dialog(cx)))
     });
@@ -713,6 +713,6 @@ fn about_section() -> impl IntoElement {
         .gap_2()
         .text_sm()
         .child(div().font_weight(FontWeight::MEDIUM).child("关于"))
-        .child(format!("Aero {}", env!("CARGO_PKG_VERSION")))
+        .child(format!("Aero {}", env!("AERO_BUILD_VERSION")))
         .child("本地 Markdown 笔记。菜单里的「检查更新」不会联网。")
 }

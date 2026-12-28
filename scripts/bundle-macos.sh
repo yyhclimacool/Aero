@@ -35,8 +35,10 @@ for resource in libzvec_c_api.dylib data/jieba_dict/jieba.dict.utf8 data/jieba_d
   fi
 done
 aero_lib_dir="$(cd "$aero_lib_dir" && pwd)"
-# 构建和打包必须使用同一份动态库。
+# 构建和打包必须使用同一份动态库与构建身份信息。
 export ZVEC_LIB_DIR="$aero_lib_dir"
+export AERO_BUILD_COMMIT="${AERO_BUILD_COMMIT:-$(git rev-parse HEAD)}"
+export AERO_BUILD_TIME="${AERO_BUILD_TIME:-$(date -u '+%Y%m%dT%H%M%SZ')}"
 
 # 从 Cargo 的实际构建结果读取路径，兼容自定义 target 目录与构建 target。
 aero_binary="$(cargo build "${aero_build_flags[@]}" | python3 -c '
@@ -58,6 +60,8 @@ metadata = json.load(sys.stdin)
 print(next(p["version"] for p in metadata["packages"] if p["name"] == "aero-app"))
 ')"
 
+aero_build_version="$aero_version+${AERO_BUILD_COMMIT:0:12}.$AERO_BUILD_TIME"
+
 aero_app="$(dirname "$aero_binary")/bundle/Aero.app"
 mkdir -p "$aero_app/Contents/MacOS" "$aero_app/Contents/Resources" "$aero_app/Contents/Frameworks"
 cp "$aero_binary" "$aero_app/Contents/MacOS/aero"
@@ -66,7 +70,7 @@ LC_ALL=C SRC_DIR="$aero_lib_dir/data/jieba_dict" \
   bash "$aero_root/scripts/trim-jieba-dict.sh" "$aero_app/Contents/Resources/jieba_dict"
 cp assets/branding/aero-icon-v1.icns "$aero_app/Contents/Resources/Aero.icns"
 cp crates/aero-app/resources/macos/Info.plist "$aero_app/Contents/Info.plist"
-plutil -replace CFBundleVersion -string "$aero_version" "$aero_app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$aero_build_version" "$aero_app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$aero_version" "$aero_app/Contents/Info.plist"
 plutil -lint "$aero_app/Contents/Info.plist"
 

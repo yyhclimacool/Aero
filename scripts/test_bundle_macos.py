@@ -78,7 +78,18 @@ class BundleTests(unittest.TestCase):
         with (self.contents / "Info.plist").open("rb") as file:
             info = plistlib.load(file)
         self.assertEqual(info["CFBundleExecutable"], "aero")
-        self.assertEqual(info["CFBundleVersion"], info["CFBundleShortVersionString"])
+        short_version = info["CFBundleShortVersionString"]
+        self.assertRegex(short_version, r"^\d+\.\d+\.\d+$")
+        match = re.fullmatch(rf"{re.escape(short_version)}\+([0-9a-f]{{12}})\.(\d{{8}}T\d{{6}}Z)", info["CFBundleVersion"])
+        self.assertIsNotNone(match, info["CFBundleVersion"])
+        commit = subprocess.check_output(["git", "rev-parse", "--short=12", "HEAD"], cwd=ROOT, text=True).strip()
+        self.assertEqual(match.group(1), commit)
+        with (self.contents / "MacOS/aero").open("rb") as executable:
+            image = mmap.mmap(executable.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            self.assertNotEqual(image.find(info["CFBundleVersion"].encode()), -1, "binary and plist build versions differ")
+        finally:
+            image.close()
         self.assertEqual((self.contents / "Resources/Aero.icns").read_bytes(), (ROOT / "assets/branding/aero-icon-v1.icns").read_bytes())
 
 

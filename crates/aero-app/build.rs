@@ -13,7 +13,15 @@ fn main() {
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
             .unwrap_or_else(|| "unknown".into())
     };
-    println!("cargo:rustc-env=AERO_BUILD_COMMIT={}", output("git", &["rev-parse", "HEAD"]));
+    let commit = env::var("AERO_BUILD_COMMIT").unwrap_or_else(|_| output("git", &["rev-parse", "HEAD"]));
+    let build_time = env::var("AERO_BUILD_TIME")
+        .unwrap_or_else(|_| chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
+    let short_commit: String = commit.chars().take(12).collect();
+    let version =
+        format!("{}+{short_commit}.{build_time}", env::var("CARGO_PKG_VERSION").unwrap_or_default());
+    println!("cargo:rustc-env=AERO_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=AERO_BUILD_TIME={build_time}");
+    println!("cargo:rustc-env=AERO_BUILD_VERSION={version}");
     println!(
         "cargo:rustc-env=AERO_BUILD_RUST={}",
         output(&env::var("RUSTC").unwrap_or_else(|_| "rustc".into()), &["--version"])
@@ -23,6 +31,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/refs");
     println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-env-changed=AERO_BUILD_COMMIT");
+    println!("cargo:rerun-if-env-changed=AERO_BUILD_TIME");
     println!("cargo:rerun-if-env-changed=AERO_UPDATE_URL");
     println!("cargo:rerun-if-env-changed=AERO_UPDATE_PUBLIC_KEY");
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

@@ -616,7 +616,7 @@ impl Render for UpdateView {
             .debug_selector(|| "update-panel".into())
             .gap_3()
             .p_2()
-            .child(format!("当前版本 {}", env!("CARGO_PKG_VERSION")))
+            .child(format!("当前版本 {}", env!("AERO_BUILD_VERSION")))
             .child(div().text_color(cx.theme().muted_foreground).child(self.message.clone()))
             .child(
                 Button::new("check-update")
